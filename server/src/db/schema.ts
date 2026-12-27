@@ -576,3 +576,65 @@ export const appMeta = sqliteTable("app_meta", {
   key: text("key").primaryKey(),
   value: text("value").notNull(),
 });
+
+/**
+ * Persistenter Änderungsvorschlag des Task-Agenten. Der Agent darf nur
+ * Vorschläge anlegen; angewendet wird ausschließlich nach Bestätigung durch den
+ * angemeldeten Nutzer (einmalig, mit Digest und Ablauf).
+ */
+export const agentProposals = sqliteTable(
+  "agent_proposals",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    /** `pending` | `confirmed` | `rejected` | `expired` | `conflict` */
+    status: text("status").notNull().default("pending"),
+    title: text("title").notNull(),
+    provider: text("provider"),
+    model: text("model"),
+    /** Hash über alle Zielaufgaben-Stände bei Erstellung des Vorschlags. */
+    baseFingerprint: text("base_fingerprint").notNull(),
+    /** Stabiler Digest über Definition + Ablauf; muss beim Bestätigen mitgesendet werden. */
+    digest: text("digest").notNull(),
+    actionCount: integer("action_count").notNull(),
+    expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    resolvedAt: integer("resolved_at", { mode: "timestamp_ms" }),
+    /** Idempotenzschlüssel der erfolgreichen Bestätigung (nur für Replay). */
+    confirmKey: text("confirm_key"),
+    selectionSignature: text("selection_signature"),
+    resultJson: text("result_json"),
+    error: text("error"),
+  },
+  (table) => [
+    index("idx_agent_proposals_user_created").on(table.userId, table.createdAt),
+    index("idx_agent_proposals_user_status").on(table.userId, table.status),
+  ]
+);
+
+/**
+ * Einzelne Aktion eines Vorschlags. `before_json`/`after_json` sind Snapshot
+ * bzw. Vorschau (keine ungeprüfte Übernahme); `before_fingerprint` erkennt
+ * Änderungen an der Zielaufgabe zwischen Vorschlag und Bestätigung.
+ */
+export const agentProposalActions = sqliteTable(
+  "agent_proposal_actions",
+  {
+    id: text("id").primaryKey(),
+    proposalId: text("proposal_id")
+      .notNull()
+      .references(() => agentProposals.id, { onDelete: "cascade" }),
+    position: integer("position").notNull(),
+    type: text("type").notNull(),
+    taskId: text("task_id"),
+    inputJson: text("input_json").notNull(),
+    beforeJson: text("before_json"),
+    afterJson: text("after_json"),
+    beforeFingerprint: text("before_fingerprint"),
+    summary: text("summary").notNull(),
+    effectsJson: text("effects_json").notNull(),
+  },
+  (table) => [index("idx_agent_proposal_actions_proposal").on(table.proposalId, table.position)]
+);

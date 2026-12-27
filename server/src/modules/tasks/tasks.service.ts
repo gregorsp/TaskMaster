@@ -425,13 +425,17 @@ export function getWeeklyReview(userId: string) {
   };
 }
 
-export async function getTask(id: string, userId: string, _isAdmin: boolean) {
+export function getTaskSync(id: string) {
   const db = getDb();
   const task = db.select().from(tasks).where(eq(tasks.id, id)).get();
   if (!task) return null;
 
   const [withRel] = withRelations([task]);
   return enrichTask(withRel as unknown as typeof task);
+}
+
+export async function getTask(id: string, userId: string, _isAdmin: boolean) {
+  return getTaskSync(id);
 }
 
 export interface DueDateConflict {
@@ -665,7 +669,12 @@ export function createTask(input: CreateTaskInput, createdById: string): (typeof
   return task;
 }
 
-export async function updateTask(id: string, input: UpdateTaskInput, userId: string, isAdmin: boolean) {
+/**
+ * Synchroner Kern von `updateTask` – wird auch vom Task-Agent innerhalb einer
+ * Proposal-Transaktion genutzt. Alle DB-Zugriffe sind synchron (sql.js); es
+ * gibt in dieser Funktion kein `await`, daher ist die Transaktion all-or-nothing.
+ */
+export function updateTaskSync(id: string, input: UpdateTaskInput, userId: string, isAdmin: boolean) {
   const db = getDb();
   const existing = db.select().from(tasks).where(eq(tasks.id, id)).get();
   if (!existing) return null;
@@ -853,7 +862,22 @@ export async function updateTask(id: string, input: UpdateTaskInput, userId: str
   }
   if (after?.parentId && after.parentId !== existing.parentId) advanceNextStep(after.parentId);
 
-  return getTask(id, userId, isAdmin);
+  return getTaskSync(id);
+}
+
+export async function updateTask(id: string, input: UpdateTaskInput, userId: string, isAdmin: boolean) {
+  return updateTaskSync(id, input, userId, isAdmin);
+}
+
+/**
+ * Prüft die Fälligkeitsregeln (Eltern-/Unteraufgaben) für eine geplante
+ * Änderung an `taskId`, ohne zu schreiben. Für den Task-Agent zur
+ * Vorabprüfung von `update_task`-Vorschlägen.
+ */
+export function getTaskDueDateConflicts(taskId: string, dueDate: Date | null): DueDateConflict[] {
+  const existing = getDb().select().from(tasks).where(eq(tasks.id, taskId)).get();
+  if (!existing || existing.isHabit) return [];
+  return checkDueDateConflicts({ parentId: existing.parentId, dueDate, taskId });
 }
 
 export async function deleteTask(id: string, userId: string): Promise<boolean | { blocked: boolean; code: string }> {

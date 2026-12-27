@@ -70,6 +70,8 @@ services:
       AI_REQUEST_TIMEOUT_MS: ${AI_REQUEST_TIMEOUT_MS:-120000}
       # Audio-Pipeline: maximale Versuche pro Transkriptionsjob; ffmpeg ist im Image.
       AUDIO_MAX_ATTEMPTS: ${AUDIO_MAX_ATTEMPTS:-3}
+      # Task-Agent: Gültigkeitsdauer persistenter Änderungsvorschläge in Minuten.
+      AGENT_PROPOSAL_TTL_MINUTES: ${AGENT_PROPOSAL_TTL_MINUTES:-30}
       # ------------------------------------------------------------
       # Migration / Backup
       # ------------------------------------------------------------

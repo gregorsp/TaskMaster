@@ -8,6 +8,7 @@ import { config } from "./config.js";
 import { errorHandler } from "./middleware/error.handler.js";
 import { authRoutes } from "./modules/auth/auth.routes.js";
 import { tasksRoutes } from "./modules/tasks/tasks.routes.js";
+import { agentRoutes } from "./modules/agent/agent.routes.js";
 import { categoriesRoutes } from "./modules/categories/categories.routes.js";
 import { contextsRoutes } from "./modules/contexts/contexts.routes.js";
 import { mindmapsRoutes } from "./modules/mindmaps/mindmaps.routes.js";
@@ -115,7 +116,8 @@ export async function buildApp(opts?: { migrationMode?: boolean; onMigrationDone
   if (migrationMode) {
     await app.register(migrationRoutes, { prefix: "/api/migration", onMigrationDone: opts?.onMigrationDone });
   } else {
-    await app.register(tasksRoutes, { prefix: "/api/tasks" });
+  await app.register(tasksRoutes, { prefix: "/api/tasks" });
+  await app.register(agentRoutes, { prefix: "/api/agent" });
     await app.register(categoriesRoutes, { prefix: "/api/categories" });
     await app.register(contextsRoutes, { prefix: "/api/contexts" });
     await app.register(mindmapsRoutes, { prefix: "/api/mindmaps" });

@@ -47,6 +47,7 @@ import {
   DarkMode as DarkModeIcon,
   LightMode as LightModeIcon,
   MoveToInbox as CaptureIcon,
+  SmartToy as AgentIcon,
 } from "@mui/icons-material";
 import { useAuth } from "../../context/AuthContext";
 import { useThemeMode } from "../../context/ThemeContext";
@@ -103,6 +104,7 @@ export function AppShell() {
     { path: "/contexts", label: "Kontexte", icon: <ContextIcon /> },
     { path: "/brainstorming", label: "Brainstorming", icon: <LightbulbIcon /> },
     { path: "/gtd", label: "GTD", icon: <GtdIcon /> },
+    { path: "/agent", label: "Task-Agent", icon: <AgentIcon /> },
   ];
 
   const go = (path: string) => {

@@ -147,6 +147,8 @@ const envSchema = z.object({
   AUDIO_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(3),
   /** Pfad/Name des ffmpeg-Systemwerkzeugs für die ASR-Vorverarbeitung. */
   FFMPEG_PATH: z.string().min(1).max(500).default("ffmpeg"),
+  /** Gültigkeitsdauer eines Task-Agent-Änderungsvorschlags in Minuten. */
+  AGENT_PROPOSAL_TTL_MINUTES: z.coerce.number().int().min(1).max(1440).default(30),
 });
 
 const parsed = envSchema.parse(process.env);
@@ -215,6 +217,7 @@ export const config = {
   aiRequestTimeoutMs: parsed.AI_REQUEST_TIMEOUT_MS,
   audioMaxAttempts: parsed.AUDIO_MAX_ATTEMPTS,
   ffmpegPath: parsed.FFMPEG_PATH,
+  agentProposalTtlMinutes: parsed.AGENT_PROPOSAL_TTL_MINUTES,
   modelsDir:
     parsed.MODEL_DIR ||
     (parsed.NODE_ENV === "test"

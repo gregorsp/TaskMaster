@@ -23,7 +23,12 @@ export function parseOccurrenceDate(input?: string): Date | null {
   return d;
 }
 
-export async function completeTask(
+/**
+ * Synchroner Kern von `completeTask` – wird zusätzlich vom Task-Agent in einer
+ * Proposal-Transaktion genutzt. Enthält kein `await`, daher bleibt die
+ * Transaktion all-or-nothing. `force`/`cascade` werden vom Agent nie gesetzt.
+ */
+export function completeTaskSync(
   taskId: string,
   completedById: string,
   nextDueAt?: string,
@@ -205,6 +210,19 @@ export async function completeTask(
   // Projekt am Laufen halten: der nächste Schritt rückt automatisch nach.
   const nextStep = advanceNextStep(parentId);
   return { completed: true, nextDueAt: null, parentId, nextStep };
+}
+
+export async function completeTask(
+  taskId: string,
+  completedById: string,
+  nextDueAt?: string,
+  comment?: string,
+  force?: boolean,
+  cascade?: boolean,
+  occurrenceDate?: string,
+  recurringCompletions?: Record<string, string>
+) {
+  return completeTaskSync(taskId, completedById, nextDueAt, comment, force, cascade, occurrenceDate, recurringCompletions);
 }
 
 export function reopenTask(taskId: string, occurrenceDate?: string) {

@@ -33,6 +33,7 @@
 
 - **Nutzer & Rollen** – Registrierung, Login und Admin-Rollen; Admins verwalten Nutzer (Rolle, Kapazität, Stammdaten) und können **keine fremden Passwörter zurücksetzen**
 - **KI-Anbieter** – freie Wahl zwischen GWDG Academic Cloud (SAIA), Google Gemini und DeepSeek; eigene, serverseitig verschlüsselte Keys pro Nutzer; persistente Queue mit 1 Req/s, Tagesbudget und 429-/Retry-After-Handling
+- **Task-Agent** – Chat mit Werkzeugen (Aufgabenliste, Tages-Slots/Arbeitslast in Pomodoros, Serienvorschau) auf eigenen/zugewiesenen Aufgaben; Änderungen nur als persistente Vorschläge mit serverseitigem Diff, Fingerprint, Ablauf und Bestätigungskarte; kein Vault-Zugriff, kein Löschen, kein `force`/`cascade`
 - **Privater Vault** – pro Nutzer getrennter, nur über das eigene Konto erreichbarer Bereich unter `VAULT_DIR`: unveränderliche Rohdaten (Write-once, SHA-256-Manifest), Git-versionierte Wiki-/Review-Gerüste, lokaler FTS5-Suchindex (optional `sqlite-vec`) und ein Migrationszentrum in den Einstellungen für Notizen, Tagebuch und Meditationen
 - **Vault-Audio** – Aufnahmen werden beim Upload-Abschluss write-once unter `raw/audio/YYYY/…` abgelegt (SHA-256, Dedupe/Referenzzählung pro Nutzer), aus dem Vault abgespielt und samt Transkript migriert. Transkription wahlweise über **GWDG SAIA Whisper** (eigener Key, Default mit GWDG-Key), einen **lokalen OpenAI-kompatiblen Sidecar** oder **Parakeet** (lokal, Ogg/WebM); ffmpeg normalisiert auf 16 kHz Mono und entfernt Stille; „Nur lokal“ ist ein harter serverseitiger Deckel; Rohtranskripte bleiben als unveränderliche Vault-Revisionen erhalten. Der Browser nimmt mit MIME-Kaskade (WebM/Opus → WebM → MP4) auf, puffert Aufnahmen zuerst in IndexedDB und lädt sie fortsetzbar hoch; Audiodateien können in den Notizen hochgeladen werden
 - **Aufgaben** – Titel, Beschreibung, Fälligkeit (Datum + optionale Uhrzeit), mehrere Verantwortliche, Kategorien (Tags)
@@ -135,7 +136,7 @@ npm run dev                 # http://localhost:5173 (proxied /api zu 8080)
 
 ```bash
 cd server
-npm test        # Vitest mit In-Memory-Datenbank (343 Tests in 30 Test-Dateien)
+npm test        # Vitest mit In-Memory-Datenbank (369 Tests in 32 Test-Dateien)
 ```
 
 Abgedeckt werden u. a. Auth-Flow (Login/Refresh), Aufgaben-CRUD, Sichtbarkeit privater Aufgaben, Wiederholungslogik, Kategorien, Habits, Planung, Kapazität, Profil-Updates, Migrationen, KI-Provider/-Queue sowie Vault-Isolation, Write-once, Index-Rebuild, Git und das Migrationszentrum.
@@ -273,6 +274,7 @@ Unter CasaOS setzt du dieselben Variablen in den App-Einstellungen des Container
 | `AI_REQUEST_TIMEOUT_MS` | `120000` | Timeout eines einzelnen Provider-HTTP-Aufrufs |
 | `AUDIO_MAX_ATTEMPTS` | `3` | Maximale Versuche pro Audio-Transkriptionsjob (SAIA/lokaler Sidecar) inklusive erstem Versuch |
 | `FFMPEG_PATH` | `ffmpeg` | Pfad/Name des ffmpeg-Systemwerkzeugs für die ASR-Vorverarbeitung (im Docker-Image installiert) |
+| `AGENT_PROPOSAL_TTL_MINUTES` | `30` | Gültigkeitsdauer eines Task-Agent-Vorschlags in Minuten (1–1440) |
 
 Erläuterungen:
 
@@ -372,6 +374,32 @@ und `/api/tasks/ai-mindmap` nutzen diesen Pfad.
 - **Schutzgrenze:** keine Verschlüsselung at rest; Host-Root, Docker-Volume und Backups des
   Volumes liegen außerhalb des App-Schutzmodells. Der Index ist eine sensible Kopie.
 
+### Task-Agent (Phase 5)
+
+- **Datenraum:** Der Agent unter `/agent` (Navigation „Task-Agent“) liest und ändert nur
+  Aufgaben, die der Nutzer erstellt hat oder denen er zugewiesen ist. Kein Zugriff auf
+  Vault, Notizen, Tagebuch, Meditation oder Audios; Admins haben keine Sonderrechte.
+- **Lesewerkzeuge:** Aufgabenliste, Tages-Slots/Arbeitslast in Pomodoros (nur eigene/
+  zugewiesene Aufgaben, explizite Zeitzone, überfällig/ungeplant separat, max. 31 Tage)
+  und Serienvorschau. Die Kapazität stammt aus der Kapazitätsplanung; Habits zählen
+  nicht als Tageslast.
+- **Nur Vorschläge:** Anlegen, Ändern sicherer Felder, Planen und Abschließen (ohne
+  Löschen, `force`/`cascade`, Privacy-/Assignee-/Eltern-/Serien-/Habit-Änderungen)
+  werden als persistente Vorschläge mit serverseitigem Vorher/Nachher-Diff, Fingerprint
+  und Ablauf (Default 30 Minuten) gespeichert. Der Chat selbst kann nichts schreiben.
+- **Bestätigung:** In der Vorschlagskarte lassen sich einzelne Aktionen auswählen und
+  bestätigen oder ablehnen. Erst die Bestätigung durch den angemeldeten Nutzer wendet
+  die Auswahl in einer Transaktion an; zwischenzeitliche Änderungen führen zu einem
+  Konflikt (Rollback), Wiederholungen sind idempotent. Die Bestätigung ist kein
+  Modellwerkzeug und nicht über MCP auslösbar.
+- **KI-Anbieter:** Es gilt der in den Einstellungen gewählte Anbieter (GWDG, Gemini
+  oder DeepSeek). Bei Gemini/DeepSeek warnt die Seite, dass Aufgabeninhalte an den
+  externen Anbieter übertragen werden. Der Chatverlauf wird nur im Browser gehalten;
+  Vorschläge bleiben gespeichert. Ein Grenzfall bleibt: Das Modell könnte einen
+  Vorschlag ankündigen, ohne ihn anzulegen – angewendet wird ausschließlich, was als
+  echter Vorschlag in der Datenbank liegt und bestätigt wurde. Details:
+  [Phase-5-Bericht](docs/plans/phase-5-task-agent.md), [ADR 0008](docs/adr/0008-task-agent-vorschlaege.md).
+
 ### Nächtliche Transkription auf dem Server
 
 Standardmäßig **aus** – `TRANSCRIBE_SERVER=true` schaltet sie ein. Ist sie an, transkribiert der
@@ -436,6 +464,11 @@ Fehlerantworten sind einheitlich: `{ "error": { "code", "message" } }`.
 | GET | `/api/tasks/:id/upcoming-occurrences` | Nächste Vorkommnisse (mit `?count=N&showPast=true`) | sichtbar |
 | POST | `/api/tasks/:id/occurrences` | Vorkommnis anlegen (`occurrenceDate`, `plannedDate?`) | sichtbar |
 | DELETE | `/api/tasks/:id/occurrences/:occurrenceId` | Vorkommnis löschen | sichtbar |
+| POST | `/api/agent/chat` | Task-Agent-Dialog mit Werkzeug-Loop (nur eigene/zugewiesene Aufgaben) | angemeldet |
+| GET | `/api/agent/proposals?limit=` | Eigene Änderungsvorschläge (offene zuerst, max. 20/50) | angemeldet |
+| GET | `/api/agent/proposals/:id` | Eigener Vorschlag mit Diff, Digest und Ergebnis | angemeldet (eigener) |
+| POST | `/api/agent/proposals/:id/confirm` | Vorschlag ganz/teilweise bestätigen (`digest`, `actionIndexes?`, `idempotencyKey?`) | angemeldet (eigener) |
+| POST | `/api/agent/proposals/:id/reject` | Vorschlag ablehnen | angemeldet (eigener) |
 | GET | `/api/calendar?from=&to=` | Kalendereinträge inkl. Wiederholungsterminen | angemeldet |
 | GET | `/api/categories` | Kategorien | angemeldet |
 | POST | `/api/categories` | Kategorie anlegen (Body: `{ name, color? }`) | angemeldet |
@@ -480,17 +513,17 @@ TaskMaster/
 ├── server/                # Fastify + TypeScript Backend
 │   ├── src/
 │   │   ├── config.ts      # Env-Konfiguration (zod, kommentiert)
-│   │   ├── db/            # Schema, Migrationen (26 Stück, SCHEMA_VERSION=23), Client, Seed
-│   │   ├── modules/       # Auth, Tasks, KI, Vault, Notizen, Tagebuch, Meditation, Audio, Statistik, Migration …
+│   │   ├── db/            # Schema, Migrationen (29 Stück, SCHEMA_VERSION=26), Client, Seed
+│   │   ├── modules/       # Auth, Tasks, Task-Agent, KI, Vault, Notizen, Tagebuch, Meditation, Audio, Statistik, Migration …
 │   │   └── middleware/    # JWT-Guards (auth.hooks.ts), Sichtbarkeitsfilter, Error-Handler
-│   └── test/              # Vitest (343 Tests in 30 Dateien, In-Memory-DB)
+│   └── test/              # Vitest (369 Tests in 32 Dateien, In-Memory-DB)
 └── web/                   # React 19 + Vite + MUI PWA
     └── src/
         ├── api/           # Axios-Clients (401-Refresh-Interceptor)
-        ├── components/    # Layout, Auth, Tasks (inkl. TaskTree, TaskGraph, TaskForm, Modals), Vault-Migrationszentrum
+        ├── components/    # Layout, Auth, Tasks (inkl. TaskTree, TaskGraph, TaskForm, Modals), Agent-Vorschlagskarten, Vault-Migrationszentrum
         ├── context/       # Auth, Theme, Notify
         ├── hooks/         # u. a. useOverdueCount (Polling 60 s)
-        └── pages/         # Dashboard, Kalender, Matrix, Tagesansicht, Planung, Kategorien, Überfällig, Admin, Profil, Migration
+        └── pages/         # Dashboard, Kalender, Matrix, Tagesansicht, Planung, Kategorien, Task-Agent, Admin, Profil, Migration
 ```
 
 ## Mitmachen

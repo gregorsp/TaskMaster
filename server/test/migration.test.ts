@@ -20,6 +20,10 @@ function hashPassword(password: string, salt: string): Promise<string> {
 
 /** Baut die Phase-4-Audio-Erweiterungen (0026) zurück, ohne Textmigration anzufassen. */
 function rollbackAudioStorageV24(): void {
+  // 0028 (Task-Agent) liegt oberhalb der Audio-Migrationen und wird mit zurückgebaut.
+  getRawDb().run("DROP TABLE IF EXISTS agent_proposal_actions");
+  getRawDb().run("DROP TABLE IF EXISTS agent_proposals");
+  getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1794900000000]);
   getRawDb().run("DROP TABLE IF EXISTS transcript_revisions");
   getRawDb().run("DROP TABLE IF EXISTS user_audio_settings");
   getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1794800000000]);
@@ -342,6 +346,9 @@ describe("Migration – runMigration", () => {
 
     getRawDb().run("DROP TABLE transcript_revisions");
     getRawDb().run("DROP TABLE user_audio_settings");
+    getRawDb().run("DROP TABLE agent_proposal_actions");
+    getRawDb().run("DROP TABLE agent_proposals");
+    getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1794900000000]);
     getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1794800000000]);
     getRawDb().run("UPDATE app_meta SET value = '24' WHERE key = 'schema_version'");
 
@@ -363,6 +370,63 @@ describe("Migration – runMigration", () => {
     expect(tables).toEqual(["transcript_revisions", "user_audio_settings"]);
     const preserved = getRawDb().exec("SELECT COUNT(*) FROM users WHERE id = ?", [uid])[0].values[0][0];
     expect(preserved).toBe(1);
+    expect(getDbState(db, getRawDb()).state).toBe("UP_TO_DATE");
+    closeDb();
+  });
+
+  it("0028: legt Task-Agent-Vorschlagstabellen an und erhält bestehende Aufgaben", async () => {
+    await initDb();
+    const db = getDb();
+    migrate(db, { migrationsFolder: "./src/db/migrations" });
+
+    const uid = uuid();
+    const taskId = uuid();
+    const now = new Date();
+    db.insert(users).values({
+      id: uid,
+      username: "agent_legacy",
+      email: "agent-legacy@test.com",
+      passwordHash: "salt:hash",
+      displayName: "Agent Legacy",
+      createdAt: now,
+    }).run();
+    db.insert(tasks).values({
+      id: taskId,
+      title: "Bestehende Aufgabe",
+      isPrivate: true,
+      recurrenceType: "none",
+      createdById: uid,
+      createdAt: now,
+    }).run();
+
+    getRawDb().run("DROP TABLE agent_proposal_actions");
+    getRawDb().run("DROP TABLE agent_proposals");
+    getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1794900000000]);
+    getRawDb().run("UPDATE app_meta SET value = '25' WHERE key = 'schema_version'");
+
+    runMigration();
+
+    const tables = getRawDb()
+      .exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('agent_proposal_actions', 'agent_proposals') ORDER BY name")[0]
+      .values.map((row) => row[0] as string);
+    expect(tables).toEqual(["agent_proposal_actions", "agent_proposals"]);
+    const preserved = getRawDb().exec("SELECT COUNT(*) FROM tasks WHERE id = ?", [taskId])[0].values[0][0];
+    expect(preserved).toBe(1);
+
+    // Defaults: Status ist pending; Aktionen hängen per FK am Vorschlag.
+    const proposalId = uuid();
+    getRawDb().run(
+      "INSERT INTO agent_proposals (id, user_id, title, base_fingerprint, digest, action_count, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      [proposalId, uid, "Vorschlag", "fp", "digest", 1, now.getTime() + 60_000, now.getTime()]
+    );
+    const status = getRawDb().exec("SELECT status FROM agent_proposals WHERE id = ?", [proposalId])[0].values[0][0];
+    expect(status).toBe("pending");
+    getRawDb().run(
+      "INSERT INTO agent_proposal_actions (id, proposal_id, position, type, task_id, input_json, summary, effects_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      [uuid(), proposalId, 0, "update_task", taskId, "{}", "Test", "[]"]
+    );
+    const actionCount = getRawDb().exec("SELECT COUNT(*) FROM agent_proposal_actions WHERE proposal_id = ?", [proposalId])[0].values[0][0];
+    expect(actionCount).toBe(1);
     expect(getDbState(db, getRawDb()).state).toBe("UP_TO_DATE");
     closeDb();
   });
@@ -544,7 +608,7 @@ describe("Migration – 0019 Nutzer-Organisation", () => {
     getRawDb().run("ALTER TABLE users DROP COLUMN token_version");
     getRawDb().run("ALTER TABLE tasks DROP COLUMN pomodoro_minutes");
     getRawDb().run("UPDATE app_meta SET value = '16' WHERE key = 'schema_version'");
-    for (const when of [1794000000000, 1794100000000, 1794200000000, 1794300000000, 1794400000000, 1794500000000, 1794600000000, 1794700000000, 1794800000000]) {
+    for (const when of [1794000000000, 1794100000000, 1794200000000, 1794300000000, 1794400000000, 1794500000000, 1794600000000, 1794700000000, 1794800000000, 1794900000000]) {
       getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [when]);
     }
 
