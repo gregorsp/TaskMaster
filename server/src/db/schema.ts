@@ -144,6 +144,8 @@ export const vaultMigrationRuns = sqliteTable(
     migrated: integer("migrated").notNull().default(0),
     skipped: integer("skipped").notNull().default(0),
     failed: integer("failed").notNull().default(0),
+    audioMigrated: integer("audio_migrated").notNull().default(0),
+    audioFailed: integer("audio_failed").notNull().default(0),
     error: text("error"),
     startedAt: integer("started_at", { mode: "timestamp_ms" }).notNull(),
     finishedAt: integer("finished_at", { mode: "timestamp_ms" }),
@@ -335,10 +337,43 @@ export const recordings = sqliteTable(
     durationMs: integer("duration_ms").notNull().default(0),
     language: text("language").notNull().default("de"),
     status: text("status").notNull().default("uploading"),
+    /** Vault-relativer Pfad der unveränderlichen Originaldatei (`raw/audio/...`). */
+    rawPath: text("raw_path"),
+    /** SHA-256 des Originals (Dedupe/Manifest). */
+    sha256: text("sha256"),
+    /** Aktives Transkriptions-Backend (`saia` | `local` | `parakeet`). */
+    backend: text("backend").notNull().default("parakeet"),
+    /** Datenschutzgrenze der Aufnahme: `cloud` (SAIA erlaubt) oder `local_only` (harter Deckel). */
+    privacy: text("privacy").notNull().default("local_only"),
+    backendModel: text("backend_model"),
+    providerRequestId: text("provider_request_id"),
+    /** Vault-Pfad des unveränderlichen Rohtranskripts (Markdown, write-once). */
+    transcriptRawPath: text("transcript_raw_path"),
     startedAt: integer("started_at", { mode: "timestamp_ms" }).notNull(),
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   },
   (table) => [index("idx_recordings_owner").on(table.ownerType, table.ownerId)]
+);
+
+/**
+ * Dedupe-Registry für Audio-Blobs innerhalb eines Nutzer-Vaults: gleicher
+ * SHA-256 → dieselbe Rohdatei; `refCount` zählt referenzierende Aufnahmen.
+ * Beim Erreichen von 0 wird die Rohdatei samt Manifest-Eintrag entfernt.
+ */
+export const vaultAudioBlobs = sqliteTable(
+  "vault_audio_blobs",
+  {
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    sha256: text("sha256").notNull(),
+    rawPath: text("raw_path").notNull(),
+    byteSize: integer("byte_size").notNull(),
+    mimeType: text("mime_type").notNull(),
+    refCount: integer("ref_count").notNull().default(1),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.userId, table.sha256] })]
 );
 
 export const transcriptionJobs = sqliteTable(

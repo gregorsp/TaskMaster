@@ -22,6 +22,8 @@ export interface VaultMigrationRunInfo {
   migrated: number;
   skipped: number;
   failed: number;
+  audioMigrated?: number;
+  audioFailed?: number;
   error: string | null;
   startedAt: string;
   finishedAt: string | null;

@@ -6,7 +6,7 @@ import { getDbState, SCHEMA_VERSION } from "../src/db/version.js";
 import { createBackup, runMigration, ensureSchemaVersion } from "../src/db/migrations.js";
 import { scrypt, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { users, tasks, categories, taskCategories } from "../src/db/schema.js";
+import { users, tasks, categories, taskCategories, notes, recordings } from "../src/db/schema.js";
 import { v7 as uuid } from "uuid";
 import type { FastifyInstance } from "fastify";
 
@@ -16,6 +16,33 @@ function hashPassword(password: string, salt: string): Promise<string> {
   return new Promise((resolve, reject) => {
     scrypt(password, salt, KEYLEN, (err, k) => (err ? reject(err) : resolve(salt + ":" + k.toString("hex"))));
   });
+}
+
+/** Baut die Phase-4-Audio-Erweiterungen (0026) zurück, ohne Textmigration anzufassen. */
+function rollbackAudioStorageV24(): void {
+  getRawDb().run("DROP TABLE IF EXISTS vault_audio_blobs");
+  const recordingColumns =
+    getRawDb().exec("PRAGMA table_info(recordings)")[0]?.values.map((row) => row[1] as string) ?? [];
+  for (const column of [
+    "raw_path",
+    "sha256",
+    "backend",
+    "privacy",
+    "backend_model",
+    "provider_request_id",
+    "transcript_raw_path",
+  ]) {
+    if (recordingColumns.includes(column)) {
+      getRawDb().run(`ALTER TABLE recordings DROP COLUMN ${column}`);
+    }
+  }
+  const runColumns = getRawDb().exec("PRAGMA table_info(vault_migration_runs)")[0]?.values.map((row) => row[1] as string) ?? [];
+  for (const column of ["audio_migrated", "audio_failed"]) {
+    if (runColumns.includes(column)) {
+      getRawDb().run(`ALTER TABLE vault_migration_runs DROP COLUMN ${column}`);
+    }
+  }
+  getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1794700000000]);
 }
 
 describe("Migration – Version State Machine", () => {
@@ -164,6 +191,7 @@ describe("Migration – runMigration", () => {
     getRawDb().run("DROP TABLE user_ai_keys");
     getRawDb().run("DROP TABLE ai_jobs");
     getRawDb().run("DROP TABLE ai_daily_usage");
+    rollbackAudioStorageV24();
     getRawDb().run("DROP TABLE vault_migration_items");
     getRawDb().run("DROP TABLE vault_migration_runs");
     getRawDb().run("DROP TABLE vault_migration_settings");
@@ -201,6 +229,7 @@ describe("Migration – runMigration", () => {
     migrate(db, { migrationsFolder: "./src/db/migrations" });
 
     // 0025 zurückbauen, damit die Migration auf einem Legacy-Zustand (Schema 22) läuft.
+    rollbackAudioStorageV24();
     getRawDb().run("DROP TABLE vault_migration_items");
     getRawDb().run("DROP TABLE vault_migration_runs");
     getRawDb().run("DROP TABLE vault_migration_settings");
@@ -227,6 +256,79 @@ describe("Migration – runMigration", () => {
     expect(preserved).toBe(1);
     const state = getDbState(db, getRawDb());
     expect(state.state).toBe("UP_TO_DATE");
+    closeDb();
+  });
+
+  it("0026: ergänzt Vault-Audio-Spalten, Blob-Registry und Lauf-Zähler bei Bestandsaufnahmen", async () => {
+    await initDb();
+    const db = getDb();
+    migrate(db, { migrationsFolder: "./src/db/migrations" });
+
+    const uid = uuid();
+    const noteId = uuid();
+    const recordingId = uuid();
+    const now = new Date();
+    db.insert(users).values({
+      id: uid,
+      username: "audio_legacy",
+      email: "audio-legacy@test.com",
+      passwordHash: "salt:hash",
+      displayName: "Audio Legacy",
+      createdAt: now,
+    }).run();
+    db.insert(notes).values({
+      id: noteId,
+      userId: uid,
+      kind: "audio",
+      title: "Altaufnahme",
+      createdAt: now,
+      updatedAt: now,
+    }).run();
+    db.insert(recordings).values({
+      id: recordingId,
+      userId: uid,
+      ownerType: "note",
+      ownerId: noteId,
+      ordinal: 0,
+      filename: `${recordingId}.ogg`,
+      mimeType: "audio/ogg;codecs=opus",
+      startedAt: now,
+      createdAt: now,
+    }).run();
+
+    rollbackAudioStorageV24();
+    getRawDb().run("UPDATE app_meta SET value = '23' WHERE key = 'schema_version'");
+
+    runMigration();
+
+    const recordingColumns = getRawDb()
+      .exec("PRAGMA table_info(recordings)")[0]
+      .values.map((row) => row[1] as string);
+    for (const column of [
+      "raw_path",
+      "sha256",
+      "backend",
+      "privacy",
+      "backend_model",
+      "provider_request_id",
+      "transcript_raw_path",
+    ]) {
+      expect(recordingColumns).toContain(column);
+    }
+    const tables = getRawDb()
+      .exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'vault_audio_blobs'")[0]
+      .values.map((row) => row[0] as string);
+    expect(tables).toEqual(["vault_audio_blobs"]);
+    const runColumns = getRawDb()
+      .exec("PRAGMA table_info(vault_migration_runs)")[0]
+      .values.map((row) => row[1] as string);
+    expect(runColumns).toEqual(expect.arrayContaining(["audio_migrated", "audio_failed"]));
+
+    // Bestandsaufnahme bleibt erhalten und bekommt sichere Defaults.
+    const row = getRawDb()
+      .exec("SELECT backend, privacy, raw_path, sha256 FROM recordings WHERE id = ?", [recordingId])[0]
+      .values[0] as [string, string, string | null, string | null];
+    expect(row).toEqual(["parakeet", "local_only", null, null]);
     closeDb();
   });
 
@@ -303,6 +405,7 @@ describe("Migration – runMigration", () => {
     getRawDb().run("DROP TABLE IF EXISTS user_ai_keys");
     getRawDb().run("DROP TABLE IF EXISTS ai_jobs");
     getRawDb().run("DROP TABLE IF EXISTS ai_daily_usage");
+    rollbackAudioStorageV24();
     getRawDb().run("DROP TABLE IF EXISTS vault_migration_items");
     getRawDb().run("DROP TABLE IF EXISTS vault_migration_runs");
     getRawDb().run("DROP TABLE IF EXISTS vault_migration_settings");
@@ -398,6 +501,7 @@ describe("Migration – 0019 Nutzer-Organisation", () => {
     getRawDb().run("DROP TABLE IF EXISTS user_ai_keys");
     getRawDb().run("DROP TABLE IF EXISTS ai_jobs");
     getRawDb().run("DROP TABLE IF EXISTS ai_daily_usage");
+    rollbackAudioStorageV24();
     getRawDb().run("DROP TABLE IF EXISTS vault_migration_items");
     getRawDb().run("DROP TABLE IF EXISTS vault_migration_runs");
     getRawDb().run("DROP TABLE IF EXISTS vault_migration_settings");
@@ -405,7 +509,7 @@ describe("Migration – 0019 Nutzer-Organisation", () => {
     getRawDb().run("ALTER TABLE users DROP COLUMN token_version");
     getRawDb().run("ALTER TABLE tasks DROP COLUMN pomodoro_minutes");
     getRawDb().run("UPDATE app_meta SET value = '16' WHERE key = 'schema_version'");
-    for (const when of [1794000000000, 1794100000000, 1794200000000, 1794300000000, 1794400000000, 1794500000000, 1794600000000]) {
+    for (const when of [1794000000000, 1794100000000, 1794200000000, 1794300000000, 1794400000000, 1794500000000, 1794600000000, 1794700000000]) {
       getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [when]);
     }
 

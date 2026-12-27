@@ -9,6 +9,7 @@ import {
   meditationSessions,
   notes,
   recordings,
+  transcriptSegments,
   vaultMigrationItems,
   vaultMigrationRuns,
   vaultMigrationSettings,
@@ -17,6 +18,7 @@ import { ensureVaultDirs, getRawStats, rawPathExists, verifyVaultIntegrity, writ
 import { serializeVaultMarkdown, sha256Hex } from "./vault.markdown.js";
 import { getVaultIndexStatus, rebuildVaultIndex } from "./vault.index.js";
 import { commitVaultChanges, ensureVaultInitialized } from "./vault.git.js";
+import { migrateLegacyRecordingAudio, migrateLegacyRecordingTranscript } from "./vault.audio.js";
 import {
   localDateKey,
   rawJournalAnswerPath,
@@ -41,6 +43,8 @@ export interface MigrationRunInfo {
   migrated: number;
   skipped: number;
   failed: number;
+  audioMigrated: number;
+  audioFailed: number;
   error: string | null;
   startedAt: string;
   finishedAt: string | null;
@@ -101,7 +105,8 @@ interface MigrationCandidate {
   domain: LegacyVaultDomain;
   sourceId: string;
   createdAt: Date;
-  hasRecordings: boolean;
+  /** Aufnahmen des Eintrags, deren Original noch nicht im Vault liegt. */
+  recordingsPending: string[];
   recordingIds: string[];
   rawPath: string;
   content: string;
@@ -128,17 +133,29 @@ function key(domain: string, sourceId: string): string {
   return `${domain}:${sourceId}`;
 }
 
-function groupRecordings(userId: string): Map<string, string[]> {
-  const rows = getDb().select({ id: recordings.id, ownerType: recordings.ownerType, ownerId: recordings.ownerId })
+interface OwnerRecordings {
+  ids: string[];
+  pendingIds: string[];
+}
+
+function groupRecordings(userId: string): Map<string, OwnerRecordings> {
+  const rows = getDb()
+    .select({
+      id: recordings.id,
+      ownerType: recordings.ownerType,
+      ownerId: recordings.ownerId,
+      rawPath: recordings.rawPath,
+    })
     .from(recordings)
     .where(eq(recordings.userId, userId))
     .all();
-  const map = new Map<string, string[]>();
+  const map = new Map<string, OwnerRecordings>();
   for (const row of rows) {
     const mapKey = key(row.ownerType, row.ownerId);
-    const list = map.get(mapKey) ?? [];
-    list.push(row.id);
-    map.set(mapKey, list);
+    const entry = map.get(mapKey) ?? { ids: [], pendingIds: [] };
+    entry.ids.push(row.id);
+    if (!row.rawPath) entry.pendingIds.push(row.id);
+    map.set(mapKey, entry);
   }
   return map;
 }
@@ -243,13 +260,14 @@ export function buildLegacyCandidates(userId: string): MigrationCandidate[] {
 
   const noteRows = db.select().from(notes).where(eq(notes.userId, userId)).orderBy(asc(notes.createdAt), asc(notes.id)).all();
   for (const note of noteRows) {
-    const recordingIds = recordingsByOwner.get(key("note", note.id)) ?? [];
+    const recordingRefs = recordingsByOwner.get(key("note", note.id)) ?? { ids: [], pendingIds: [] };
+    const recordingIds = recordingRefs.ids;
     const { rawPath, content } = buildNoteContent(note, recordingIds);
     candidates.push({
       domain: "note",
       sourceId: note.id,
       createdAt: note.createdAt,
-      hasRecordings: recordingIds.length > 0,
+      recordingsPending: recordingRefs.pendingIds,
       recordingIds,
       rawPath,
       content,
@@ -263,13 +281,14 @@ export function buildLegacyCandidates(userId: string): MigrationCandidate[] {
     .orderBy(asc(journalEntries.createdAt), asc(journalEntries.id))
     .all();
   for (const entry of entryRows) {
-    const recordingIds = recordingsByOwner.get(key("journal_entry", entry.id)) ?? [];
+    const recordingRefs = recordingsByOwner.get(key("journal_entry", entry.id)) ?? { ids: [], pendingIds: [] };
+    const recordingIds = recordingRefs.ids;
     const { rawPath, content } = buildJournalEntryContent(entry, recordingIds);
     candidates.push({
       domain: "journal_entry",
       sourceId: entry.id,
       createdAt: entry.createdAt,
-      hasRecordings: recordingIds.length > 0,
+      recordingsPending: recordingRefs.pendingIds,
       recordingIds,
       rawPath,
       content,
@@ -289,14 +308,15 @@ export function buildLegacyCandidates(userId: string): MigrationCandidate[] {
     .orderBy(asc(journalAnswers.answerDate), asc(journalAnswers.id))
     .all();
   for (const answer of answerRows) {
-    const recordingIds = recordingsByOwner.get(key("journal_answer", answer.id)) ?? [];
+    const recordingRefs = recordingsByOwner.get(key("journal_answer", answer.id)) ?? { ids: [], pendingIds: [] };
+    const recordingIds = recordingRefs.ids;
     const questionText = questionTexts.get(answer.questionId) ?? "Tagebuch-Antwort";
     const { rawPath, content } = buildJournalAnswerContent(answer, questionText, recordingIds);
     candidates.push({
       domain: "journal_answer",
       sourceId: answer.id,
       createdAt: answer.createdAt,
-      hasRecordings: recordingIds.length > 0,
+      recordingsPending: recordingRefs.pendingIds,
       recordingIds,
       rawPath,
       content,
@@ -314,14 +334,15 @@ export function buildLegacyCandidates(userId: string): MigrationCandidate[] {
     ? db.select().from(meditationComments).where(inArray(meditationComments.sessionId, sessionIds)).all()
     : [];
   for (const session of sessionRows) {
-    const recordingIds = recordingsByOwner.get(key("meditation_session", session.id)) ?? [];
+    const recordingRefs = recordingsByOwner.get(key("meditation_session", session.id)) ?? { ids: [], pendingIds: [] };
+    const recordingIds = recordingRefs.ids;
     const comments = commentRows.filter((comment) => comment.sessionId === session.id);
     const { rawPath, content } = buildMeditationContent(session, comments, recordingIds);
     candidates.push({
       domain: "meditation",
       sourceId: session.id,
       createdAt: session.startedAt,
-      hasRecordings: recordingIds.length > 0,
+      recordingsPending: recordingRefs.pendingIds,
       recordingIds,
       rawPath,
       content,
@@ -416,6 +437,8 @@ function rowToRunInfo(row: typeof vaultMigrationRuns.$inferSelect, active: boole
       migrated: row.migrated,
       skipped: row.skipped,
       failed: row.failed,
+      audioMigrated: row.audioMigrated,
+      audioFailed: row.audioFailed,
       error: row.error ?? "Durch Serverneustart unterbrochen.",
       startedAt: row.startedAt.toISOString(),
       finishedAt: (row.finishedAt ?? new Date()).toISOString(),
@@ -429,6 +452,8 @@ function rowToRunInfo(row: typeof vaultMigrationRuns.$inferSelect, active: boole
     migrated: row.migrated,
     skipped: row.skipped,
     failed: row.failed,
+    audioMigrated: row.audioMigrated,
+    audioFailed: row.audioFailed,
     error: row.error,
     startedAt: row.startedAt.toISOString(),
     finishedAt: row.finishedAt ? row.finishedAt.toISOString() : null,
@@ -466,7 +491,7 @@ export async function getVaultMigrationStatus(userId: string): Promise<VaultMigr
       (candidate) => !doneIds.has(candidate.sourceId) && domainItems.some((item) => item.sourceId === candidate.sourceId && item.status === "error")
     ).length;
     const deferred = domainCandidates.filter(
-      (candidate) => !doneIds.has(candidate.sourceId) && candidate.hasRecordings
+      (candidate) => !doneIds.has(candidate.sourceId) && candidate.recordingsPending.length > 0
     ).length;
     return {
       domain,
@@ -492,11 +517,13 @@ export async function getVaultMigrationStatus(userId: string): Promise<VaultMigr
     { total: 0, inVault: 0, remaining: 0, errors: 0, cleaned: 0, deferred: 0 }
   );
 
-  const recordingCount = db
-    .select({ id: recordings.id })
+  const recordingRows = db
+    .select({ id: recordings.id, rawPath: recordings.rawPath })
     .from(recordings)
     .where(eq(recordings.userId, userId))
-    .all().length;
+    .all();
+  const recordingCount = recordingRows.length;
+  const recordingMigrated = recordingRows.filter((row) => Boolean(row.rawPath)).length;
 
   const vaultStats = getRawStats(userId);
   return {
@@ -505,7 +532,13 @@ export async function getVaultMigrationStatus(userId: string): Promise<VaultMigr
     run,
     domains,
     totals,
-    recordings: { total: recordingCount, migrated: 0, remaining: recordingCount, deferred: true },
+    recordings: {
+      total: recordingCount,
+      migrated: recordingMigrated,
+      remaining: recordingCount - recordingMigrated,
+      // Audio ist ab Phase 4 Teil der regulären Migration (nicht mehr dauerhaft deferred).
+      deferred: false,
+    },
     vault: { entries: vaultStats.entries, bytes: vaultStats.rawBytes },
     index: getVaultIndexStatus(userId),
   };
@@ -539,8 +572,56 @@ function pendingMigratableCandidates(userId: string): MigrationCandidate[] {
       .map((item) => key(item.domain, item.sourceId))
   );
   return candidates.filter(
-    (candidate) => !candidate.hasRecordings && !doneKeys.has(key(candidate.domain, candidate.sourceId))
+    (candidate) =>
+      candidate.recordingsPending.length === 0 && !doneKeys.has(key(candidate.domain, candidate.sourceId))
   );
+}
+
+/** Gibt es Alt-Aufnahmen, deren Original noch nicht im Vault liegt? */
+function hasPendingLegacyAudio(userId: string): boolean {
+  return (
+    getDb()
+      .select({ rawPath: recordings.rawPath })
+      .from(recordings)
+      .where(eq(recordings.userId, userId))
+      .all()
+      .some((row) => !row.rawPath)
+  );
+}
+
+/**
+ * Überführt alle Alt-Aufnahmen (Original + bestehendes Transkript) in den
+ * Vault. Wird am Anfang eines Migrationslaufs ausgeführt und ist idempotent.
+ */
+export function migrateLegacyAudio(userId: string): { total: number; migrated: number; failed: number } {
+  const db = getDb();
+  const rows = db.select().from(recordings).where(eq(recordings.userId, userId)).all();
+  let total = 0;
+  let migrated = 0;
+  let failed = 0;
+  for (const row of rows) {
+    let current = row;
+    if (!current.rawPath || !rawPathExists(userId, current.rawPath)) {
+      total += 1;
+      const result = migrateLegacyRecordingAudio(userId, current);
+      if (result.migrated) migrated += 1;
+      else failed += 1;
+      current = db.select().from(recordings).where(eq(recordings.id, row.id)).get() ?? current;
+    }
+    if (current.rawPath) {
+      const segments = db
+        .select()
+        .from(transcriptSegments)
+        .where(eq(transcriptSegments.recordingId, current.id))
+        .all();
+      try {
+        migrateLegacyRecordingTranscript(userId, current, segments);
+      } catch {
+        // Ein Transkript-Fehler verhindert die Audio-Migration nicht; Retry beim nächsten Lauf.
+      }
+    }
+  }
+  return { total, migrated, failed };
 }
 
 export function startVaultMigration(userId: string): MigrationRunInfo {
@@ -570,7 +651,7 @@ export function startVaultMigration(userId: string): MigrationRunInfo {
   const runRow = getDb().select().from(vaultMigrationRuns).where(eq(vaultMigrationRuns.id, runId)).get()!;
   const info = rowToRunInfo(runRow, true);
 
-  void executeMigrationRun(userId, runId, pending).catch((error) => {
+  void executeMigrationRun(userId, runId).catch((error) => {
     try {
       const message = error instanceof Error ? error.message : "Unbekannter Fehler";
       getDb()
@@ -589,8 +670,7 @@ export function startVaultMigration(userId: string): MigrationRunInfo {
 
 async function executeMigrationRun(
   userId: string,
-  runId: string,
-  candidates: MigrationCandidate[]
+  runId: string
 ): Promise<void> {
   const db = getDb();
   const active = activeRuns.get(userId);
@@ -599,6 +679,7 @@ async function executeMigrationRun(
   let failed = 0;
   let processed = 0;
   let aborted = false;
+  let audio = { total: 0, migrated: 0, failed: 0 };
 
   const updateCounters = (): void => {
     db.update(vaultMigrationRuns)
@@ -614,6 +695,23 @@ async function executeMigrationRun(
     } catch {
       ensureVaultDirs(userId);
     }
+
+    // 1. Alt-Aufnahmen und -Transkripte in den Vault überführen. Danach können
+    //    auch Einträge mit Aufnahmen (Notizen, Tagebuch, Meditation) migriert werden.
+    try {
+      audio = migrateLegacyAudio(userId);
+    } catch {
+      // Audio-Fehler blockieren die Textmigration nicht; Zähler bleiben 0.
+    }
+    const candidates = pendingMigratableCandidates(userId);
+    db.update(vaultMigrationRuns)
+      .set({
+        total: candidates.length,
+        audioMigrated: audio.migrated,
+        audioFailed: audio.failed,
+      })
+      .where(eq(vaultMigrationRuns.id, runId))
+      .run();
 
     const doneKeys = new Set(
       getItemRows(userId)
@@ -703,6 +801,8 @@ async function executeMigrationRun(
         migrated,
         skipped,
         failed,
+        audioMigrated: audio.migrated,
+        audioFailed: audio.failed,
         finishedAt: new Date(),
       })
       .where(eq(vaultMigrationRuns.id, runId))
@@ -716,6 +816,8 @@ async function executeMigrationRun(
         migrated,
         skipped,
         failed,
+        audioMigrated: audio.migrated,
+        audioFailed: audio.failed,
         error: message.slice(0, 500),
         finishedAt: new Date(),
       })
@@ -735,7 +837,7 @@ export function abortVaultMigration(userId: string): boolean {
 
 function startAutoMigrationIfPending(userId: string): boolean {
   if (activeRuns.has(userId)) return false;
-  if (pendingMigratableCandidates(userId).length === 0) return false;
+  if (pendingMigratableCandidates(userId).length === 0 && !hasPendingLegacyAudio(userId)) return false;
   try {
     startVaultMigration(userId);
     return true;
@@ -807,8 +909,10 @@ export interface VaultCleanupResult {
 
 /**
  * Zweiter Schritt: löscht die Alt-DB-Kopien bereits migrierter, verifizierter
- * Einträge. Die Vault-Rohdateien bleiben unverändert. Einträge mit Aufnahmen
- * werden übersprungen, bis die Audio-Migration (Phase 4) sie übernommen hat.
+ * Einträge. Die Vault-Rohdateien bleiben unverändert. Einträge, deren Aufnahmen
+ * noch nicht im Vault liegen, werden übersprungen. Sind die Aufnahmen migriert,
+ * bleiben die `recordings`-Zeilen als Vault-Audio-Metadaten bestehen; gelöscht
+ * werden nur die alten Inhaltstabellen (Notiz/Tagebuch/Meditation).
  */
 export function cleanupMigratedLegacyData(userId: string): VaultCleanupResult {
   if (activeRuns.has(userId)) {
@@ -842,7 +946,8 @@ export function cleanupMigratedLegacyData(userId: string): VaultCleanupResult {
             : domain === "journal_answer"
               ? "journal_answer"
               : "meditation_session";
-      if ((recordingsByOwner.get(key(ownerType, item.sourceId)) ?? []).length > 0) {
+      const ownerRecordings = recordingsByOwner.get(key(ownerType, item.sourceId));
+      if (ownerRecordings && ownerRecordings.pendingIds.length > 0) {
         result.skippedWithRecordings += 1;
         continue;
       }

@@ -74,7 +74,7 @@ function headers(token: string) {
 }
 
 /** Legt Audio-Notiz + Aufnahme + Job an und schließt den Upload ab. */
-function seedAudioJob(userId: string, options?: { durationMs?: number; ready?: boolean }): string {
+function seedAudioJob(userId: string, options?: { durationMs?: number; ready?: boolean; bytes?: Buffer }): string {
   const noteId = uuid();
   const now = new Date();
   getDb()
@@ -86,7 +86,7 @@ function seedAudioJob(userId: string, options?: { durationMs?: number; ready?: b
     mimeType: "audio/ogg;codecs=opus",
     startedAt: now,
   });
-  appendChunk(userId, recording.id, 0, Buffer.from("OggS-fake-bytes"));
+  appendChunk(userId, recording.id, 0, options?.bytes ?? Buffer.from("OggS-fake-bytes"));
   if (options?.ready !== false) {
     completeRecording(userId, recording.id, options?.durationMs ?? 5_000);
   }
@@ -297,7 +297,9 @@ describe("Nachtlauf", () => {
   });
 
   it("markiert einen Job als fehlgeschlagen und macht mit dem nächsten weiter", async () => {
-    const broken = seedAudioJob(ownerId);
+    // Eigener Inhalt, damit die Dedupe (gleicher SHA-256) die Aufnahmen nicht
+    // auf dieselbe Rohdatei zusammenlegt und der Pfad den Fehlerfall identifiziert.
+    const broken = seedAudioJob(ownerId, { bytes: Buffer.from("OggS-broken-bytes") });
     const working = seedAudioJob(ownerId);
     const failing: TranscriptionEngine = {
       loaded: true,

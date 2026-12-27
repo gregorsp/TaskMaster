@@ -237,6 +237,7 @@ export function VaultMigrationSection() {
   const recordingsTotal = status?.recordings?.total ?? 0;
   const recordingsMigrated = status?.recordings?.migrated ?? 0;
   const recordingsRemaining = status?.recordings?.remaining ?? 0;
+  const canStartMigration = migratable > 0 || recordingsRemaining > 0;
 
   const activeRun = running ? run : null;
   const activeProcessed = activeRun?.processed ?? 0;
@@ -287,7 +288,7 @@ export function VaultMigrationSection() {
   };
 
   const handleStart = async () => {
-    if (starting || running || migratable <= 0 || cleaningUp || modeSaving) return;
+    if (starting || running || !canStartMigration || cleaningUp || modeSaving) return;
     setStarting(true);
     try {
       const result = await startVaultMigration();
@@ -596,7 +597,7 @@ export function VaultMigrationSection() {
                           {domain.remaining ?? 0}
                           {domainDeferred > 0 && (
                             <Typography variant="caption" color="text.secondary" display="block">
-                              davon {domainDeferred} mit Aufnahmen (Phase 4)
+                               davon {domainDeferred} mit Aufnahmen
                             </Typography>
                           )}
                         </TableCell>
@@ -623,7 +624,7 @@ export function VaultMigrationSection() {
                         display="block"
                         sx={{ fontWeight: 400 }}
                       >
-                        davon {deferredCount} mit Aufnahmen (Phase 4)
+                         davon {deferredCount} mit Aufnahmen
                       </Typography>
                     )}
                   </TableCell>
@@ -641,16 +642,26 @@ export function VaultMigrationSection() {
           {deferredCount > 0 && (
             <Alert severity="info" sx={{ mb: 2 }}>
               {countLabel(deferredCount, "Eintrag", "Einträge")} mit Aufnahmen (Audio){" "}
-              {deferredCount === 1 ? "wird" : "werden"} erst mit der Audio-Pipeline (Phase 4) in den
-              Vault überführt und {deferredCount === 1 ? "bleibt" : "bleiben"} bis dahin im
-              Altbestand.
+              {deferredCount === 1 ? "wird" : "werden"} beim nächsten Migrationslauf zusammen mit{" "}
+              {deferredCount === 1 ? "seinem Original und Transkript" : "ihren Originalen und Transkripten"}{" "}
+              write-once in den Vault überführt.
               {recordingsTotal > 0 && (
                 <>
                   {" "}
-                  Von {countLabel(recordingsTotal, "Aufnahme", "Aufnahmen")} sind {recordingsMigrated}{" "}
-                  migriert und {recordingsRemaining} noch ausstehend.
+                  Aufnahmen: {recordingsMigrated} von {recordingsTotal} im Vault, {recordingsRemaining}{" "}
+                  noch ausstehend.
                 </>
               )}
+            </Alert>
+          )}
+
+          {deferredCount === 0 && recordingsRemaining > 0 && (
+            <Alert severity="info" sx={{ mb: 2 }}>
+              {countLabel(recordingsRemaining, "Aufnahme", "Aufnahmen")}{" "}
+              {recordingsRemaining === 1 ? "liegt" : "liegen"} noch im Altbestand. Der nächste
+              Migrationslauf überführt{" "}
+              {recordingsRemaining === 1 ? "Original und Transkript" : "Originale und Transkripte"}{" "}
+              write-once in den Vault.
             </Alert>
           )}
 
@@ -690,7 +701,7 @@ export function VaultMigrationSection() {
                 void handleStart();
               }}
               loading={starting}
-              disabled={running || migratable <= 0 || starting || cleaningUp || modeSaving}
+              disabled={running || !canStartMigration || starting || cleaningUp || modeSaving}
             >
               Jetzt in den Vault migrieren
             </Button>
@@ -705,11 +716,9 @@ export function VaultMigrationSection() {
             </Button>
           </Stack>
 
-          {!running && migratable <= 0 && (
+          {!running && migratable <= 0 && recordingsRemaining <= 0 && (
             <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 1 }}>
-              {deferredCount > 0
-                ? "Es gibt derzeit nichts zu migrieren – verbleibende Einträge mit Aufnahmen folgen in Phase 4."
-                : "Es gibt derzeit nichts zu migrieren."}
+              Es gibt derzeit nichts zu migrieren.
             </Typography>
           )}
           {!running && cleanable <= 0 && (
@@ -736,6 +745,9 @@ export function VaultMigrationSection() {
                 <Alert severity="success">
                   Migration abgeschlossen: {run.migrated ?? 0} neu migriert, {run.skipped ?? 0} bereits
                   vorhanden, {run.failed ?? 0} Fehler.
+                  {(run.audioMigrated ?? 0) > 0 || (run.audioFailed ?? 0) > 0
+                    ? ` Aufnahmen: ${run.audioMigrated ?? 0} migriert, ${run.audioFailed ?? 0} fehlgeschlagen.`
+                    : ""}
                 </Alert>
               )}
               {run.status === "aborted" && (

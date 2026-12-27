@@ -18,6 +18,8 @@ export const VAULT_KINDS = [
   "meditation",
   "reflection",
   "document",
+  "audio",
+  "transcript",
   "wiki_index",
   "wiki_page",
   "wiki_log",

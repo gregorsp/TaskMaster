@@ -2,7 +2,7 @@ import { and, desc, eq, inArray, lt, notInArray, sql } from "drizzle-orm";
 import { v7 as uuid } from "uuid";
 import { getDb } from "../../db/client.js";
 import { notes, recordings, transcriptionJobs, transcriptSegments } from "../../db/schema.js";
-import { deleteAudioFile } from "../recordings/audio.storage.js";
+import { releaseRecordingStorage } from "../vault/vault.audio.js";
 import { getMigratedLegacyIds, isLegacyMigrated } from "../vault/vault.legacy.js";
 
 export type NoteKind = "text" | "audio";
@@ -106,7 +106,7 @@ export function deleteNote(userId: string, noteId: string): boolean {
     .filter((recording) => recording.userId === userId);
 
   for (const recording of owned) {
-    deleteAudioFile(recording.filename);
+    releaseRecordingStorage(userId, recording);
   }
 
   const recordingIds = owned.map((recording) => recording.id);

@@ -71,7 +71,8 @@ function inferFromPath(rawPath: string): { kind: VaultKind; id: string | null; d
   else if (normalized.startsWith("raw/journal/")) kind = "journal_entry";
   else if (normalized.startsWith("raw/meditation/")) kind = "meditation";
   else if (normalized.startsWith("raw/reflections/")) kind = "reflection";
-  else if (normalized.startsWith("raw/audio/")) kind = "document";
+  else if (normalized.startsWith("raw/transcripts/")) kind = "transcript";
+  else if (normalized.startsWith("raw/audio/")) kind = "audio";
   else if (normalized.startsWith("wiki/people/") || normalized.startsWith("wiki/events/") ||
     normalized.startsWith("wiki/themes/") || normalized.startsWith("wiki/patterns/") ||
     normalized.startsWith("wiki/timeline/")) kind = "wiki_page";

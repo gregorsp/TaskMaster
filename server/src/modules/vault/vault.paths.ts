@@ -169,6 +169,11 @@ export function rawDocumentPath(id: string, createdAt: Date, extension: string):
   return `raw/documents/${createdAt.getFullYear()}/${localDateKey(createdAt)}_${assertEntryId(id)}.${ext}`;
 }
 
+/** Unveränderliches Rohtranskript als Markdown: `raw/transcripts/YYYY/YYYY-MM-DD_HHmmss_<recordingId>.md`. */
+export function rawTranscriptPath(recordingId: string, createdAt: Date): string {
+  return `raw/transcripts/${createdAt.getFullYear()}/${localDateTimeKey(createdAt)}_${assertEntryId(recordingId)}.md`;
+}
+
 /** Erwarteter Vault-relativer Pfad aus Frontmatter/Index (nur `raw/...`). */
 export function isRawMarkdownPath(relPath: string): boolean {
   try {

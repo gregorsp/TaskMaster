@@ -3,7 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import { getDb } from "../../db/client.js";
 import { recordings } from "../../db/schema.js";
-import { audioFilePath } from "./audio.storage.js";
+import { resolveRecordingFilePath } from "../vault/vault.audio.js";
 import { parsePlaybackToken } from "./playback.token.js";
 
 /**
@@ -34,8 +34,8 @@ export async function recordingAudioRoutes(app: FastifyInstance) {
       return reply.status(404).send({ error: { code: "NOT_FOUND", message: "Aufnahme nicht gefunden" } });
     }
 
-    const filePath = audioFilePath(recording.filename);
-    if (!existsSync(filePath)) {
+    const filePath = resolveRecordingFilePath(recording.userId, recording);
+    if (!filePath || !existsSync(filePath)) {
       return reply.status(404).send({ error: { code: "NOT_FOUND", message: "Audiodatei fehlt" } });
     }
 

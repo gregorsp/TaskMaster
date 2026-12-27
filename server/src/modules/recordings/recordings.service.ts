@@ -1,4 +1,5 @@
 import { and, eq, inArray, lt, or, sql } from "drizzle-orm";
+import { readFileSync } from "node:fs";
 import { v7 as uuid } from "uuid";
 import { getDb } from "../../db/client.js";
 import {
@@ -11,7 +12,12 @@ import {
   transcriptSegments,
   users,
 } from "../../db/schema.js";
-import { MAX_AUDIO_BYTES, appendAudioChunk, audioFileSize, createAudioFile, deleteAudioFile } from "./audio.storage.js";
+import { MAX_AUDIO_BYTES, appendAudioChunk, audioFilePath, createAudioFile, deleteAudioFile } from "./audio.storage.js";
+import {
+  attachRecordingBlob,
+  extensionForAudioMimeType,
+  releaseRecordingStorage,
+} from "../vault/vault.audio.js";
 
 export type RecordingOwnerType = "note" | "journal_entry" | "journal_answer" | "meditation_session";
 
@@ -43,20 +49,8 @@ function assertEpoch(job: { epoch: number } | undefined, expectedEpoch?: number)
   if (!job || job.epoch !== expectedEpoch) throw revokedError();
 }
 
-const MIME_EXT: Array<[RegExp, string]> = [
-  [/ogg/i, "ogg"],
-  [/webm/i, "webm"],
-  [/mp4|m4a|aac/i, "m4a"],
-];
-
 export function extensionForMimeType(mimeType: string): string {
-  for (const [pattern, ext] of MIME_EXT) {
-    if (pattern.test(mimeType)) return ext;
-  }
-  throw Object.assign(new Error("Nicht unterstütztes Audioformat"), {
-    statusCode: 400,
-    code: "UNSUPPORTED_AUDIO_TYPE",
-  });
+  return extensionForAudioMimeType(mimeType);
 }
 
 export interface CreateRecordingInput {
@@ -200,7 +194,7 @@ export function deleteRecordingsForOwner(userId: string, ownerType: RecordingOwn
     .filter((recording) => recording.userId === userId);
 
   for (const recording of owned) {
-    deleteAudioFile(recording.filename);
+    releaseRecordingStorage(userId, recording);
   }
 
   const ids = owned.map((recording) => recording.id);
@@ -299,6 +293,10 @@ export function completeRecording(
   if (!recording) {
     throw Object.assign(new Error("Aufnahme nicht gefunden"), { statusCode: 404, code: "NOT_FOUND" });
   }
+  // Idempotenter Wiederholungsaufruf: die Aufnahme liegt bereits im Vault.
+  if (recording.status === "ready" && recording.rawPath) {
+    return { id: recordingId, durationMs: recording.durationMs || durationMs, byteSize: recording.byteSize };
+  }
   if (recording.chunkCount === 0) {
     throw Object.assign(new Error("Aufnahme enthält keine Daten"), {
       statusCode: 409,
@@ -306,7 +304,16 @@ export function completeRecording(
     });
   }
 
-  const byteSize = audioFileSize(recording.filename);
+  let legacyBuffer: Buffer;
+  try {
+    legacyBuffer = readFileSync(audioFilePath(recording.filename));
+  } catch {
+    throw Object.assign(new Error("Aufnahme enthält keine Daten"), {
+      statusCode: 409,
+      code: "NO_AUDIO",
+    });
+  }
+  const byteSize = legacyBuffer.byteLength;
   if (expectedByteSize !== undefined && expectedByteSize !== byteSize) {
     // Der Client hat mehr Bytes übertragen als angekommen sind — die Aufnahme
     // darf nicht als fertig markiert werden, sonst fehlt der letzte Abschnitt.
@@ -316,12 +323,20 @@ export function completeRecording(
     });
   }
 
+  // Original wandert write-once in den Vault (Dedupe über SHA-256). Erst danach
+  // gilt die Aufnahme als fertig; die Staging-Datei in AUDIO_DIR wird entfernt.
+  const stored = attachRecordingBlob(userId, recording, legacyBuffer);
   db.update(recordings)
-    .set({ status: "ready", durationMs, byteSize })
+    .set({ status: "ready", durationMs, byteSize: stored.bytes })
     .where(eq(recordings.id, recordingId))
     .run();
+  try {
+    deleteAudioFile(recording.filename);
+  } catch (error) {
+    console.error("[audio] Staging-Datei konnte nach Vault-Umzug nicht entfernt werden:", error);
+  }
 
-  return { id: recordingId, durationMs, byteSize };
+  return { id: recordingId, durationMs, byteSize: stored.bytes, rawPath: stored.rawPath, sha256: stored.sha256, deduplicated: stored.deduplicated };
 }
 
 export interface SegmentInput {
@@ -439,11 +454,15 @@ export function claimJob(userId: string, deviceId: string) {
   const retryable = db
     .select({ id: transcriptionJobs.id })
     .from(transcriptionJobs)
+    .innerJoin(recordings, eq(recordings.id, transcriptionJobs.recordingId))
     .where(
       and(
         eq(transcriptionJobs.userId, userId),
         eq(transcriptionJobs.status, "failed"),
-        lt(transcriptionJobs.attempts, 3)
+        lt(transcriptionJobs.attempts, 3),
+        // Nur Parakeet-Jobs werden vom Browser/Server-Parakeet beansprucht;
+        // SAIA-/Sidecar-Jobs gehören der serverseitigen Audio-Queue.
+        eq(recordings.backend, "parakeet")
       )
     )
     .all();
@@ -456,12 +475,19 @@ export function claimJob(userId: string, deviceId: string) {
   }
 
   const pending = db
-    .select()
+    .select({ job: transcriptionJobs })
     .from(transcriptionJobs)
-    .where(and(eq(transcriptionJobs.userId, userId), eq(transcriptionJobs.status, "pending")))
+    .innerJoin(recordings, eq(recordings.id, transcriptionJobs.recordingId))
+    .where(
+      and(
+        eq(transcriptionJobs.userId, userId),
+        eq(transcriptionJobs.status, "pending"),
+        eq(recordings.backend, "parakeet")
+      )
+    )
     .orderBy(transcriptionJobs.createdAt)
     .limit(1)
-    .get();
+    .get()?.job;
 
   if (!pending) return null;
 
@@ -833,6 +859,7 @@ export function listServerQueue(now = new Date()): QueueEntry[] {
     .where(
       and(
         eq(recordings.status, "ready"),
+        eq(recordings.backend, "parakeet"),
         or(
           eq(transcriptionJobs.status, "pending"),
           eq(transcriptionJobs.status, "failed"),

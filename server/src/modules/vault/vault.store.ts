@@ -64,6 +64,7 @@ export function ensureVaultDirs(userId: string): void {
     "raw/journal/answers",
     "raw/meditation",
     "raw/audio",
+    "raw/transcripts",
     "raw/reflections",
     "raw/documents",
     "wiki/people",
@@ -378,4 +379,26 @@ export function verifyVaultIntegrity(userId: string): VaultVerifyResult {
     mismatches,
     missing,
   };
+}
+
+/**
+ * Entfernt eine Rohdatei samt Manifest-Eintrag. Ausschließlich für deduplizierte
+ * Audio-Blobs gedacht, deren Referenzzähler auf 0 gefallen ist (GC). Normale
+ * Raw-Dateien sind write-once und werden nie auf diesem Weg verändert.
+ */
+export function deleteRawFile(userId: string, relPath: string): boolean {
+  const safe = assertRawPath(relPath);
+  const file = resolveUserVaultPath(userId, safe);
+  let deleted = false;
+  if (existsSync(file)) {
+    unlinkSync(file);
+    deleted = true;
+  }
+  const remaining = readManifest(userId).filter((entry) => entry.path !== safe);
+  writeFileSync(
+    manifestPath(userId),
+    remaining.length > 0 ? `${remaining.map((entry) => JSON.stringify(entry)).join("\n")}\n` : "",
+    "utf8"
+  );
+  return deleted;
 }

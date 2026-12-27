@@ -34,6 +34,7 @@
 - **Nutzer & Rollen** – Registrierung, Login und Admin-Rollen; Admins verwalten Nutzer (Rolle, Kapazität, Stammdaten) und können **keine fremden Passwörter zurücksetzen**
 - **KI-Anbieter** – freie Wahl zwischen GWDG Academic Cloud (SAIA), Google Gemini und DeepSeek; eigene, serverseitig verschlüsselte Keys pro Nutzer; persistente Queue mit 1 Req/s, Tagesbudget und 429-/Retry-After-Handling
 - **Privater Vault** – pro Nutzer getrennter, nur über das eigene Konto erreichbarer Bereich unter `VAULT_DIR`: unveränderliche Rohdaten (Write-once, SHA-256-Manifest), Git-versionierte Wiki-/Review-Gerüste, lokaler FTS5-Suchindex (optional `sqlite-vec`) und ein Migrationszentrum in den Einstellungen für Notizen, Tagebuch und Meditationen
+- **Vault-Audio** – Aufnahmen werden beim Upload-Abschluss write-once unter `raw/audio/YYYY/…` abgelegt (SHA-256, Dedupe/Referenzzählung pro Nutzer), aus dem Vault abgespielt und samt bestehendem Transkript in den Vault migriert; weitere Transkriptions-Backends (SAIA, lokaler Sidecar) folgen in Phase 4
 - **Aufgaben** – Titel, Beschreibung, Fälligkeit (Datum + optionale Uhrzeit), mehrere Verantwortliche, Kategorien (Tags)
 - **Aufgaben-Hierarchie** – Subtasks (Parent/Child) mit Baumansicht und Blockierung des Abschlusses bei offenen Kind-Aufgaben
 - **Aufgaben-Verknüpfungen** – bidirektionale Links zwischen Aufgaben mit interaktivem Graph (DAG, via @xyflow/react)
@@ -133,7 +134,7 @@ npm run dev                 # http://localhost:5173 (proxied /api zu 8080)
 
 ```bash
 cd server
-npm test        # Vitest mit In-Memory-Datenbank (323 Tests in 27 Test-Dateien)
+npm test        # Vitest mit In-Memory-Datenbank (330 Tests in 28 Test-Dateien)
 ```
 
 Abgedeckt werden u. a. Auth-Flow (Login/Refresh), Aufgaben-CRUD, Sichtbarkeit privater Aufgaben, Wiederholungslogik, Kategorien, Habits, Planung, Kapazität, Profil-Updates, Migrationen, KI-Provider/-Queue sowie Vault-Isolation, Write-once, Index-Rebuild, Git und das Migrationszentrum.
@@ -343,11 +344,14 @@ und `/api/tasks/ai-mindmap` nutzen diesen Pfad.
   Fortschritt/Abbruch, Index-Rebuild und Integritätsprüfung. Migrierte Einträge werden aus
   den alten Ansichten und Statistiken ausgeblendet; erst der zweite Schritt („Altbestand
   endgültig löschen“) entfernt die Alt-Kopien nach erneuter Hash-Prüfung.
-- **Phase-3-Grenze:** Aufnahmen und Transkripte folgen mit der Audio-Pipeline (Phase 4) und
-  werden bis dahin als „mit Aufnahmen“ ausgewiesen. Die bestehenden Notiz-/Tagebuch-/
-  Meditationsansichten schreiben noch in die Alt-Tabellen; neue Vault-Einträge können über
-  die API angelegt werden. Wiki-Kompilierung, Reflexions-Chat und lokale Embeddings folgen
-  in Phase 6.
+- **Audio (Phase 4):** Originale werden beim Upload-Abschluss in `raw/audio/` abgelegt
+  (Dedupe innerhalb des Nutzers, GC bei letzter Referenz); das Migrationszentrum überführt
+  Alt-Aufnahmen und bestehende Transkripte (`raw/transcripts/`) in den Vault. Backend-Wahl
+  (SAIA Whisper, lokaler Sidecar, optional Parakeet), ffmpeg-Vorverarbeitung und die
+  Client-Format-/IndexedDB-Kaskade folgen im nächsten Schritt. Die bestehenden Notiz-/
+  Tagebuch-/Meditationsansichten schreiben noch in die Alt-Tabellen; neue Vault-Einträge
+  können über die API angelegt werden. Wiki-Kompilierung, Reflexions-Chat und lokale
+  Embeddings folgen in Phase 6.
 - **Schutzgrenze:** keine Verschlüsselung at rest; Host-Root, Docker-Volume und Backups des
   Volumes liegen außerhalb des App-Schutzmodells. Der Index ist eine sensible Kopie.
 
@@ -462,7 +466,7 @@ TaskMaster/
 │   │   ├── db/            # Schema, Migrationen (26 Stück, SCHEMA_VERSION=23), Client, Seed
 │   │   ├── modules/       # Auth, Tasks, KI, Vault, Notizen, Tagebuch, Meditation, Audio, Statistik, Migration …
 │   │   └── middleware/    # JWT-Guards (auth.hooks.ts), Sichtbarkeitsfilter, Error-Handler
-│   └── test/              # Vitest (323 Tests in 27 Dateien, In-Memory-DB)
+│   └── test/              # Vitest (330 Tests in 28 Dateien, In-Memory-DB)
 └── web/                   # React 19 + Vite + MUI PWA
     └── src/
         ├── api/           # Axios-Clients (401-Refresh-Interceptor)

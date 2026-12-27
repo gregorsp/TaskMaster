@@ -13,6 +13,7 @@ import { users } from "../src/db/schema.js";
 import { config } from "../src/config.js";
 import { createPlaybackToken, parsePlaybackToken } from "../src/modules/recordings/playback.token.js";
 import { resetLoginThrottle } from "../src/lib/loginThrottle.js";
+import { resolveUserVaultPath } from "../src/modules/vault/vault.paths.js";
 
 const KEYLEN = 64;
 const PASSWORD = "sicher123456";
@@ -349,10 +350,15 @@ describe("Phase 1 – Playback-Token und Löschung", () => {
     });
     expect(segments.statusCode).toBe(200);
 
+    const rawPath = getRawDb().exec(`SELECT raw_path FROM recordings WHERE id = '${recordingId}'`)[0]
+      .values[0][0] as string | null;
+    expect(rawPath).toMatch(/^raw\/audio\//);
+    const filePath = resolveUserVaultPath(ownerId, rawPath as string);
+    expect(existsSync(filePath)).toBe(true);
+    // Die Staging-Datei im alten AUDIO_DIR wurde nach dem Vault-Umzug entfernt.
     const filename = getRawDb().exec(`SELECT filename FROM recordings WHERE id = '${recordingId}'`)[0]
       .values[0][0] as string;
-    const filePath = path.join(config.audioDir, filename);
-    expect(existsSync(filePath)).toBe(true);
+    expect(existsSync(path.join(config.audioDir, filename))).toBe(false);
 
     const deleted = await app.inject({
       method: "DELETE",

@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { config } from "../../../config.js";
-import { audioFilePath } from "../../recordings/audio.storage.js";
+import { resolveRecordingFilePath } from "../../vault/vault.audio.js";
 import {
   getJobById,
   listServerQueue,
@@ -232,8 +232,8 @@ export async function runTranscriptionBatch(options: RunOptions): Promise<RunSum
         }
 
         try {
-          const filePath = audioFilePath(takenOver.recording.filename);
-          if (!existsSync(filePath)) throw new Error("Audiodatei fehlt auf dem Server");
+          const filePath = resolveRecordingFilePath(takenOver.recording.userId, takenOver.recording);
+          if (!filePath || !existsSync(filePath)) throw new Error("Audiodatei fehlt auf dem Server");
 
           const segments = await engine.transcribe(
             {

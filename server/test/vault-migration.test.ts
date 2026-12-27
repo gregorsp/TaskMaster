@@ -289,7 +289,7 @@ describe("Migrationszentrum", () => {
     expect(before.mode).toBe("manual");
     expect(before.running).toBe(false);
     expect(before.totals).toMatchObject({ total: 5, inVault: 0, remaining: 5, errors: 0, cleaned: 0, deferred: 1 });
-    expect(before.recordings).toMatchObject({ total: 1, migrated: 0, remaining: 1, deferred: true });
+    expect(before.recordings).toMatchObject({ total: 1, migrated: 0, remaining: 1, deferred: false });
     const noteStats = before.domains.find((entry: { domain: string }) => entry.domain === "note");
     expect(noteStats).toMatchObject({ total: 2, inVault: 0, remaining: 2, errors: 0, deferred: 1 });
     expect(before.vault.entries).toBe(0);
