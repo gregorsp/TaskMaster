@@ -81,12 +81,25 @@ services:
       #   auslösen (Backup wird automatisch erstellt). Empfohlen.
       # "true": Migrationen werden beim Start automatisch angewendet
       #   (z. B. für unbeaufsichtigte Updates / CI).
-      # AUTO_MIGRATE: ${AUTO_MIGRATE:-false}
+      AUTO_MIGRATE: ${AUTO_MIGRATE:-false}
       # Verzeichnis für automatisierte Backups vor der Migration.
       # Default: /app/data/backups (innerhalb des Volumes).
-      # BACKUP_DIR: /app/data/backups
+      BACKUP_DIR: ${BACKUP_DIR:-/app/data/backups}
       # Maximale Anzahl aufzubewahrender Backups (älteste werden gelöscht).
-      # BACKUP_KEEP: 5
+      BACKUP_KEEP: ${BACKUP_KEEP:-5}
+      # ------------------------------------------------------------
+      # Audio-/Vault-Ablage und optionale Server-Transkription
+      # ------------------------------------------------------------
+      # Alle Pfade liegen innerhalb des Volumes /app/data und überleben Updates.
+      AUDIO_DIR: ${AUDIO_DIR:-/app/data/audio}
+      MODEL_DIR: ${MODEL_DIR:-/app/data/models}
+      FFMPEG_PATH: ${FFMPEG_PATH:-ffmpeg}
+      # Nächtliche Server-Transkription (Standard aus; lädt einmalig ~670 MB Modell).
+      TRANSCRIBE_SERVER: ${TRANSCRIBE_SERVER:-false}
+      TRANSCRIBE_AT: ${TRANSCRIBE_AT:-03:00}
+      TRANSCRIPTION_TZ: ${TRANSCRIPTION_TZ:-Europe/Berlin}
+      TRANSCRIBE_BUDGET_MINUTES: ${TRANSCRIBE_BUDGET_MINUTES:-240}
+      TRANSCRIBE_JOB_MINUTES: ${TRANSCRIBE_JOB_MINUTES:-120}
 
     # Healthcheck: prüft den /api/health-Endpunkt. CasaOS/Docker starten den
     # Container nach einem Crash automatisch neu (siehe restart).

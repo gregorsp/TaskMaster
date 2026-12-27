@@ -8,6 +8,12 @@
 
 [Deutsche Version](README.md)
 
+> **Note:** This English README is a **historical snapshot** from before Phase 2 and is
+> no longer maintained. Features, configuration, API endpoints and test counts below
+> are outdated. The authoritative, current documentation is the German
+> [README.md](README.md) (AI providers/queue, private Vault, audio pipeline, Task-Agent,
+> Wiki/Reflection, operations and backup/restore).
+
 ---
 
 ## Table of contents

@@ -1,10 +1,43 @@
-import { eq } from "drizzle-orm";
+import { and, eq, inArray, ne, or } from "drizzle-orm";
 import { existsSync, rmSync } from "node:fs";
 import { getDb } from "../../db/client.js";
-import { users, taskAssignees } from "../../db/schema.js";
+import {
+  agentProposalActions,
+  agentProposals,
+  aiDailyUsage,
+  aiJobs,
+  categories,
+  contexts,
+  journalAnswers,
+  journalEntries,
+  journalQuestions,
+  meditationComments,
+  meditationSessions,
+  mindmapBoards,
+  notes,
+  recordings,
+  taskAssignees,
+  taskCategories,
+  taskContexts,
+  taskEvents,
+  taskLinks,
+  taskOccurrences,
+  tasks,
+  transcriptRevisions,
+  transcriptSegments,
+  transcriptionJobs,
+  userAiKeys,
+  userAudioSettings,
+  users,
+  vaultAudioBlobs,
+  vaultMigrationItems,
+  vaultMigrationRuns,
+  vaultMigrationSettings,
+} from "../../db/schema.js";
 import { getProfilePictureUrl, deleteProfilePictureFiles } from "../auth/profile.service.js";
 import { parseCapacity, serializeCapacity, type Capacity } from "../../lib/capacity.js";
 import { userVaultDir } from "../vault/vault.paths.js";
+import { deleteAudioFile } from "../recordings/audio.storage.js";
 
 function userToResponse(user: typeof users.$inferSelect) {
   return {
@@ -122,10 +155,131 @@ export async function deleteUser(id: string): Promise<boolean> {
 
   assertNotLastAdmin(id);
 
-  deleteProfilePictureFiles(existing.profilePicture);
+  // Alle Daten dieses Kontos werden VOR dem Löschen der users-Zeile entfernt.
+  // Viele nutzerbezogene Tabellen haben bewusst kein ON DELETE CASCADE; mit
+  // aktivierten Fremdschlüsseln (`PRAGMA foreign_keys = ON`) würde das Löschen
+  // sonst an einer FK-Verletzung scheitern bzw. verwaiste Klartextdaten
+  // hinterlassen. Reihenfolge: Kind- vor Elterntabellen.
+  const createdTaskIds = db
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(eq(tasks.createdById, id))
+    .all()
+    .map((row) => row.id);
+  const ownedCategoryIds = db
+    .select({ id: categories.id })
+    .from(categories)
+    .where(eq(categories.createdById, id))
+    .all()
+    .map((row) => row.id);
+  const ownedContextIds = db
+    .select({ id: contexts.id })
+    .from(contexts)
+    .where(eq(contexts.createdById, id))
+    .all()
+    .map((row) => row.id);
+  const ownedQuestionIds = db
+    .select({ id: journalQuestions.id })
+    .from(journalQuestions)
+    .where(eq(journalQuestions.userId, id))
+    .all()
+    .map((row) => row.id);
+  const ownedSessionIds = db
+    .select({ id: meditationSessions.id })
+    .from(meditationSessions)
+    .where(eq(meditationSessions.userId, id))
+    .all()
+    .map((row) => row.id);
+  const ownedProposalIds = db
+    .select({ id: agentProposals.id })
+    .from(agentProposals)
+    .where(eq(agentProposals.userId, id))
+    .all()
+    .map((row) => row.id);
+  const ownedRecordings = db.select().from(recordings).where(eq(recordings.userId, id)).all();
+  const ownedRecordingIds = ownedRecordings.map((row) => row.id);
+  const mediaFilenames = ownedRecordings.map((row) => row.filename);
 
-  db.delete(taskAssignees).where(eq(taskAssignees.userId, id)).run();
-  db.delete(users).where(eq(users.id, id)).run();
+  db.transaction((tx) => {
+    // --- Aufgaben ---------------------------------------------------------
+    if (createdTaskIds.length > 0) {
+      // Andere Nutzer behalten ihre Aufgaben; Unteraufgaben eines gelöschten
+      // Projekts werden zu eigenständigen Aufgaben (parentId = NULL).
+      tx.update(tasks)
+        .set({ parentId: null })
+        .where(and(inArray(tasks.parentId, createdTaskIds), ne(tasks.createdById, id)))
+        .run();
+      tx.delete(taskAssignees).where(inArray(taskAssignees.taskId, createdTaskIds)).run();
+      tx.delete(taskCategories).where(inArray(taskCategories.taskId, createdTaskIds)).run();
+      tx.delete(taskContexts).where(inArray(taskContexts.taskId, createdTaskIds)).run();
+      tx.delete(taskEvents).where(inArray(taskEvents.taskId, createdTaskIds)).run();
+      tx.delete(taskOccurrences).where(inArray(taskOccurrences.taskId, createdTaskIds)).run();
+      tx.delete(taskLinks)
+        .where(or(inArray(taskLinks.taskIdA, createdTaskIds), inArray(taskLinks.taskIdB, createdTaskIds)))
+        .run();
+      tx.delete(tasks).where(inArray(tasks.id, createdTaskIds)).run();
+    }
+    // Mitgliedschaften in fremden Aufgaben entfernen; eigene Kommentare/
+    // Abschlussvermerke auf fremden Aufgaben löschen bzw. anonymisieren.
+    tx.delete(taskAssignees).where(eq(taskAssignees.userId, id)).run();
+    tx.delete(taskEvents).where(eq(taskEvents.userId, id)).run();
+    tx.update(tasks).set({ completedById: null }).where(eq(tasks.completedById, id)).run();
+    tx.update(taskOccurrences).set({ completedById: null }).where(eq(taskOccurrences.completedById, id)).run();
+
+    // Kategorien/Kontexte: Zuordnungen auch auf fremden Aufgaben lösen.
+    if (ownedCategoryIds.length > 0) {
+      tx.delete(taskCategories).where(inArray(taskCategories.categoryId, ownedCategoryIds)).run();
+    }
+    tx.delete(categories).where(eq(categories.createdById, id)).run();
+    if (ownedContextIds.length > 0) {
+      tx.delete(taskContexts).where(inArray(taskContexts.contextId, ownedContextIds)).run();
+    }
+    tx.delete(contexts).where(eq(contexts.createdById, id)).run();
+
+    // --- Notizen, Aufnahmen, Transkripte ----------------------------------
+    tx.delete(notes).where(eq(notes.userId, id)).run();
+    if (ownedRecordingIds.length > 0) {
+      tx.delete(transcriptRevisions).where(inArray(transcriptRevisions.recordingId, ownedRecordingIds)).run();
+      tx.delete(transcriptSegments).where(inArray(transcriptSegments.recordingId, ownedRecordingIds)).run();
+      tx.delete(transcriptionJobs).where(inArray(transcriptionJobs.recordingId, ownedRecordingIds)).run();
+    }
+    tx.delete(transcriptionJobs).where(eq(transcriptionJobs.userId, id)).run();
+    tx.delete(recordings).where(eq(recordings.userId, id)).run();
+
+    // --- Tagebuch, Meditation, Mindmaps -----------------------------------
+    tx.delete(journalAnswers).where(eq(journalAnswers.userId, id)).run();
+    if (ownedQuestionIds.length > 0) {
+      tx.delete(journalAnswers).where(inArray(journalAnswers.questionId, ownedQuestionIds)).run();
+    }
+    tx.delete(journalQuestions).where(eq(journalQuestions.userId, id)).run();
+    tx.delete(journalEntries).where(eq(journalEntries.userId, id)).run();
+    tx.delete(meditationComments).where(eq(meditationComments.userId, id)).run();
+    if (ownedSessionIds.length > 0) {
+      tx.delete(meditationComments).where(inArray(meditationComments.sessionId, ownedSessionIds)).run();
+    }
+    tx.delete(meditationSessions).where(eq(meditationSessions.userId, id)).run();
+    tx.delete(mindmapBoards).where(eq(mindmapBoards.userId, id)).run();
+
+    // --- KI-/Vault-Metadaten (haben Cascade, werden aber explizit geräumt) -
+    if (ownedProposalIds.length > 0) {
+      tx.delete(agentProposalActions).where(inArray(agentProposalActions.proposalId, ownedProposalIds)).run();
+    }
+    tx.delete(agentProposals).where(eq(agentProposals.userId, id)).run();
+    tx.delete(aiJobs).where(eq(aiJobs.userId, id)).run();
+    tx.delete(aiDailyUsage).where(eq(aiDailyUsage.userId, id)).run();
+    tx.delete(userAiKeys).where(eq(userAiKeys.userId, id)).run();
+    tx.delete(vaultMigrationItems).where(eq(vaultMigrationItems.userId, id)).run();
+    tx.delete(vaultMigrationRuns).where(eq(vaultMigrationRuns.userId, id)).run();
+    tx.delete(vaultMigrationSettings).where(eq(vaultMigrationSettings.userId, id)).run();
+    tx.delete(vaultAudioBlobs).where(eq(vaultAudioBlobs.userId, id)).run();
+    tx.delete(userAudioSettings).where(eq(userAudioSettings.userId, id)).run();
+
+    tx.delete(users).where(eq(users.id, id)).run();
+  });
+
+  // Dateien erst NACH der erfolgreichen DB-Transaktion entfernen; schlägt die
+  // Transaktion fehl, bleibt der Vault/die Staging-Aufnahme unangetastet.
+  deleteProfilePictureFiles(existing.profilePicture);
 
   // Der private Vault ist an das Konto gebunden und wird nach erfolgreicher
   // Kontolöschung entfernt. (Der Vault ist eine Dateiablage; DB-Kaskaden allein
@@ -137,6 +291,16 @@ export async function deleteUser(id: string): Promise<boolean> {
     }
   } catch (error) {
     console.error("[vault] Konnte Vault-Verzeichnis eines gelöschten Nutzers nicht entfernen:", error);
+  }
+
+  // Staging-/Alt-Aufnahmen in AUDIO_DIR (nicht die migrierten Vault-Originale;
+  // diese liegen im soeben entfernten Vault-Verzeichnis).
+  for (const filename of mediaFilenames) {
+    try {
+      deleteAudioFile(filename);
+    } catch (error) {
+      console.error("[audio] Konnte Aufnahme eines gelöschten Nutzers nicht entfernen:", error);
+    }
   }
 
   return true;

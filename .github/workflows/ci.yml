@@ -38,3 +38,46 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - run: npm ci
       - run: npm run build
+
+  docker:
+    name: Docker (Multi-Arch-Build + Container-Smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build multi-arch image (linux/amd64 + linux/arm64, no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Build amd64 image for the smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: taskmaster:ci
+          cache-from: type=gha
+      - name: Run container and smoke-test
+        run: |
+          set -euo pipefail
+          docker run -d --name taskmaster-smoke -p 18080:8080 \
+            -e JWT_SECRET="$(openssl rand -hex 32)" \
+            -e ADMIN_EMAIL="admin@ci.local" \
+            -e ADMIN_PASSWORD="Ci-Smoke-Admin-2026!" \
+            -e AUTO_MIGRATE=true \
+            taskmaster:ci
+          trap 'docker logs taskmaster-smoke || true; docker rm -f taskmaster-smoke || true' EXIT
+          node scripts/docker-smoke.mjs http://127.0.0.1:18080

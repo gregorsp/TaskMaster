@@ -35,6 +35,7 @@
 - **KI-Anbieter** – freie Wahl zwischen GWDG Academic Cloud (SAIA), Google Gemini und DeepSeek; eigene, serverseitig verschlüsselte Keys pro Nutzer; persistente Queue mit 1 Req/s, Tagesbudget und 429-/Retry-After-Handling
 - **Task-Agent** – Chat mit Werkzeugen (Aufgabenliste, Tages-Slots/Arbeitslast in Pomodoros, Serienvorschau) auf eigenen/zugewiesenen Aufgaben; Änderungen nur als persistente Vorschläge mit serverseitigem Diff, Fingerprint, Ablauf und Bestätigungskarte; kein Vault-Zugriff, kein Löschen, kein `force`/`cascade`
 - **Wiki & Reflexion** – deterministischer Wiki-Compiler ohne KI aus den eigenen Raw-Quellen (Themen, Personen, Ereignisse, Zeitachsen, Muster, Übersicht, Protokoll) mit Prüfkarten statt stillem Überschreiben; Reflexions-/Mentoring-Chat ausschließlich aus dem eigenen Vault mit FTS5-Quellen, geprüften Zitatbezügen `[n]` und write-once gespeicherten Rohreflexionen; Provider-/Modellwahl sichtbar und gespeichert
+- **Betrieb & Löschung** – Admin-Kontolöschung entfernt alle Daten des Kontos (Aufgaben, Notizen, Journal, Meditation, Aufnahmen, Vault, Audio-Staging) transaktional und erhält fremde Daten; Backup-/Restore-/Löschkonzept im Betriebs-Runbook; Multi-Arch-Build und Container-Smoke in CI
 - **Privater Vault** – pro Nutzer getrennter, nur über das eigene Konto erreichbarer Bereich unter `VAULT_DIR`: unveränderliche Rohdaten (Write-once, SHA-256-Manifest), Git-versionierte Wiki-/Review-Gerüste, lokaler FTS5-Suchindex (optional `sqlite-vec`) und ein Migrationszentrum in den Einstellungen für Notizen, Tagebuch und Meditationen
 - **Vault-Audio** – Aufnahmen werden beim Upload-Abschluss write-once unter `raw/audio/YYYY/…` abgelegt (SHA-256, Dedupe/Referenzzählung pro Nutzer), aus dem Vault abgespielt und samt Transkript migriert. Transkription wahlweise über **GWDG SAIA Whisper** (eigener Key, Default mit GWDG-Key), einen **lokalen OpenAI-kompatiblen Sidecar** oder **Parakeet** (lokal, Ogg/WebM); ffmpeg normalisiert auf 16 kHz Mono und entfernt Stille; „Nur lokal“ ist ein harter serverseitiger Deckel; Rohtranskripte bleiben als unveränderliche Vault-Revisionen erhalten. Der Browser nimmt mit MIME-Kaskade (WebM/Opus → WebM → MP4) auf, puffert Aufnahmen zuerst in IndexedDB und lädt sie fortsetzbar hoch; Audiodateien können in den Notizen hochgeladen werden
 - **Aufgaben** – Titel, Beschreibung, Fälligkeit (Datum + optionale Uhrzeit), mehrere Verantwortliche, Kategorien (Tags)
@@ -137,10 +138,10 @@ npm run dev                 # http://localhost:5173 (proxied /api zu 8080)
 
 ```bash
 cd server
-npm test        # Vitest mit In-Memory-Datenbank (388 Tests in 34 Test-Dateien)
+npm test        # Vitest mit In-Memory-Datenbank (390 Tests in 35 Test-Dateien)
 ```
 
-Abgedeckt werden u. a. Auth-Flow (Login/Refresh), Aufgaben-CRUD, Sichtbarkeit privater Aufgaben, Wiederholungslogik, Kategorien, Habits, Planung, Kapazität, Profil-Updates, Migrationen, KI-Provider/-Queue sowie Vault-Isolation, Write-once, Index-Rebuild, Git und das Migrationszentrum.
+Abgedeckt werden u. a. Auth-Flow (Login/Refresh), Aufgaben-CRUD, Sichtbarkeit privater Aufgaben, Wiederholungslogik, Kategorien, Habits, Planung, Kapazität, Profil-Updates, Migrationen, KI-Provider/-Queue, Vault-Isolation, Write-once, Index-Rebuild, Git, Migrationszentrum, Task-Agent, Wiki/Reflexion sowie die vollständige Kontolöschung.
 
 ## Deployment (CasaOS / Raspberry Pi)
 
@@ -149,7 +150,9 @@ Es gibt zwei Wege – für den Pi empfohlen ist **Variante A** (kein Build auf d
 ### Variante A: Fertiges Image von GHCR ziehen (empfohlen)
 
 GitHub Actions baut nach jedem Push ein Multi-Arch-Image und veröffentlicht es als
-`ghcr.io/gregorsp/taskmaster:latest`. Der Pi lädt nur noch das fertige Image.
+`ghcr.io/gregorsp/taskmaster:latest`. Der Pi lädt nur noch das fertige Image. Die CI
+prüft zusätzlich Multi-Arch-Build (`linux/amd64` + `linux/arm64`) und einen
+Container-Smoke (Health/Schema, SPA, Auth-Schutz, Vault, Wiki, Reflexionsroute).
 
 ```bash
 git clone https://github.com/gregorsp/TaskMaster.git
@@ -223,21 +226,44 @@ Platzhalter wie `change-me-in-production` werden beim Start abgelehnt.
 
 ### Backup
 
-Die Daten liegen in der SQLite-Datei im Docker-Volume `taskmaster_data`. Backup:
+**Vollständiges Runbook:** [Backup, Restore und Löschgrenzen](docs/operations/backup-restore-purge.md)
+(Datenorte, konsistentes Backup, Restore-Checkliste, Aufbewahrung, Löschung).
+
+Ein konsistentes Backup umfasst das **gesamte** Daten-Volume `taskmaster_data`:
+SQLite-DB, Vault (Rohdaten inkl. Reflexionen, Wiki/Reviews, Index), Audio, Avatare.
+Die DB wird erst beim Auto-Save (alle 5 s) bzw. beim Graceful Shutdown geschrieben –
+deshalb den Container für das Backup kurz stoppen:
 
 ```bash
+docker compose stop taskmaster
 docker run --rm \
   -v taskmaster_data:/app/data \
   -v "$(pwd):/backup" \
   alpine tar czf /backup/taskmaster-backup-$(date +%F).tgz -C /app/data .
+docker compose start taskmaster
 ```
 
-Ein Backup des Daten-Volumes enthält die SQLite-Datenbank, Audioaufnahmen, den Vault
-(Rohdaten, Wiki, Reviews) und den Suchindex im Klartext. Automatische Migrationsbackups
-enthalten nur die SQLite-Datei, nicht den Vault. Die Admin-Entkopplung schützt die
-Anwendungsoberfläche, nicht das Host-Volume oder Backup-Archiv. Migration-Backups können
-bereits gelöschte Inhalte noch enthalten; sie müssen wie die Datenbank selbst geschützt
-und nach Aufbewahrungsbedarf gelöscht werden.
+Zur Wiederherstellung den Container stoppen, das Daten-Verzeichnis aus dem Archiv
+ersetzen und mit **demselben `JWT_SECRET`** starten (sonst sind gespeicherte KI-Keys
+unlesbar und Tokens ungültig). Bei älterem Schema ggf. Migration über die
+Wartungsoberfläche auslösen; danach `/api/health`, Login, Vault-`verify`, Wiki-Status
+und Suche prüfen. Der Suchindex ist rebuildbar, das ASR-Modell wird bei Bedarf neu
+geladen.
+
+**Schutzgrenze:** DB, Vault, Audio, Avatare und Backups liegen **im Klartext**.
+Backups müssen wie die Produktivdaten geschützt (am besten verschlüsselt) und nach
+Aufbewahrungsbedarf gelöscht werden. Automatische Migrationsbackups (`BACKUP_DIR`,
+`BACKUP_KEEP`) enthalten nur die SQLite-Datei, nicht den Vault, und sind kein
+vollständiges Backup. Backups und Migrationsbackups können bereits gelöschte Inhalte
+noch enthalten.
+
+**Löschen:** Die Admin-Kontolöschung (`DELETE /api/users/:id`, letzter Admin
+geschützt) entfernt alle Daten des Kontos transaktional aus der DB (eigene Aufgaben,
+Notizen, Journal, Meditation, Aufnahmen, Vorschläge, KI-/Vault-Metadaten) und danach
+Profilbild, Vault-Verzeichnis und Audio-Staging. Fremde Aufgaben bleiben bestehen
+(Assignees/Kommentare des Kontos entfernt, `completedById` → NULL, fremde
+Unteraufgaben gelöster Projekte werden eigenständig). Backups werden dadurch nicht
+bereinigt – Aufbewahrung/Verschlüsselung sind Betriebsaufgaben.
 
 ## Konfiguration
 
@@ -545,9 +571,11 @@ Fehlerantworten sind einheitlich: `{ "error": { "code", "message" } }`.
 ```
 TaskMaster/
 ├── .env.example           # Kommentierte Vorlage der Umgebungsvariablen
-├── .github/workflows/     # CI (Build+Test) und Docker-Publish (GHCR Multi-Arch)
+├── .github/workflows/     # CI (Build+Test+Multi-Arch+Container-Smoke) und Docker-Publish (GHCR)
 ├── Dockerfile             # Multi-Stage: Web-Build → Server-Build → Runtime
 ├── docker-compose.yml     # Kommentiertes Compose für Homelab/CasaOS
+├── docs/operations/       # Betriebs-Runbook: Backup, Restore, Löschgrenzen
+├── scripts/docker-smoke.mjs # Container-Smoke (Health, SPA, Auth, Vault, Wiki, Reflexion)
 ├── CONTRIBUTING.md
 ├── LICENSE                # GPL-3.0
 ├── server/                # Fastify + TypeScript Backend
@@ -556,7 +584,7 @@ TaskMaster/
 │   │   ├── db/            # Schema, Migrationen (29 Stück, SCHEMA_VERSION=26), Client, Seed
 │   │   ├── modules/       # Auth, Tasks, Task-Agent, KI, Vault, Wiki, Reflexion, Notizen, Tagebuch, Meditation, Audio, Statistik, Migration …
 │   │   └── middleware/    # JWT-Guards (auth.hooks.ts), Sichtbarkeitsfilter, Error-Handler
-│   └── test/              # Vitest (388 Tests in 34 Dateien, In-Memory-DB)
+│   └── test/              # Vitest (390 Tests in 35 Dateien, In-Memory-DB)
 └── web/                   # React 19 + Vite + MUI PWA
     └── src/
         ├── api/           # Axios-Clients (401-Refresh-Interceptor)
