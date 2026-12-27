@@ -95,6 +95,62 @@ export const aiDailyUsage = sqliteTable(
   (table) => [primaryKey({ columns: [table.userId, table.provider, table.dayKey] })]
 );
 
+/** Migrationszentrum: pro Nutzer gewählter Modus ("manual" | "auto"). */
+export const vaultMigrationSettings = sqliteTable("vault_migration_settings", {
+  userId: text("user_id")
+    .primaryKey()
+    .references(() => users.id, { onDelete: "cascade" }),
+  mode: text("mode").notNull().default("manual"),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+/**
+ * Zuordnung Alt-Daten → Vault-Rohdatei. Eine Zeile pro migriertem Alt-Eintrag
+ * (`status: "done" | "error"`). Nach der endgültigen Löschung der Alt-Kopie
+ * bleibt die Zeile mit `legacyCleanedAt` als Nachweis erhalten.
+ */
+export const vaultMigrationItems = sqliteTable(
+  "vault_migration_items",
+  {
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    domain: text("domain").notNull(),
+    sourceId: text("source_id").notNull(),
+    rawPath: text("raw_path").notNull(),
+    sha256: text("sha256").notNull(),
+    status: text("status").notNull().default("done"),
+    error: text("error"),
+    migratedAt: integer("migrated_at", { mode: "timestamp_ms" }).notNull(),
+    legacyCleanedAt: integer("legacy_cleaned_at", { mode: "timestamp_ms" }),
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.domain, table.sourceId] }),
+    index("idx_vault_migration_items_user_domain").on(table.userId, table.domain),
+  ]
+);
+
+/** Ein Migrationslauf (Fortschritt, Abbruch, Ergebnis) pro Nutzer. */
+export const vaultMigrationRuns = sqliteTable(
+  "vault_migration_runs",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    status: text("status").notNull().default("running"),
+    total: integer("total").notNull().default(0),
+    processed: integer("processed").notNull().default(0),
+    migrated: integer("migrated").notNull().default(0),
+    skipped: integer("skipped").notNull().default(0),
+    failed: integer("failed").notNull().default(0),
+    error: text("error"),
+    startedAt: integer("started_at", { mode: "timestamp_ms" }).notNull(),
+    finishedAt: integer("finished_at", { mode: "timestamp_ms" }),
+  },
+  (table) => [index("idx_vault_migration_runs_user").on(table.userId, table.startedAt)]
+);
+
 export const categories = sqliteTable("categories", {
   id: text("id").primaryKey(),
   name: text("name").notNull(),

@@ -33,6 +33,7 @@
 
 - **Nutzer & Rollen** – Registrierung, Login und Admin-Rollen; Admins verwalten Nutzer (Rolle, Kapazität, Stammdaten) und können **keine fremden Passwörter zurücksetzen**
 - **KI-Anbieter** – freie Wahl zwischen GWDG Academic Cloud (SAIA), Google Gemini und DeepSeek; eigene, serverseitig verschlüsselte Keys pro Nutzer; persistente Queue mit 1 Req/s, Tagesbudget und 429-/Retry-After-Handling
+- **Privater Vault** – pro Nutzer getrennter, nur über das eigene Konto erreichbarer Bereich unter `VAULT_DIR`: unveränderliche Rohdaten (Write-once, SHA-256-Manifest), Git-versionierte Wiki-/Review-Gerüste, lokaler FTS5-Suchindex (optional `sqlite-vec`) und ein Migrationszentrum in den Einstellungen für Notizen, Tagebuch und Meditationen
 - **Aufgaben** – Titel, Beschreibung, Fälligkeit (Datum + optionale Uhrzeit), mehrere Verantwortliche, Kategorien (Tags)
 - **Aufgaben-Hierarchie** – Subtasks (Parent/Child) mit Baumansicht und Blockierung des Abschlusses bei offenen Kind-Aufgaben
 - **Aufgaben-Verknüpfungen** – bidirektionale Links zwischen Aufgaben mit interaktivem Graph (DAG, via @xyflow/react)
@@ -84,6 +85,9 @@ Nicht umgesetzt, aber angedacht:
 | Data Fetching | @tanstack/react-query |
 | Bildverarbeitung | sharp (Profilbilder) |
 | Date-Upload | @fastify/multipart |
+| Suchindex (Vault) | `node:sqlite` (FTS5, optional `sqlite-vec`) – getrennt von der Haupt-DB |
+| Vault-Versionierung | isomorphic-git (lokales Repository pro Nutzer, kein Remote) |
+| Markdown/Frontmatter | Markdown + YAML (`yaml`) |
 | PWA | vite-plugin-pwa |
 | Deployment | Docker (Multi-Arch: `linux/arm64` + `linux/amd64`), Image auf GHCR |
 
@@ -94,6 +98,7 @@ TaskMaster ist ein **Single-Container-Design**:
 - Der Fastify-Server stellt die REST-API unter `/api/*` **und** die gebaute React-App (SPA, Fallback auf `index.html`) aus.
 - Die Datenbank ist eine SQLite-**Datei** (kein separater DB-Prozess) im Docker-Volume `/app/data`.
 - `sql.js` ist ein WebAssembly-Treiber ohne native Module – dadurch läuft das Image auf **ARM64 (Raspberry Pi)** und AMD64 völlig identisch, ohne Kompilier-Toolchain.
+- Der Private Vault liegt als Dateibaum unter `VAULT_DIR` (pro Nutzer ein Namespace mit eigenem Git-Repository und eigenem, rebuildbarem Suchindex). Die Haupt-DB enthält nur Migrations-Metadaten; Vault-Inhalte und Index stehen nie in Admin-Auswertungen oder globalen Suchen.
 - Die Wiederholungslogik basiert auf `rrule` (RFC 5545). Wiederkehrende Aufgaben speichern ihre Regel und ihr Startdatum; aktuelle/überfällige Termine werden zur Laufzeit berechnet.
 
 ## Schnellstart (Entwicklung)
@@ -128,10 +133,10 @@ npm run dev                 # http://localhost:5173 (proxied /api zu 8080)
 
 ```bash
 cd server
-npm test        # Vitest mit In-Memory-Datenbank (102 Tests in 9 Test-Dateien)
+npm test        # Vitest mit In-Memory-Datenbank (323 Tests in 27 Test-Dateien)
 ```
 
-Abgedeckt werden u. a. Auth-Flow (Login/Refresh), Aufgaben-CRUD, Sichtbarkeit privater Aufgaben, Wiederholungslogik, Kategorien, Habits, Planung, Kapazität, Profil-Updates und Migrationen.
+Abgedeckt werden u. a. Auth-Flow (Login/Refresh), Aufgaben-CRUD, Sichtbarkeit privater Aufgaben, Wiederholungslogik, Kategorien, Habits, Planung, Kapazität, Profil-Updates, Migrationen, KI-Provider/-Queue sowie Vault-Isolation, Write-once, Index-Rebuild, Git und das Migrationszentrum.
 
 ## Deployment (CasaOS / Raspberry Pi)
 
@@ -223,10 +228,12 @@ docker run --rm \
   alpine tar czf /backup/taskmaster-backup-$(date +%F).tgz -C /app/data .
 ```
 
-Backups enthalten derzeit die SQLite-Datenbank, Audioaufnahmen und den Vault im Klartext.
-Die Admin-Entkopplung schützt die Anwendungsoberfläche, nicht das Host-Volume oder
-Backup-Archiv. Migration-Backups können bereits gelöschte Inhalte noch enthalten; sie
-müssen wie die Datenbank selbst geschützt und nach Aufbewahrungsbedarf gelöscht werden.
+Ein Backup des Daten-Volumes enthält die SQLite-Datenbank, Audioaufnahmen, den Vault
+(Rohdaten, Wiki, Reviews) und den Suchindex im Klartext. Automatische Migrationsbackups
+enthalten nur die SQLite-Datei, nicht den Vault. Die Admin-Entkopplung schützt die
+Anwendungsoberfläche, nicht das Host-Volume oder Backup-Archiv. Migration-Backups können
+bereits gelöschte Inhalte noch enthalten; sie müssen wie die Datenbank selbst geschützt
+und nach Aufbewahrungsbedarf gelöscht werden.
 
 ## Konfiguration
 
@@ -250,7 +257,7 @@ Unter CasaOS setzt du dieselben Variablen in den App-Einstellungen des Container
 | `BACKUP_DIR` | `<DB_PATH>/backups` | Verzeichnis für automatische Backups vor Migrationen |
 | `BACKUP_KEEP` | `5` | Maximale Anzahl aufzubewahrender Backups |
 | `AUDIO_DIR` | `<DB_PATH>/audio` | Ablage der Audioaufnahmen |
-| `VAULT_DIR` | `<DB_PATH>/vault` | Ablage des pro Nutzer isolierten Private Vault (ab Phase 3 genutzt; im Container `/app/data/vault`) |
+| `VAULT_DIR` | `<DB_PATH>/vault` | Ablage des pro Nutzer isolierten Private Vault (Phase-3-Fundament; im Container `/app/data/vault`) |
 | `TRANSCRIBE_SERVER` | `false` | Nächtliche Transkription auf dem Server ein/aus |
 | `TRANSCRIBE_AT` | `03:00` | Uhrzeit des Laufs (`HH:MM` in `TRANSCRIPTION_TZ`) |
 | `TRANSCRIPTION_TZ` | `Europe/Berlin` | Zeitzone für `TRANSCRIBE_AT` (Docker läuft sonst in UTC) |
@@ -273,6 +280,10 @@ Erläuterungen:
 - **KI-Schlüssel** stehen bewusst **nicht** in Umgebungsvariablen. Jeder Nutzer hinterlegt
   seine eigenen Schlüssel für GWDG SAIA, Google Gemini und DeepSeek in den Einstellungen;
   sie werden AES-256-GCM-verschlüsselt auf dem Server gespeichert und nie zurückgegeben.
+- **`VAULT_DIR`** enthält pro Nutzer einen eigenen Namespace mit Rohdaten, Wiki/Reviews,
+  Git-Repository und Suchindex. Er liegt im Daten-Volume (Container: `/app/data/vault`)
+  und wird nicht von automatischen DB-Migrationsbackups erfasst. Ein Backup des gesamten
+  Volumes schließt ihn ein.
 - **Admin-Grenze:** Admins können fremde Konten nicht per Passwortreset übernehmen und
   sehen in Übersichten/Statistiken nur ihre eigenen Notizen, Aufnahmen, Meditationen und
   Aufgabenstatistiken. Geteilte Aufgaben und Kalender bleiben wie beschrieben sichtbar.
@@ -308,6 +319,37 @@ und `/api/tasks/ai-mindmap` nutzen diesen Pfad.
   Neustart-Verhalten) und unterstützt beide Betriebsarten: Image-Pull und lokalen Build.
 - **`server/src/config.ts`** validiert die Variablen beim Start (zod): ungültige Werte
   beenden den Prozess mit einer klaren Meldung statt mit obskuren Fehlern zur Laufzeit.
+
+### Privater Vault und Migrationszentrum
+
+- **Ablage:** `VAULT_DIR/users/<userId>/` mit `raw/`, `wiki/`, `reviews/`, `index/` und
+  `.manifest.jsonl`; pro Nutzer ein eigenes lokales Git-Repository (kein Remote, kein Push).
+- **Zugriff:** nur über die eigene angemeldete Sitzung (Nutzer-ID ausschließlich aus dem
+  Token). Kein Admin-Zugriff, keine `scope=all`-Sicht. Es gibt bewusst keinen separaten
+  Vault-PIN/Auto-Lock; die Kontosicherheit (starkes Passwort, Login-Schutz,
+  Sitzungswiderruf) ist die Zugangsgrenze.
+- **Write-once:** Rohdateien werden atomar und exklusiv angelegt und nie überschrieben.
+  Identischer Inhalt ist idempotent; abweichender Inhalt liefert `409 VAULT_RAW_CONFLICT`.
+  Jede Datei steht mit SHA-256 im Manifest; `POST /api/vault/verify` prüft die Integrität.
+- **Git:** `wiki/` und `reviews/` werden mit `isomorphic-git` versioniert; `raw/`, `index/`
+  und das Manifest sind per `.gitignore` ausgeschlossen. Commits werden pro Nutzer
+  serialisiert; fehlgeschlagene Commits holt der nächste Commit nach.
+- **Index:** getrennte SQLite-Datei unter `index/` (`node:sqlite`), FTS5 über alle eigenen
+  Markdown-Dateien; optional `sqlite-vec` für lokale Embeddings. Der Index ist jederzeit
+  aus den Dateien neu aufbaubar; ohne Embedding-Modell bleibt FTS5 nutzbar. Es gibt keine
+  Embedding-Aufrufe an Dritt-Anbieter.
+- **Migrationszentrum (Einstellungen):** Statistiken je Domäne (Gesamt, im Vault, noch in
+  Alt-DB, Fehler), Modus „Nur auf Klick“ (Default) oder „Automatisch im Hintergrund“,
+  Fortschritt/Abbruch, Index-Rebuild und Integritätsprüfung. Migrierte Einträge werden aus
+  den alten Ansichten und Statistiken ausgeblendet; erst der zweite Schritt („Altbestand
+  endgültig löschen“) entfernt die Alt-Kopien nach erneuter Hash-Prüfung.
+- **Phase-3-Grenze:** Aufnahmen und Transkripte folgen mit der Audio-Pipeline (Phase 4) und
+  werden bis dahin als „mit Aufnahmen“ ausgewiesen. Die bestehenden Notiz-/Tagebuch-/
+  Meditationsansichten schreiben noch in die Alt-Tabellen; neue Vault-Einträge können über
+  die API angelegt werden. Wiki-Kompilierung, Reflexions-Chat und lokale Embeddings folgen
+  in Phase 6.
+- **Schutzgrenze:** keine Verschlüsselung at rest; Host-Root, Docker-Volume und Backups des
+  Volumes liegen außerhalb des App-Schutzmodells. Der Index ist eine sensible Kopie.
 
 ### Nächtliche Transkription auf dem Server
 
@@ -390,6 +432,19 @@ Fehlerantworten sind einheitlich: `{ "error": { "code", "message" } }`.
 | GET | `/api/daily?date=YYYY-MM-DD` | Tagesansicht (Aufgaben, Habits, Termine) | angemeldet |
 | GET | `/api/migration/status` | Migrationsstatus (Maintenance-Modus) | Admin |
 | POST | `/api/migration/run` | Migration ausführen (mit Backup) | Admin |
+| GET | `/api/vault/status` | Eigener Vault-Status (Einträge, Bytes, Index, Git) | angemeldet (eigener Vault) |
+| GET | `/api/vault/entries?kind=&limit=&offset=` | Eigene Vault-Einträge (Metadaten) | angemeldet (eigener Vault) |
+| POST | `/api/vault/entries` | Neuen Write-once-Eintrag anlegen (`note`/`journal_entry`/`meditation`) | angemeldet (eigener Vault) |
+| GET | `/api/vault/entries/:kind/:id` | Eigener Vault-Eintrag inkl. Frontmatter/Body | angemeldet (eigener Vault) |
+| GET | `/api/vault/search?q=&limit=` | FTS5-Suche im eigenen Vault-Index | angemeldet (eigener Vault) |
+| POST | `/api/vault/index/rebuild` | Suchindex aus Dateien neu aufbauen | angemeldet (eigener Vault) |
+| POST | `/api/vault/verify` | SHA-256-Manifest/Dateien prüfen | angemeldet (eigener Vault) |
+| GET | `/api/vault/git/log?limit=` | Eigene Git-Historie (Wiki/Reviews) | angemeldet (eigener Vault) |
+| GET | `/api/vault/migration/status` | Migrationsstatistik, Modus, letzter Lauf | angemeldet (eigener Vault) |
+| PUT | `/api/vault/migration/settings` | Migrationsmodus (`manual`/`auto`) | angemeldet (eigener Vault) |
+| POST | `/api/vault/migration/run` | Migration starten (202) | angemeldet (eigener Vault) |
+| POST | `/api/vault/migration/abort` | Laufende Migration abbrechen | angemeldet (eigener Vault) |
+| POST | `/api/vault/migration/cleanup` | Migrierte Alt-Kopien endgültig löschen | angemeldet (eigener Vault) |
 
 ## Projektstruktur
 
@@ -404,14 +459,14 @@ TaskMaster/
 ├── server/                # Fastify + TypeScript Backend
 │   ├── src/
 │   │   ├── config.ts      # Env-Konfiguration (zod, kommentiert)
-│   │   ├── db/            # Schema, Migrationen (12 Stück, SCHEMA_VERSION=9), Client, Seed
-│   │   ├── modules/       # Auth, Tasks, Categories, Users, Calendar, Planning, Daily, Migration
+│   │   ├── db/            # Schema, Migrationen (26 Stück, SCHEMA_VERSION=23), Client, Seed
+│   │   ├── modules/       # Auth, Tasks, KI, Vault, Notizen, Tagebuch, Meditation, Audio, Statistik, Migration …
 │   │   └── middleware/    # JWT-Guards (auth.hooks.ts), Sichtbarkeitsfilter, Error-Handler
-│   └── test/              # Vitest (102 Tests in 9 Dateien, In-Memory-DB)
+│   └── test/              # Vitest (323 Tests in 27 Dateien, In-Memory-DB)
 └── web/                   # React 19 + Vite + MUI PWA
     └── src/
         ├── api/           # Axios-Clients (401-Refresh-Interceptor)
-        ├── components/    # Layout, Auth, Tasks (inkl. TaskTree, TaskGraph, TaskForm, Modals)
+        ├── components/    # Layout, Auth, Tasks (inkl. TaskTree, TaskGraph, TaskForm, Modals), Vault-Migrationszentrum
         ├── context/       # Auth, Theme, Notify
         ├── hooks/         # u. a. useOverdueCount (Polling 60 s)
         └── pages/         # Dashboard, Kalender, Matrix, Tagesansicht, Planung, Kategorien, Überfällig, Admin, Profil, Migration

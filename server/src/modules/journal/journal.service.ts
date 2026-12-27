@@ -1,10 +1,22 @@
-import { and, asc, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, notInArray, sql } from "drizzle-orm";
 import { v7 as uuid } from "uuid";
 import { getDb } from "../../db/client.js";
 import { journalAnswers, journalEntries, journalQuestions } from "../../db/schema.js";
 import { listRecordingsForOwners, deleteRecordingsForOwner } from "../recordings/recordings.service.js";
+import { getMigratedLegacyIds, isLegacyMigrated } from "../vault/vault.legacy.js";
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** In den Vault migrierte Einträge sind in den Alt-Ansichten ausgeblendet. */
+function hiddenAnswersCondition(userId: string) {
+  const ids = getMigratedLegacyIds(userId, "journal_answer");
+  return ids.length > 0 ? notInArray(journalAnswers.id, ids) : undefined;
+}
+
+function hiddenEntriesCondition(userId: string) {
+  const ids = getMigratedLegacyIds(userId, "journal_entry");
+  return ids.length > 0 ? notInArray(journalEntries.id, ids) : undefined;
+}
 
 const SEED_QUESTIONS = [
   "Was hast du heute richtig gemacht?",
@@ -132,13 +144,13 @@ export function getDay(userId: string, date: string) {
   const answers = db
     .select()
     .from(journalAnswers)
-    .where(and(eq(journalAnswers.userId, userId), eq(journalAnswers.answerDate, date)))
+    .where(and(eq(journalAnswers.userId, userId), eq(journalAnswers.answerDate, date), hiddenAnswersCondition(userId)))
     .all();
 
   const entries = db
     .select()
     .from(journalEntries)
-    .where(and(eq(journalEntries.userId, userId), eq(journalEntries.entryDate, date)))
+    .where(and(eq(journalEntries.userId, userId), eq(journalEntries.entryDate, date), hiddenEntriesCondition(userId)))
     .orderBy(desc(journalEntries.createdAt))
     .all();
 
@@ -192,7 +204,7 @@ export function updateEntry(userId: string, entryId: string, text: string) {
     .from(journalEntries)
     .where(and(eq(journalEntries.id, entryId), eq(journalEntries.userId, userId)))
     .get();
-  if (!existing) return null;
+  if (!existing || isLegacyMigrated(userId, "journal_entry", entryId)) return null;
   db.update(journalEntries).set({ text, updatedAt: new Date() }).where(eq(journalEntries.id, entryId)).run();
   return db.select().from(journalEntries).where(eq(journalEntries.id, entryId)).get();
 }
@@ -204,7 +216,7 @@ export function deleteEntry(userId: string, entryId: string): boolean {
     .from(journalEntries)
     .where(and(eq(journalEntries.id, entryId), eq(journalEntries.userId, userId)))
     .get();
-  if (!existing) return false;
+  if (!existing || isLegacyMigrated(userId, "journal_entry", entryId)) return false;
   deleteRecordingsForOwner(userId, "journal_entry", existing.id);
   db.delete(journalEntries).where(eq(journalEntries.id, entryId)).run();
   return true;
@@ -232,6 +244,14 @@ export function setAnswer(userId: string, questionId: string, date: string, text
       )
     )
     .get();
+  if (existing && isLegacyMigrated(userId, "journal_answer", existing.id)) {
+    throw Object.assign(
+      new Error(
+        "Diese Antwort wurde bereits in den Vault migriert. Bitte den Altbestand im Migrationszentrum endgültig löschen, bevor du hier neu schreibst."
+      ),
+      { statusCode: 409, code: "VAULT_MIGRATED" }
+    );
+  }
 
   const trimmed = text.trim();
   if (existing) {
@@ -269,7 +289,7 @@ export function deleteAnswer(userId: string, questionId: string, date: string): 
       )
     )
     .get();
-  if (!existing) return false;
+  if (!existing || isLegacyMigrated(userId, "journal_answer", existing.id)) return false;
 
   deleteRecordingsForOwner(userId, "journal_answer", existing.id);
   db.delete(journalAnswers).where(eq(journalAnswers.id, existing.id)).run();
@@ -288,7 +308,13 @@ export function getQuestionHistory(userId: string, questionId: string) {
   const answers = db
     .select()
     .from(journalAnswers)
-    .where(and(eq(journalAnswers.userId, userId), eq(journalAnswers.questionId, questionId)))
+    .where(
+      and(
+        eq(journalAnswers.userId, userId),
+        eq(journalAnswers.questionId, questionId),
+        hiddenAnswersCondition(userId)
+      )
+    )
     .orderBy(desc(journalAnswers.answerDate))
     .all();
 

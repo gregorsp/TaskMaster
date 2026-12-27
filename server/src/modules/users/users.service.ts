@@ -1,8 +1,10 @@
 import { eq } from "drizzle-orm";
+import { existsSync, rmSync } from "node:fs";
 import { getDb } from "../../db/client.js";
 import { users, taskAssignees } from "../../db/schema.js";
 import { getProfilePictureUrl, deleteProfilePictureFiles } from "../auth/profile.service.js";
 import { parseCapacity, serializeCapacity, type Capacity } from "../../lib/capacity.js";
+import { userVaultDir } from "../vault/vault.paths.js";
 
 function userToResponse(user: typeof users.$inferSelect) {
   return {
@@ -124,6 +126,18 @@ export async function deleteUser(id: string): Promise<boolean> {
 
   db.delete(taskAssignees).where(eq(taskAssignees.userId, id)).run();
   db.delete(users).where(eq(users.id, id)).run();
+
+  // Der private Vault ist an das Konto gebunden und wird nach erfolgreicher
+  // Kontolöschung entfernt. (Der Vault ist eine Dateiablage; DB-Kaskaden allein
+  // würden ihn nicht löschen.) Fehler werden geloggt, die Löschung ist bereits erfolgt.
+  try {
+    const vaultDir = userVaultDir(id);
+    if (existsSync(vaultDir)) {
+      rmSync(vaultDir, { recursive: true, force: true });
+    }
+  } catch (error) {
+    console.error("[vault] Konnte Vault-Verzeichnis eines gelöschten Nutzers nicht entfernen:", error);
+  }
 
   return true;
 }

@@ -6,7 +6,7 @@
 - The Fastify server doubles as the SPA host in production: it serves the built React app from `server/public/` (copied from `web/dist/` during Docker build) and falls back to `index.html` for client-side routing.
 - DB is SQLite via `sql.js` (WASM, no native modules). Drizzle ORM for schema + queries. Migrations are in `server/src/db/migrations/`.
 - Nightly server-side transcription (optional, `TRANSCRIBE_SERVER=true`) runs the same Parakeet model in a `worker_threads` worker via `onnxruntime-node`; the only native dependency. Everything else stays toolchain-free.
-- Current schema version: `SCHEMA_VERSION = 22` (defined in `server/src/db/version.ts`). There are 25 migration files (`0000` through `0024`). Migrations from `0017` on are hand-written (no drizzle snapshot) — add the journal entry by hand and keep `when` increasing. (`0020` briefly added goals/time blocks; `0021` removes them again and adds `users.pomodoro_settings`; `0023` adds `users.token_version`; `0024` adds `user_ai_keys`, `ai_jobs`, `ai_daily_usage` and migrates legacy AI keys.)
+- Current schema version: `SCHEMA_VERSION = 23` (defined in `server/src/db/version.ts`). There are 26 migration files (`0000` through `0025`). Migrations from `0017` on are hand-written (no drizzle snapshot) — add the journal entry by hand and keep `when` increasing. (`0020` briefly added goals/time blocks; `0021` removes them again and adds `users.pomodoro_settings`; `0023` adds `users.token_version`; `0024` adds `user_ai_keys`, `ai_jobs`, `ai_daily_usage` and migrates legacy AI keys; `0025` adds `vault_migration_settings`, `vault_migration_items`, `vault_migration_runs`.)
 
 ### Server startup flow
 
@@ -22,6 +22,8 @@ Defined in `server/src/index.ts`:
 4. Auto-save: `startAutoSave()` periodically serializes the in-memory sql.js DB back to the SQLite file on disk.
 5. Graceful shutdown on `SIGINT`/`SIGTERM`: stops auto-save, saves the DB to disk, closes the DB handle.
 
+In normal mode, `index.ts` also starts the AI queue (`startAiQueue`) and the Vault auto-migration scheduler (`startVaultAutoMigrationScheduler`, which first marks interrupted `running` migration runs as failed). Both are stopped on shutdown/restart.
+
 ### App assembly (`server/src/app.ts`)
 
 - Registers plugins in order: `fastifyCookie`, `fastifyCors` (origin: `localhost:5173` in dev, `true` in prod), `fastifyJwt`, `fastifyMultipart` (20 MB limit).
@@ -29,6 +31,7 @@ Defined in `server/src/index.ts`:
 - Sets the global error handler (`middleware/error.handler.ts`) which maps known errors (Zod validation, Fastify errors, custom errors with `statusCode`/`code`) to the uniform `{ error: { code, message } }` shape.
 - Defines inline routes: `GET /api/health` (returns status, version, schemaVersion, migrationRequired), `GET /api/avatars/:filename` (serves profile pictures with path traversal protection and caching).
 - Registers all module route plugins under `/api/*` prefixes. In migration mode, only `/api/migration` is registered.
+- `/api/vault` (owner-only vault APIs) is registered only in normal mode; it has no maintenance-mode or admin variant.
 - If `public/` directory exists (production), registers `fastifyStatic` and a catch-all `setNotFoundHandler` that serves `index.html` for client-side routing. Note: static files are registered with `wildcard: false`, i.e. the file list is read at startup — **restart the server after every web build**. Missing `/assets/*` and unknown `/api/*` paths get a 404 (never `index.html`, which browsers would cache under a `.js` name).
 
 ## Development commands
@@ -85,6 +88,7 @@ All business logic lives under `server/src/modules/`, organized by domain:
 | Transcription | `modules/transcription/` | `/api/transcription` | `transcription.routes.ts`, `overview.service.ts` (overview page: queue, live progress, ETA), `server/` (nightly run: `scheduler.ts`, `runner.ts`, `engine.ts`, `parakeet.ts`, `decode.ts`, `modelStore.ts`, `segments.ts`, `schedule.ts`, `runlog.ts`, `transcribe.worker.ts`) |
 | Stats | `modules/stats/` | `/api/stats` | `stats.routes.ts`, `range.ts` (shared range/timezone/day-grid + comparison period), `tasks.service.ts`, `meditation.service.ts`, `audio.service.ts` (per-day aggregates + realtime factor; also backs the ETA fallback) |
 | KI | `modules/ai/` | — (intern) | `types.ts`, `keyStore.ts` (per-user encrypted keys), `policy.ts` (GWDG allowlist/routing), `gateway.ts` (GWDG/Gemini/DeepSeek HTTP + error/429 parsing), `tokenBucket.ts`, `queue.ts` (persistent `ai_jobs` queue), `service.ts` (`completeForUser`) |
+| Vault | `modules/vault/` | `/api/vault` | `vault.types.ts`, `vault.paths.ts` (namespace + path validation), `vault.markdown.ts` (YAML frontmatter), `vault.store.ts` (write-once raw + SHA-256 manifest), `vault.git.ts` (isomorphic-git + scaffold), `vault.index.ts` (`node:sqlite`, FTS5, optional sqlite-vec), `vault.service.ts` (entries/search/status), `vault.migration.ts` (migration center, cleanup), `vault.legacy.ts` (hide migrated legacy rows), `vault.routes.ts` |
 | Journal | `modules/journal/` | `/api/journal` | `journal.routes.ts`, `journal.service.ts` |
 | Meditation | `modules/meditation/` | `/api/meditation` | `meditation.routes.ts`, `meditation.service.ts` |
 | Migration | `modules/migration/` | `/api/migration` | `migration.routes.ts` |
@@ -114,7 +118,7 @@ Each module follows a consistent pattern:
 
 ### Schema overview (`server/src/db/schema.ts`)
 
-24 Drizzle tables:
+27 Drizzle tables:
 
 | Table | Purpose |
 |---|---|
@@ -142,6 +146,9 @@ Each module follows a consistent pattern:
 | `user_ai_keys` | Encrypted API keys per user + provider (`gwdg`/`gemini`/`deepseek`), composite PK, cascades with user |
 | `ai_jobs` | Persistent KI queue: encrypted prompt/result, provider, purpose, status, attempts, retry timing, errors |
 | `ai_daily_usage` | Local daily provider request budget per user/provider/day |
+| `vault_migration_settings` | Per-user migration mode (`manual` default / `auto`), cascades with user |
+| `vault_migration_items` | Legacy source (`domain` + `source_id`) → raw path/SHA-256, status `done`/`error`, `legacy_cleaned_at`; composite PK; cascades with user |
+| `vault_migration_runs` | One migration run: status (`running`/`done`/`aborted`/`failed`), total/processed/migrated/skipped/failed, error, timestamps |
 
 ### Migration workflow
 
@@ -219,6 +226,18 @@ When changing `server/src/db/schema.ts`:
 - **Kosten/Drosselung:** globales Token-Bucket (`AI_MAX_REQUESTS_PER_SECOND`, Default 1, Kapazität 1) für alle Provider-HTTP-Aufrufe inkl. Modellkatalog; lokales Tagesbudget pro Nutzer+Anbieter (`AI_DAILY_REQUEST_LIMIT`, Default 800) in `ai_daily_usage`. 429 respektiert `Retry-After`, `x-should-retry`, `x-ratelimit-scope`; 5xx/Netzwerk werden bis `AI_MAX_ATTEMPTS` wiederholt, 4xx nicht (GWDG-404 invalidiert den Katalog und darf erneut auflösen). Fehlermeldungen an Clients sind sicher/knapp; `AI_*`-Fehler werden nicht als Stacktrace geloggt.
 - **Bestehende Endpunkte:** `/api/tasks/ai-describe` und `/api/tasks/ai-mindmap` nutzen `modules/ai`; die alte In-Memory-Key-Auflösung und die Server-Fallback-Keys sind entfernt. KI-Fehler tragen `AiFailure` mit `statusCode`/`code`/`retryAfterSec`; der globale Error-Handler übernimmt diese bei 429.
 - **Maintenance-Modus:** Auth bleibt auf alten Schemata (vor 0023/0024) funktionsfähig; `userToResponse` fällt ohne `user_ai_keys` auf die Legacy-Flags zurück, `authGuard`/`getUserAuthState` überspringen den Token-Versionsvergleich, wenn `token_version` noch fehlt. Details/Entscheidungen: `docs/adr/0005-ki-provider-und-job-queue.md`.
+
+### Privater Vault (Phase 3)
+
+- **Namespace:** `<VAULT_DIR>/users/<userId>/` mit `raw/{notes,journal,journal/answers,meditation,audio,reflections,documents}/`, `wiki/{index.md,purpose.md,log.md,people,events,themes,patterns,timeline}/`, `reviews/pending-cards.md`, `index/vault-index.sqlite`, `.manifest.jsonl`, `.git/`. Pfade werden strikt validiert (`vault.paths.ts`: keine `..`, absoluten Pfade, Backslashes; IDs `^[A-Za-z0-9_-]{1,64}$`). **Owner-only:** alle `/api/vault`-Routen nehmen die Nutzer-ID ausschließlich aus `request.user`; `userId`-Query wird ignoriert; es gibt keine Admin-/`scope=all`-Sicht. `deleteUser` entfernt nach erfolgreicher DB-Löschung das Vault-Verzeichnis des Kontos.
+- **Raw write-once:** `vault.store.ts#writeRaw` schreibt atomar exklusiv (Temp + Hardlink, Fallback `COPYFILE_EXCL`). Identischer SHA-256 → idempotent (`created:false`, kein neuer Manifest-Eintrag); abweichend → `409 VAULT_RAW_CONFLICT`, Datei unverändert. `.manifest.jsonl` hält `path/sha256/bytes/kind/sourceId/source/createdAt/recordedAt`. `verifyVaultIntegrity` prüft Existenz/Größe/Hash. Kein Update/Delete auf Raw; neue Inhalte nur als neue ID/Datei.
+- **Markdown:** `vault.markdown.ts` (YAML-Paket `yaml`). `kind`, `title`, `source` (`legacy`/`vault`), `source_id`, `date`, `created_at`/`updated_at`. Legacy-Mapping: Notizen → `raw/notes/YYYY/`, Tagebucheinträge → `raw/journal/YYYY/`, Tagebuch-Antworten → `raw/journal/answers/YYYY/` (mit Frage-Snapshot), Meditationen → `raw/meditation/YYYY/` (Notiz + `## Kommentare`). Frontmatter-Parser ist tolerant; unlesbare Dateien werden beim Index/Listing übersprungen.
+- **Git:** `vault.git.ts` nutzt `isomorphic-git` (lokal, kein Remote). `ensureVaultInitialized` legt Gerüst (`.gitignore`, `wiki/index.md`, `purpose.md`, `log.md`, `reviews/pending-cards.md`, `.gitkeep` in den Wiki-Unterordnern) an und committet. `.gitignore` schließt `raw/`, `index/`, `.manifest.jsonl`, `*.sqlite*` aus. Commits werden per `withVaultGitLock` serialisiert; `commitUnlocked` nutzt die Statusmatrix (add/remove/commit), No-op ohne Änderungen. Fehlgeschlagene Commits werden beim nächsten Commit nachgeholt. `getVaultGitLog`/`listVaultGitFiles` für Historie/Tests.
+- **Index:** `vault.index.ts` nutzt `node:sqlite` (`DatabaseSync`, `allowExtension:true`) → `<vault>/index/vault-index.sqlite` (nicht in Haupt-DB/Backups). Tabellen `docs`, `docs_fts` (FTS5, `unicode61 remove_diacritics 2`), `index_meta`; optional `chunk_meta` + `vec0` (`sqlite-vec`, Kosinus, Dimension in `index_meta.vec_dim`). Suche zerlegt Eingaben in gequotete Prefix-Terme (`"term"*`, AND) → FTS-Operatoren wirkungslos; Suche auf nie initialisiertem Vault liefert `[]` ohne Gerüst. `rebuildVaultIndex` löscht die Indexdatei und scannt `raw/`, `wiki/`, `reviews/` deterministisch (FTS5); Vektoren werden dabei verworfen und müssen neu erzeugt werden. `storeVaultEmbeddings`/`searchVaultVectors` sind die lokalen Vektor-Helfer (Phase 6 erzeugt Embeddings). Keine Embedding-/Drittaufrufe.
+- **Entry-API:** `GET /api/vault/status`, `GET /api/vault/entries?kind=&limit=&offset=`, `POST /api/vault/entries` (`note`/`journal_entry`/`meditation`), `GET /api/vault/entries/:kind/:id` (dort `sourceId`/`id` aus Frontmatter bzw. Pfad), `GET /api/vault/search?q=&limit=`, `POST /api/vault/index/rebuild`, `POST /api/vault/verify`, `GET /api/vault/git/log?limit=`.
+- **Migrationszentrum:** `vault.migration.ts`. Tabellen `vault_migration_settings` (`manual` Default/`auto`), `vault_migration_items` (PK `userId+domain+sourceId`, `raw_path`, `sha256`, `status` `done`/`error`, `error`, `migrated_at`, `legacy_cleaned_at`), `vault_migration_runs`. `buildLegacyCandidates` erzeugt Kandidaten für `note`, `journal_entry`, `journal_answer`, `meditation`; **Einträge mit `recordings` werden nicht textuell migriert**, sondern als `deferred` gezählt (Audio/Transkripte → Phase 4, `recordings.migrated` bleibt 0). `startVaultMigration` legt Run an, `executeMigrationRun` schreibt je Eintrag idempotent (bestehender Done-Eintrag + Datei → skip; sonst `writeRaw`), upsertet Item, baut Index neu, committet; Fehler werden pro Item (`status:"error"`) gespeichert und blockieren andere nicht. Fortschritt wird pro Item persistiert; `abortVaultMigration` wirkt zwischen Einträgen. `configureVaultMigrationForTests({beforeItem})` ist der deterministische Test-Seam. `recoverInterruptedVaultRuns` beim Start; `runVaultAutoMigrationTick` + `startVaultAutoMigrationScheduler` (60 s, unref) für `auto`; `setVaultMigrationMode("auto")` startet sofort, wenn offene Kandidaten existieren.
+- **Ausblenden/Cleanup:** `getMigratedLegacyIds`/`isLegacyMigrated` (`vault.legacy.ts`) blenden `status:"done"`-Quellen in `notes.service` (`findNote`/`listNotes`), `journal.service` (`getDay`, `getQuestionHistory`, Update/Delete/SetAnswer), `meditation.service` (`findSession`, `listSessions`, `getStats`) und `stats/meditation.service` (`loadSessions`/`loadComments`, jeweils nur bei `userId`) aus. `setAnswer` auf eine migrierte Antwort liefert `409 VAULT_MIGRATED`, bis Cleanup erfolgt ist. `cleanupMigratedLegacyData` prüft Manifest/Dateien erneut, überspringt unverifizierte/aufnahmehaltige Einträge und löscht in einer Transaktion die verifizierten Alt-Zeilen (inkl. Meditationskommentare) und setzt `legacy_cleaned_at`; Vault-Dateien/Git bleiben unverändert. `getVaultMigrationStatus` berechnet `total = inVault + remaining`, `cleaned`, `errors`, `deferred`.
+- **Limits Phase 3:** keine Audio-/Transkriptmigration (Phase 4), alte UI schreibt weiter in Alt-Tabellen (Auto-Modus migriert nach), Basis-APIs für Vault-Einträge sind REST-only, keine lokale Embedding-Erzeugung. Details: `docs/adr/0006-vault-fundament.md`.
 
 ### RRULE recurrence is computed at runtime
 
@@ -336,7 +355,7 @@ When changing `server/src/db/schema.ts`:
   - `PlanningPage` — weekly planning grid.
   - `CategoriesPage` — category management (own categories).
   - `ContextsPage` — GTD context management (own contexts).
-  - `SettingsPage` — general/KI/behavior settings (default-private, provider choice + per-provider keys for GWDG/Gemini/DeepSeek, habit confirmation, transcription language, auto-transcribe, pomodoro lengths + sound).
+  - `SettingsPage` — general/KI/behavior settings (default-private, provider choice + per-provider keys for GWDG/Gemini/DeepSeek, `VaultMigrationSection`, habit confirmation, transcription language, auto-transcribe, pomodoro lengths + sound).
   - `AdminPage` — user management (admin only).
   - `ProfilePage` — avatar, master data, capacity (daily pomodoro budget with focus hours from `pomodoroSettings.workMinutes`), password.
   - `AudioPage` — own audio processing overview: queue, live progress + ETA, recent/failed jobs, retry, stats block; no all-users view.
@@ -393,8 +412,8 @@ The `.env` file is git-ignored; use `.env.example` as a template.
 - **Framework**: Vitest (`server/package.json` → `"test": "vitest run"`, `"test:watch": "vitest"`).
 - **Database**: In-memory SQLite (`DB_PATH` is `:memory:` when `NODE_ENV=test`).
 - **HTTP**: Tests use Fastify's `inject()` method to call routes without a running server. Each test file builds a fresh app instance via `buildApp()` and seeds the necessary data.
-- **Current coverage**: 303 tests across 25 test files.
-- New modules have their own files: `notes.test.ts` (11), `journal.test.ts` (5), `meditation.test.ts` (3), `stats.test.ts` (15), `transcription-server.test.ts` (20), `audio-overview.test.ts` (30), `security.test.ts` (10), `startup-guards.test.ts` (6), `ai-policy.test.ts` (10), `ai-gateway.test.ts` (5), `ai-providers.test.ts` (12), `maintenance-auth.test.ts` (1).
+- **Current coverage**: 323 tests across 27 test files.
+- New modules have their own files: `notes.test.ts` (11), `journal.test.ts` (5), `meditation.test.ts` (3), `stats.test.ts` (15), `transcription-server.test.ts` (20), `audio-overview.test.ts` (30), `security.test.ts` (10), `startup-guards.test.ts` (6), `ai-policy.test.ts` (10), `ai-gateway.test.ts` (5), `ai-providers.test.ts` (12), `maintenance-auth.test.ts` (1), `vault.test.ts` (12), `vault-migration.test.ts` (8).
 
 ### Test files
 
@@ -403,7 +422,7 @@ The `.env` file is git-ignored; use `.env.example` as a template.
 | `test/tasks.test.ts` | 53 | Task CRUD, filtering, pagination, visibility, subtasks, links, occurrences, urgency |
 | `test/privacy.test.ts` | 12 | Default-private, subtask inheritance/cascade, link/subtask/sibling filtering, creator-only writes, occurrence scoping, `parentId` validation, no admin bypass, habit invisibility |
 | `test/organization.test.ts` | 19 | Per-user categories + name grouping, contexts CRUD/seeding, status/duration/energy filters, inbox (own/assigned only, projects/subtasks excluded), project derivation, computed urgent filter, weekly review, next-step automation, encrypted AI key |
-| `test/migration.test.ts` | 27 | Migration from old schema versions, 0020/0021 (mindmaps, pomodoro settings, goals/time blocks removed), 0023 (user token version), 0024 (legacy AI keys → user_ai_keys), 0019 data conversion (contexts, title prefixes, energy tags, GTD categories, privacy normalization), backup/restore |
+| `test/migration.test.ts` | 28 | Migration from old schema versions, 0020/0021 (mindmaps, pomodoro settings, goals/time blocks removed), 0023 (user token version), 0024 (legacy AI keys → user_ai_keys), 0025 (vault migration tables), 0019 data conversion (contexts, title prefixes, energy tags, GTD categories, privacy normalization), backup/restore |
 | `test/habits.test.ts` | 15 | Habit creation, completion, occurrence tracking, streaks |
 | `test/planning.test.ts` | 12 | Planning grid, draft/confirm, capacity |
 | `test/capacity.test.ts` | 9 | User capacity CRUD, validation |
@@ -422,6 +441,8 @@ The `.env` file is git-ignored; use `.env.example` as a template.
 | `test/ai-gateway.test.ts` | 5 | Tool-call forwarding/translation for GWDG/Gemini, OpenAI/detail/gateway error shapes, 429 headers, rejected-key handling without leakage |
 | `test/ai-providers.test.ts` | 12 | Per-user multi-provider keys + standard selection, per-user key isolation, GWDG/Gemini/DeepSeek through existing task endpoints, model fallback/blocking, 429 Retry-After, no-retry, 5xx retries, daily budget |
 | `test/maintenance-auth.test.ts` | 1 | Admin login and migration status in maintenance mode on a schema without token_version/user_ai_keys |
+| `test/vault.test.ts` | 12 | Write-once raw store + SHA-256 manifest/verify, path traversal rejection, YAML frontmatter roundtrip, vault entry APIs, owner/admin/session isolation, account deletion removes only own vault, index rebuild determinism + FTS special-character safety, git tracking of wiki/reviews only + idempotent commits + per-user repos, optional sqlite-vec embeddings/KNN/dimension check, hidden migrated legacy notes |
+| `test/vault-migration.test.ts` | 8 | Migration stats, run/idempotence, raw file contents, legacy hide in notes/journal/meditation/stats, cleanup second step, deterministic abort + resume, parallel-run/cleanup refusal, auto mode + scheduler, interrupted-run recovery, raw-conflict error + retry, tamper protection, per-user isolation |
 
 ### Running tests
 
@@ -476,6 +497,9 @@ npm run test:watch   # watch mode, re-runs on file changes
 - **PWA cache in development**: After making frontend changes, the service worker may serve cached files. Do a hard reload (Ctrl+Shift+R) or disable the service worker in DevTools → Application → Service Workers.
 - **sql.js async initialization**: Always `await initDb()` before any DB operations. The `getDb()` function returns the shared Drizzle instance — never try to create a new one.
 - **Visibility filter**: When writing new task queries, always include `visibilityFilter(userId)` from `middleware/visibility.ts` or call `isVisibleToUserSync()`/`isVisibleToUser()`. Missing this is a security bug. There is no admin bypass.
+- **Vault is owner-only**: In `/api/vault` routes never accept a user/owner ID from params/query/body; always use `request.user.id`. Do not add admin scopes for vault data or expose vault paths/index via static files or global stats. Raw files are immutable — use `writeRaw` (write-once) and never overwrite/update them; edits are new revisions or derived `wiki/`/`reviews/` files.
+- **Vault tests/paths**: `configureVaultRootForTests(tempDir)` overrides `VAULT_DIR`; `configureVaultMigrationForTests({beforeItem})` is the test seam for deterministic abort/parallel-run tests. Vault tests create their own temp roots and must not rely on the default test `vaultDir` (shared per pid). `node:sqlite` prints an ExperimentalWarning; that is expected on Node 24. Index rebuilds wipe vectors (not derivable from markdown).
+- **Migrated legacy rows are hidden**: new legacy-data queries in notes/journal/meditation/stats must exclude `getMigratedLegacyIds(userId, domain)` when they are user-scoped, so migrated entries don't reappear in old views. Cleanup must only delete verified raw files and must not touch vault files.
 - **Migration files are immutable**: Never edit an existing migration file. Always create a new one. Old migrations are the source of truth for the DB state they produce.
 - **SCHEMA_VERSION must match**: If you forget to bump `SCHEMA_VERSION` after adding a migration, the server won't detect the migration and will start in maintenance mode or refuse to start.
 - **Zod validation**: All user input in routes is validated with Zod schemas. Errors are caught by the global error handler and returned as 400 with `{ error: { code: "VALIDATION_ERROR", message: "...", issues: [...] } }`.

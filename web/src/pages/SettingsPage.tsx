@@ -7,6 +7,7 @@ import {
 import { CheckCircleOutline as CheckCircleOutlineIcon } from "@mui/icons-material";
 import { useAuth } from "../context/AuthContext";
 import { useNotify } from "../context/NotifyContext";
+import { VaultMigrationSection } from "../components/vault/VaultMigrationSection";
 import {
   updateDefaultPrivate, updateHabitConfirm, updateTranscriptionLanguage,
   saveAiKey, setAiProvider, clearAiKey, updatePomodoroSettings,
@@ -451,6 +452,8 @@ export function SettingsPage() {
           })}
         </RadioGroup>
       </Paper>
+
+      <VaultMigrationSection />
 
       <PomodoroSettingsSection />
 

@@ -159,11 +159,16 @@ describe("Migration – runMigration", () => {
     const db = getDb();
     migrate(db, { migrationsFolder: "./src/db/migrations" });
 
-    // 0024 zurückbauen, damit die Migration auf einem Legacy-Zustand läuft.
+    // 0024 (und die darauf aufbauende 0025) zurückbauen, damit die Migration
+    // auf einem Legacy-Zustand läuft.
     getRawDb().run("DROP TABLE user_ai_keys");
     getRawDb().run("DROP TABLE ai_jobs");
     getRawDb().run("DROP TABLE ai_daily_usage");
+    getRawDb().run("DROP TABLE vault_migration_items");
+    getRawDb().run("DROP TABLE vault_migration_runs");
+    getRawDb().run("DROP TABLE vault_migration_settings");
     getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1794500000000]);
+    getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1794600000000]);
     getRawDb().run("UPDATE app_meta SET value = '21' WHERE key = 'schema_version'");
 
     const uid = uuid();
@@ -187,6 +192,41 @@ describe("Migration – runMigration", () => {
     expect(migrated).toEqual([["deepseek", "legacy.encrypted.value"]]);
     const legacy = getRawDb().exec("SELECT ai_key_encrypted FROM users WHERE id = ?", [uid])[0].values[0][0];
     expect(legacy).toBeNull();
+    closeDb();
+  });
+
+  it("0025: legt die Vault-Migrationstabellen an und erhält bestehende Daten", async () => {
+    await initDb();
+    const db = getDb();
+    migrate(db, { migrationsFolder: "./src/db/migrations" });
+
+    // 0025 zurückbauen, damit die Migration auf einem Legacy-Zustand (Schema 22) läuft.
+    getRawDb().run("DROP TABLE vault_migration_items");
+    getRawDb().run("DROP TABLE vault_migration_runs");
+    getRawDb().run("DROP TABLE vault_migration_settings");
+    getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1794600000000]);
+    getRawDb().run("UPDATE app_meta SET value = '22' WHERE key = 'schema_version'");
+
+    const uid = uuid();
+    db.insert(users).values({
+      id: uid,
+      username: "vault_legacy",
+      email: "vault-legacy@test.com",
+      passwordHash: "salt:hash",
+      displayName: "Vault Legacy",
+      createdAt: new Date(),
+    }).run();
+
+    runMigration();
+
+    const tables = getRawDb()
+      .exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'vault_migration_%' ORDER BY name")[0]
+      .values.map((row) => row[0] as string);
+    expect(tables).toEqual(["vault_migration_items", "vault_migration_runs", "vault_migration_settings"]);
+    const preserved = getRawDb().exec("SELECT COUNT(*) FROM users WHERE id = ?", [uid])[0].values[0][0];
+    expect(preserved).toBe(1);
+    const state = getDbState(db, getRawDb());
+    expect(state.state).toBe("UP_TO_DATE");
     closeDb();
   });
 
@@ -263,6 +303,9 @@ describe("Migration – runMigration", () => {
     getRawDb().run("DROP TABLE IF EXISTS user_ai_keys");
     getRawDb().run("DROP TABLE IF EXISTS ai_jobs");
     getRawDb().run("DROP TABLE IF EXISTS ai_daily_usage");
+    getRawDb().run("DROP TABLE IF EXISTS vault_migration_items");
+    getRawDb().run("DROP TABLE IF EXISTS vault_migration_runs");
+    getRawDb().run("DROP TABLE IF EXISTS vault_migration_settings");
     getRawDb().run("ALTER TABLE users DROP COLUMN pomodoro_settings");
     getRawDb().run("ALTER TABLE users DROP COLUMN token_version");
     getRawDb().run("ALTER TABLE tasks DROP COLUMN pomodoro_minutes");
@@ -355,11 +398,14 @@ describe("Migration – 0019 Nutzer-Organisation", () => {
     getRawDb().run("DROP TABLE IF EXISTS user_ai_keys");
     getRawDb().run("DROP TABLE IF EXISTS ai_jobs");
     getRawDb().run("DROP TABLE IF EXISTS ai_daily_usage");
+    getRawDb().run("DROP TABLE IF EXISTS vault_migration_items");
+    getRawDb().run("DROP TABLE IF EXISTS vault_migration_runs");
+    getRawDb().run("DROP TABLE IF EXISTS vault_migration_settings");
     getRawDb().run("ALTER TABLE users DROP COLUMN pomodoro_settings");
     getRawDb().run("ALTER TABLE users DROP COLUMN token_version");
     getRawDb().run("ALTER TABLE tasks DROP COLUMN pomodoro_minutes");
     getRawDb().run("UPDATE app_meta SET value = '16' WHERE key = 'schema_version'");
-    for (const when of [1794000000000, 1794100000000, 1794200000000, 1794300000000, 1794400000000, 1794500000000]) {
+    for (const when of [1794000000000, 1794100000000, 1794200000000, 1794300000000, 1794400000000, 1794500000000, 1794600000000]) {
       getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [when]);
     }
 

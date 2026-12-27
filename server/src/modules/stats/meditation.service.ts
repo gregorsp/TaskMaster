@@ -1,8 +1,9 @@
-import { and, eq, gte, lte } from "drizzle-orm";
+import { and, eq, gte, lte, notInArray } from "drizzle-orm";
 import { getDb } from "../../db/client.js";
 import { meditationComments, meditationSessions, users } from "../../db/schema.js";
 import { daysBetweenKeys, localDateKey, rangeInfo, shiftDateKey, type ResolvedRange, type StatsRangeInfo } from "./range.js";
 import type { StatsScope } from "./types.js";
+import { getMigratedLegacyIds } from "../vault/vault.legacy.js";
 
 /**
  * Kennzahlen zur Meditation. `actual_duration_sec` ist der Client-Timer und
@@ -158,32 +159,32 @@ function computePeriod(
 }
 
 function loadSessions(from: Date, to: Date, userId?: string): SessionRow[] {
+  const conditions = [gte(meditationSessions.startedAt, from), lte(meditationSessions.startedAt, to)];
+  if (userId) {
+    conditions.push(eq(meditationSessions.userId, userId));
+    const hidden = getMigratedLegacyIds(userId, "meditation");
+    if (hidden.length > 0) conditions.push(notInArray(meditationSessions.id, hidden));
+  }
   return getDb()
     .select()
     .from(meditationSessions)
-    .where(
-      and(
-        gte(meditationSessions.startedAt, from),
-        lte(meditationSessions.startedAt, to),
-        userId ? eq(meditationSessions.userId, userId) : undefined
-      )
-    )
+    .where(and(...conditions))
     .all();
 }
 
 type CommentRow = { userId: string; createdAt: Date };
 
 function loadComments(from: Date, to: Date, userId?: string): CommentRow[] {
+  const conditions = [gte(meditationComments.createdAt, from), lte(meditationComments.createdAt, to)];
+  if (userId) {
+    conditions.push(eq(meditationComments.userId, userId));
+    const hidden = getMigratedLegacyIds(userId, "meditation");
+    if (hidden.length > 0) conditions.push(notInArray(meditationComments.sessionId, hidden));
+  }
   return getDb()
     .select({ userId: meditationComments.userId, createdAt: meditationComments.createdAt })
     .from(meditationComments)
-    .where(
-      and(
-        gte(meditationComments.createdAt, from),
-        lte(meditationComments.createdAt, to),
-        userId ? eq(meditationComments.userId, userId) : undefined
-      )
-    )
+    .where(and(...conditions))
     .all();
 }
 

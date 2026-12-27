@@ -1,8 +1,9 @@
-import { and, desc, eq, inArray, lt, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, lt, notInArray, sql } from "drizzle-orm";
 import { v7 as uuid } from "uuid";
 import { getDb } from "../../db/client.js";
 import { notes, recordings, transcriptionJobs, transcriptSegments } from "../../db/schema.js";
 import { deleteAudioFile } from "../recordings/audio.storage.js";
+import { getMigratedLegacyIds, isLegacyMigrated } from "../vault/vault.legacy.js";
 
 export type NoteKind = "text" | "audio";
 export type TranscriptState = "none" | "pending" | "running" | "done" | "failed";
@@ -41,11 +42,14 @@ function transcriptState(statuses: string[]): TranscriptState {
 }
 
 export function findNote(userId: string, noteId: string) {
-  return getDb()
+  const row = getDb()
     .select()
     .from(notes)
     .where(and(eq(notes.id, noteId), eq(notes.userId, userId)))
     .get();
+  // Bereits in den Vault migrierte Notizen sind in der Alt-Ansicht ausgeblendet.
+  if (!row || isLegacyMigrated(userId, "note", row.id)) return undefined;
+  return row;
 }
 
 export function createNote(userId: string, input: NoteInput) {
@@ -120,6 +124,10 @@ export function listNotes(userId: string, options: ListNotesOptions) {
   const db = getDb();
   const limit = options.limit;
   const conditions = [eq(notes.userId, userId)];
+  const migratedIds = getMigratedLegacyIds(userId, "note");
+  if (migratedIds.length > 0) {
+    conditions.push(notInArray(notes.id, migratedIds));
+  }
 
   if (options.cursor !== undefined) {
     conditions.push(lt(notes.createdAt, new Date(options.cursor)));

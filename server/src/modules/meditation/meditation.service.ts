@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, notInArray } from "drizzle-orm";
 import { v7 as uuid } from "uuid";
 import { getDb } from "../../db/client.js";
 import { meditationComments, meditationSessions } from "../../db/schema.js";
@@ -6,12 +6,19 @@ import {
   deleteRecordingsForOwner,
   listRecordingsForOwners,
 } from "../recordings/recordings.service.js";
+import { getMigratedLegacyIds, isLegacyMigrated } from "../vault/vault.legacy.js";
 
 function isoDate(date: Date): string {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
+}
+
+/** In den Vault migrierte Sitzungen sind in Alt-Ansicht/Statistik ausgeblendet. */
+function hiddenSessionsCondition(userId: string) {
+  const ids = getMigratedLegacyIds(userId, "meditation");
+  return ids.length > 0 ? notInArray(meditationSessions.id, ids) : undefined;
 }
 
 export interface SessionInput {
@@ -41,11 +48,13 @@ export function createSession(userId: string, input: SessionInput) {
 }
 
 export function findSession(userId: string, sessionId: string) {
-  return getDb()
+  const row = getDb()
     .select()
     .from(meditationSessions)
     .where(and(eq(meditationSessions.id, sessionId), eq(meditationSessions.userId, userId)))
     .get();
+  if (!row || isLegacyMigrated(userId, "meditation", row.id)) return undefined;
+  return row;
 }
 
 export function updateSession(
@@ -128,7 +137,7 @@ export function listSessions(userId: string, limit = 50) {
   const sessions = db
     .select()
     .from(meditationSessions)
-    .where(eq(meditationSessions.userId, userId))
+    .where(and(eq(meditationSessions.userId, userId), hiddenSessionsCondition(userId)))
     .orderBy(desc(meditationSessions.startedAt))
     .limit(limit)
     .all();
@@ -153,7 +162,7 @@ export function getStats(userId: string) {
   const sessions = db
     .select()
     .from(meditationSessions)
-    .where(eq(meditationSessions.userId, userId))
+    .where(and(eq(meditationSessions.userId, userId), hiddenSessionsCondition(userId)))
     .all();
 
   const now = Date.now();

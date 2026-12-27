@@ -176,6 +176,13 @@
       "when": 1794500000000,
       "tag": "0024_ai_provider_keys_and_queue",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1794600000000,
+      "tag": "0025_vault_migration",
+      "breakpoints": true
     }
   ]
 }
