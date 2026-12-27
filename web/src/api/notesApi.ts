@@ -1,7 +1,10 @@
 import client from "./client";
+import type { AudioBackend } from "./audioSettingsApi";
 
 export type NoteKind = "text" | "audio";
 export type TranscriptState = "none" | "pending" | "running" | "done" | "failed";
+export type AudioPrivacy = "cloud" | "local_only";
+export type RecordingOwnerType = "note" | "journal_entry" | "journal_answer" | "meditation_session";
 
 export interface NoteListItem {
   id: string;
@@ -48,6 +51,10 @@ export interface NoteRecording {
   createdAt: string;
   job: TranscriptionJob | null;
   segments: TranscriptSegment[];
+  backend?: AudioBackend;
+  privacy?: AudioPrivacy;
+  transcriptRawPath?: string | null;
+  backendModel?: string | null;
 }
 
 export interface NoteDetail {
@@ -96,13 +103,26 @@ export async function deleteNote(id: string): Promise<void> {
   await client.delete(`/notes/${id}`);
 }
 
-export async function createRecordingForOwner(input: {
-  ownerType: "note" | "journal_entry" | "journal_answer" | "meditation_session";
-  ownerId: string;
-  mimeType: string;
-  startedAt?: string;
-}): Promise<{ id: string; expectedSeq: number; language: string }> {
-  const { data } = await client.post("/recordings", input);
+export interface CreateRecordingResponse {
+  id: string;
+  expectedSeq: number;
+  language: string;
+  backend: AudioBackend;
+  privacy: AudioPrivacy;
+}
+
+export async function createRecordingForOwner(
+  input: {
+    ownerType: RecordingOwnerType;
+    ownerId: string;
+    mimeType: string;
+    startedAt?: string;
+  },
+  options?: { skipLoadingIndicator?: boolean }
+): Promise<CreateRecordingResponse> {
+  const { data } = await client.post("/recordings", input, {
+    skipLoadingIndicator: options?.skipLoadingIndicator,
+  });
   return data;
 }
 
@@ -117,9 +137,44 @@ export async function uploadChunk(recordingId: string, seq: number, chunk: Blob)
 export async function completeRecording(
   recordingId: string,
   durationMs: number,
-  byteSize?: number
+  byteSize?: number,
+  options?: { skipLoadingIndicator?: boolean }
 ): Promise<void> {
-  await client.post(`/recordings/${recordingId}/complete`, { durationMs, byteSize });
+  await client.post(
+    `/recordings/${recordingId}/complete`,
+    { durationMs, byteSize },
+    { skipLoadingIndicator: options?.skipLoadingIndicator }
+  );
+}
+
+export interface RawTranscriptResponse {
+  rawPath: string;
+  backend: AudioBackend;
+  model: string | null;
+  text: string;
+  frontmatter: Record<string, unknown>;
+}
+
+export interface RecordingTranscriptionSettingsResponse {
+  id: string;
+  backend: AudioBackend;
+  privacy: AudioPrivacy;
+  jobReset: boolean;
+}
+
+/** Backend/Privacy einer bestehenden Aufnahme ändern; der Server plant den Job neu ein. */
+export async function updateRecordingTranscriptionSettings(
+  recordingId: string,
+  patch: { backend?: AudioBackend; privacy?: AudioPrivacy }
+): Promise<RecordingTranscriptionSettingsResponse> {
+  const { data } = await client.put(`/recordings/${recordingId}/transcription-settings`, patch);
+  return data;
+}
+
+/** Unveränderliche Rohrevision aus dem Vault (nur lesen). */
+export async function getRawTranscript(recordingId: string): Promise<RawTranscriptResponse> {
+  const { data } = await client.get(`/recordings/${recordingId}/raw-transcript`);
+  return data;
 }
 
 export async function putSegments(

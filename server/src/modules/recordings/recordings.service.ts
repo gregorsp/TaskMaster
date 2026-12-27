@@ -241,6 +241,10 @@ export function listRecordingsForOwners(ownerType: RecordingOwnerType, ownerIds:
     durationMs: recording.durationMs,
     language: recording.language,
     status: recording.status,
+    backend: recording.backend,
+    privacy: recording.privacy,
+    transcriptRawPath: recording.transcriptRawPath,
+    backendModel: recording.backendModel,
     startedAt: recording.startedAt,
     segments: segments
       .filter((segment) => segment.recordingId === recording.id)

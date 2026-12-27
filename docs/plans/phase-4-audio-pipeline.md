@@ -4,7 +4,7 @@
 
 **Branch:** `feat/private-ai-vault`
 
-**Grundlage:** [Phase-0-Bericht](phase-0-audit-und-entscheidungen.md), [ADR 0006](../adr/0006-vault-fundament.md), [SAIA-Smoke-Tests](saia-smoke-test-results.md)
+**Grundlage:** [Phase-0-Bericht](phase-0-audit-und-entscheidungen.md), [ADR 0006](../adr/0006-vault-fundament.md), [ADR 0007](../adr/0007-audio-pipeline.md), [SAIA-Smoke-Tests](saia-smoke-test-results.md)
 
 Phase 4 wird in mehreren, jeweils getesteten Schnitten umgesetzt. Dieses Dokument
 beschreibt den aktuellen Stand und die noch offenen Punkte.
@@ -171,6 +171,16 @@ der Standard-Timeout von 5 s war unter 4 parallelen Workern zu knapp (`vitest.co
 - Test-Seam: `configureAudioQueueForTests({preprocess, saia, local, acquire, maxAttempts,
   pollMs})`, `runAudioQueueOnce`, `resetAudioQueueForTests`.
 
+### Aufnahme-API für die UI
+
+- `GET /api/notes/:id` (sowie Tagebuch-/Meditationsdetails) und die Aufnahme-Listen
+  liefern je Aufnahme zusätzlich `backend`, `privacy`, `transcriptRawPath` und
+  `backendModel`.
+- `GET /api/recordings/:id/raw-transcript` (owner-only, fremde/fehlende Aufnahme → 404)
+  liest das unveränderliche Rohtranskript aus dem Vault und liefert `rawPath`, `backend`,
+  `model` (aus dem Frontmatter der Revision, Fallback auf die Aufnahme-Zeile), `text`
+  und `frontmatter`. Ohne Rohtranskript → `404 RAW_TRANSCRIPT_NOT_FOUND`.
+
 ### UI (Audio-Einstellungen)
 
 - `web/src/api/audioSettingsApi.ts` und `web/src/components/settings/AudioSettingsSection.tsx`:
@@ -183,31 +193,103 @@ der Standard-Timeout von 5 s war unter 4 parallelen Workern zu knapp (`vitest.co
 | Prüfung | Ergebnis |
 |---|---|
 | `cd server && npm run build` | erfolgreich |
-| `cd server && npm test` | **342/342 Tests in 30 Dateien grün** |
+| `cd server && npm test` | **343/343 Tests in 30 Dateien grün** |
 | `cd web && npm run build` | `tsc -b` + Vite + PWA erfolgreich |
-| `test/audio-settings.test.ts` (2) | Defaults/Fallback, GWDG-Key-Pflicht, Endpunkt-Validierung (öffentliche/metadata/credentials/query abgelehnt), Backend-/Prompt-Speicherung, Ableitung neuer Aufnahmen, Local-only-Deckel, Job-Reset mit Epoch, Fremdzugriff 404, Parakeet-Aktivierung/Format |
+| `test/audio-settings.test.ts` (3) | Defaults/Fallback, GWDG-Key-Pflicht, Endpunkt-Validierung (öffentliche/metadata/credentials/query abgelehnt), Backend-/Prompt-Speicherung, Ableitung neuer Aufnahmen, Local-only-Deckel, Job-Reset mit Epoch, Fremdzugriff 404, Parakeet-Aktivierung/Format; Backend/Privacy in der Notizantwort und Rohtranskript-Endpunkt (Owner-only, 404 ohne Datei) |
 | `test/audio-pipeline.test.ts` (9) | SAIA-Request/Felder/Speaker-Mapping, v3→v2-Fallback nur bei Modellfehler, 401 ohne Key-Leak, 429 Retry-After, lokaler Sidecar ohne Auth, `silencedetect`-Parsing/Trim-Mapping, echter ffmpeg-Lauf mit synthetischem Audio, SAIA-Queue inkl. Rohtranskript/Trim-Rückabbildung/Editschutz/Revisionen, lokale Queue + Local-only-Deckel + Parakeet-Isolation, Retry-Bis-Limit/Nicht-Retryable/Recovery |
 | `test/migration.test.ts` (30) | 0027-Schema + Rückbau in Bestandstests |
 | ffmpeg | auf dem Entwicklungsrechner vorhanden; Integrationstest mit synthetischem WAV (1 s Stille, 1 s Sinus, 1 s Stille) grün |
 
-## Teil 2b – noch offen
+## Teil 2b – Client-Recorder, Offline-Upload und Aufnahme-UI (umgesetzt)
 
-1. **Client-Recorder/Upload:** MIME-Kaskade `audio/webm;codecs=opus` → `audio/webm` →
-   `audio/mp4`, Dateiendung passend, Secure-Context-Prüfung mit klarer Meldung,
-   `AudioContext.resume()` im User-Click, IndexedDB-first (Blob vollständig vor Upload),
-   idempotenter Upload mit Fortschritt/Resume/Retry ohne Datenverlust, Datei-Upload für
-   `.m4a/.mp3/.wav/.ogg/.webm/.flac`, Offline nur bei bereits geöffneter Sitzung.
-2. **Aufnahme-UI/Backend-Anzeige:** Backend/Privacy pro Aufnahme anzeigen und wechseln
-   (`PUT /api/recordings/:id/transcription-settings`), Rohtranskript vs. bearbeitetes
-   Transkript sichtbar machen; `AudioPage`/`RecordingView` an neue Queue/Backends anbinden.
-3. **Parakeet-Rohtranskripte:** Geräte-Parakeet schreibt weiterhin nur bearbeitbare Segmente;
-   optional später ebenfalls eine Rohrevision erzeugen.
-4. **Tests/Doku:** clientseitige Format-/Retry-/IndexedDB-Tests, ggf. Browser-Smoke,
-   Live-Smoke SAIA mit synthetischem Audio (nur lokaler DSH-Key, nie ausgeben),
-   Docker-/ARM64-Smoke mit ffmpeg (Phase 7).
+### Recorder (`web/src/audio/recorder.ts`)
+
+- MIME-Kaskade `audio/webm;codecs=opus` → `audio/webm` → `audio/mp4`; die Dateiendung
+  vergibt der Server aus dem MIME-Typ (`audio/mp4` → `.m4a`).
+- Secure-Context- und `mediaDevices`-Prüfung mit klaren deutschen Meldungen; `AudioContext`
+  wird im User-Click entsperrt (`resume()`, danach geschlossen).
+- Während der Aufnahme werden 10-s-Chunks ausschließlich im Speicher gesammelt – kein
+  Serveraufruf, keine Server-Aufnahme vor dem Stoppen. Wake Lock und Sichtbarkeits-Hinweis
+  bleiben erhalten.
+- Beim Stoppen wird die vollständige Aufnahme **zuerst** als Pending-Eintrag in IndexedDB
+  gespeichert und erst danach hochgeladen. Ergebnis: `StopResult { recordingId | null,
+  durationMs, truncated, pending }`; `isRecordingActive()` pausiert die automatische
+  Transkription weiterhin.
+- Beendet der Browser die Aufnahme von sich aus (`onstop` ohne `stop()`, z. B. Firefox beim
+  Tab-Wechsel), wird sie als unvollständig markiert, aber genauso lokal gesichert und
+  synchronisiert. Ein doppelter `stop()`-Aufruf teilt dasselbe Promise; der Eintrag bleibt
+  nach einem dritten Aufruf `"Es läuft keine Aufnahme"`.
+
+### IndexedDB-first und fortsetzbarer Upload (`web/src/audio/recordingStore.ts`)
+
+- IndexedDB `taskmaster-audio` / Store `pendingRecordings` (Key `localId`), Eintrag mit
+  Blob, Konto-ID (`userId`), Owner, MIME, Startzeit, Dauer, `recordingId`, `uploadedSeq`,
+  Status/Fehler. Alle Transaktionen werden erst nach `oncomplete` als erfolgreich gemeldet.
+- Der Upload ist idempotent und fortsetzbar: `POST /api/recordings` wird genau einmal
+  ausgeführt und die Server-ID sofort persistiert; danach 1-MiB-Chunks mit `uploadedSeq`-
+  Fortschritt. Ein erneuter Lauf beginnt beim letzten bestätigten Chunk; `409
+  CHUNK_OUT_OF_ORDER` wird über `expectedSeq` abgeglichen (vorhandene Chunks sind
+  Duplikate). `complete` erst am Ende; der Pending-Eintrag wird erst nach erfolgreichem
+  Abschluss gelöscht. Fehler bleiben mit `status: "failed"` und Meldung liegen.
+- `syncPendingRecordings()` läuft sequenziell, wirft nie und teilt sich parallele Aufrufe.
+  Es synchronisiert nur Einträge des aktuell angemeldeten Kontos (`setPendingRecordingUserId`
+  aus `AuthContext`); Einträge anderer Konten bleiben unangetastet, bis das Ursprungskonto
+  wieder angemeldet ist. Ältere Einträge ohne Konto-ID werden wie bisher behandelt.
+- `AuthContext` setzt die Konto-ID und startet den Sync bei Login/Refresh sowie beim
+  `online`-Ereignis; nach erfolgreichem Sync wird `taskmaster:transcription-done` gefeuert,
+  damit offene Ansichten nachladen.
+- `uploadAudioFileAsRecording()` für `.m4a`, `.mp3`, `.wav`, `.ogg`, `.webm`, `.flac`
+  (MIME aus Browser-Typ oder Endung, max. 128 MiB, leere Dateien abgelehnt). Datei-Uploads
+  sind eine bewusste Online-Aktion: kein Pending-Eintrag, nicht fortsetzbar; bei Fehlern
+  löscht die Notizenansicht die neu angelegte leere Notiz bestmöglich.
+
+### Aufnahme-UI
+
+- `RecordingView`: Backend-Chip (`GWDG SAIA (Cloud)` / `Lokaler Sidecar` / `Parakeet
+  (lokal)`), Privacy-Chip (`Nur lokal` mit Schloss / `Cloud erlaubt`), Backend-Auswahl
+  (bei `local_only` wird SAIA nicht angeboten), „Nur lokal erzwingen“ mit Tooltip und
+  Serverfehlermeldungen, Modell-Caption. Wechsel über `PUT /api/recordings/:id/
+  transcription-settings`; die Ansicht lädt danach neu.
+- Dritter Modus „Rohtranskript“: lazy über `GET /api/recordings/:id/raw-transcript`,
+  Cache je Aufnahme/Revision, Lade- und Fehlerzustand mit „Erneut versuchen“, `<pre>`-
+  Darstellung, Kopieren; bearbeitbare Segmente unter „Transkript“ bleiben unverändert.
+- `NotesPage`: „Audiodatei hochladen“ (Audio-Notiz mit Dateinamen-Titel, Upload, Öffnen
+  der Notiz); Pending-Hinweis nach Aufnahme-Stopp statt fälschlicher „unvollständig“-
+  Warnung; Fehlertexte aus dem Recorder werden angezeigt.
+- `JournalSection`: Pending-Aufnahme wird gemeldet, die Transkription übersprungen und die
+  Historie neu geladen; Erfolgsfall unverändert. `MeditationPage` benötigte keine
+  Anpassung (sie ignoriert das `stop()`-Ergebnis und fängt Fehler ab).
+
+### Verifikation Teil 2b
+
+| Prüfung | Ergebnis |
+|---|---|
+| `cd web && npm run build` | `tsc -b` + Vite + PWA + Copy nach `server/public` erfolgreich |
+| `cd server && npm run build && npm test` | **343/343 Tests in 30 Dateien grün** |
+| Headless-Chrome-Smoke (temporäres Harness, nicht im Repo) | **68/68 Assertions** gegen Mock-API: MIME-Wahl/`webm;codecs=opus`, 10-s-Timeslice, 128 kbit/s, `AudioContext.resume`, kein Serveraufruf während der Aufnahme, `StopResult`, doppelter/dritter `stop()`, Offline-Pending + späterer Sync ohne Doppelaufnahme, `409`-Resync, Browser-Stopp (`truncated`), Datei-Upload (`.M4A`→`audio/mp4`, 3 Chunks), Sync wirft nie, IndexedDB-CRUD, beide Fehlerpfade (unsicherer Kontext/Browser ohne Aufnahme) |
+| Live-Smoke SAIA (synthetische deutsche TTS-Aufnahme, 560 KB WAV, lokaler DSH-Key nur zur Laufzeit gelesen, nie geloggt) | **11/11 Schritte grün** (1 SAIA-Request): Default `saia` mit Key, ffmpeg-Trim (`trimmed: true`), Queue `done` in ca. 1,8 s, 3 Segmente mit `SPEAKER_00`, `whisper-large-v3`, Rohtranskript `_r1.md`, `transcript_revisions` = 1, `vault_audio_blobs.refCount` = 1, Original- und Rohdatei im Vault, Owner-Endpunkt liefert Text, FTS-Suche „Fuchs“ = 1 Treffer. Temporäres Skript/Testaudio danach entfernt |
+| `git diff --check` | clean (nur CRLF-Hinweise) |
+
+## Grenzen und bewusst offene Punkte (Phase 4)
+
+- **Offline nur bei geöffneter Sitzung:** Ein Kaltstart ohne Netz ist nicht Teil von v1.
+  Pending-Aufnahmen liegen unverschlüsselt in IndexedDB des Browsers; sie sind kontogebunden
+  und bleiben nach einem Logout liegen, bis das Ursprungskonto wieder angemeldet ist.
+- **Pending-Fehler-UI:** Fehlgeschlagene Pending-Uploads werden nur beim nächsten
+  Login/Refresh/`online` oder manuellen Sync erneut versucht; es gibt keine Liste/Queue-
+  Ansicht und kein Aufräumen dauerhaft unzustellbarer Einträge.
+- **Cross-Tab:** Der In-Flight-Schutz ist pro Tab; zwei Tabs könnten denselben Pending-
+  Eintrag gleichzeitig synchronisieren (kein Web Lock).
+- **Datei-Upload:** nicht fortsetzbar und ohne IndexedDB-Puffer.
+- **Parakeet:** Der Gerätepfad schreibt weiterhin nur bearbeitbare Segmente (keine
+  Rohrevision) und unterstützt nur Ogg/WebM. Ohne GWDG-Key und ohne lokalen Sidecar
+  schlägt z. B. Safari (`audio/mp4`) mit `AUDIO_BACKEND_INCOMPATIBLE` und einem Hinweis auf
+  die Einstellungen fehl.
+- **Docker/ARM64:** ffmpeg ist im Dockerfile installiert, ein Container-Smoke steht wegen
+  fehlender Docker-Laufzeit auf dem Entwicklungsrechner noch aus (Phase 7).
 
 ## Nächster Schritt
 
-Teil 2b: Client-Recorder (MIME-Kaskade, Secure Context, IndexedDB-first, Resume/Retry,
-Datei-Upload), Backend-/Privacy-Anzeige und -Wechsel in der Aufnahme-UI sowie
-Rohtranskript-/Edit-Ansicht; danach Phase 4 final verifizieren und committen.
+Phase 4 ist fachlich abgeschlossen; weiter mit Phase 5 (Task-Agent mit Vorschlags-
+Transaktionen), danach Phase 6 (Wiki-Kompilierung, Reflexions-Chat) und Phase 7 (Härtung,
+Backup/Restore, Docker-/ARM64-Smoke).

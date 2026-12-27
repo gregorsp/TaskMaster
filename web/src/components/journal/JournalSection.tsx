@@ -325,9 +325,23 @@ function QuestionDialog({ questionId, date, onClose, onChanged }: QuestionDialog
     if (!recorder || !questionId) return;
     setBusy(true);
     try {
-      await recorder.stop();
+      const result = await recorder.stop();
       recorderRef.current = null;
       setRecording(false);
+
+      if (result.pending || !result.recordingId) {
+        // Noch kein Server-Job vorhanden: Transkription überspringen, sobald der
+        // Pending-Upload synchronisiert ist, erscheint die Aufnahme in der Historie.
+        notify(
+          "Aufnahme wurde lokal gespeichert und wird bei der nächsten Verbindung hochgeladen.",
+          "warning"
+        );
+        await load();
+        return;
+      }
+      if (result.truncated) {
+        notify("Die Aufnahme wurde unterbrochen und ist unvollständig", "warning");
+      }
 
       try {
         await runAllTranscriptionJobs();
@@ -345,9 +359,12 @@ function QuestionDialog({ questionId, date, onClose, onChanged }: QuestionDialog
       }
       await load();
     } catch (error) {
-      notify(String(error), "error");
+      recorderRef.current = null;
+      setRecording(false);
+      notify(error instanceof Error ? error.message : String(error), "error");
+    } finally {
+      setBusy(false);
     }
-    setBusy(false);
   };
 
   const rename = async () => {

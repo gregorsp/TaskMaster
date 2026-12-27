@@ -10,6 +10,8 @@ import {
 } from "./recordings.service.js";
 import { PLAYBACK_TOKEN_TTL, createPlaybackToken } from "./playback.token.js";
 import { updateRecordingTranscriptionSettings } from "../transcription/audioSettings.service.js";
+import { readRawBuffer } from "../vault/vault.store.js";
+import { parseVaultMarkdown } from "../vault/vault.markdown.js";
 
 const completeSchema = z.object({
   durationMs: z.number().int().min(0).max(24 * 60 * 60 * 1000),
@@ -134,5 +136,38 @@ export async function recordingsRoutes(app: FastifyInstance) {
     const { id } = request.params as { id: string };
     const patch = transcriptionSettingsSchema.parse(request.body ?? {});
     return updateRecordingTranscriptionSettings(user.id, id, patch);
+  });
+
+  app.get("/:id/raw-transcript", async (request, reply) => {
+    const user = request.user as { id: string };
+    const { id } = request.params as { id: string };
+    const recording = getOwnedRecording(user.id, id);
+    if (!recording) {
+      return reply.status(404).send({ error: { code: "NOT_FOUND", message: "Aufnahme nicht gefunden" } });
+    }
+    if (!recording.transcriptRawPath) {
+      return reply.status(404).send({
+        error: { code: "RAW_TRANSCRIPT_NOT_FOUND", message: "Für diese Aufnahme liegt kein Rohtranskript vor." },
+      });
+    }
+    const buffer = readRawBuffer(user.id, recording.transcriptRawPath);
+    if (!buffer) {
+      return reply.status(404).send({
+        error: { code: "RAW_TRANSCRIPT_NOT_FOUND", message: "Rohtranskript-Datei nicht gefunden." },
+      });
+    }
+    const parsed = parseVaultMarkdown(buffer.toString("utf8"));
+    const fm = parsed.frontmatter;
+    // Das Frontmatter beschreibt die Revision, die die Datei tatsächlich erzeugt hat
+    // (die Aufnahme kann inzwischen auf ein anderes Backend umgestellt sein).
+    const fmBackend = typeof fm.backend === "string" ? fm.backend : null;
+    const fmModel = typeof fm.model === "string" ? fm.model : null;
+    return {
+      rawPath: recording.transcriptRawPath,
+      backend: fmBackend ?? recording.backend,
+      model: fmModel ?? recording.backendModel,
+      text: parsed.body,
+      frontmatter: parsed.frontmatter,
+    };
   });
 }

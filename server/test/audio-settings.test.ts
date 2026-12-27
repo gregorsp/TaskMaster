@@ -12,6 +12,16 @@ import { users } from "../src/db/schema.js";
 import { resetLoginThrottle } from "../src/lib/loginThrottle.js";
 import { configureVaultRootForTests } from "../src/modules/vault/vault.paths.js";
 import { configureVaultMigrationForTests } from "../src/modules/vault/vault.migration.js";
+import {
+  appendChunk,
+  completeRecording,
+  createRecording as createRecordingRow,
+} from "../src/modules/recordings/recordings.service.js";
+import { rawTranscriptPath } from "../src/modules/vault/vault.paths.js";
+import { serializeVaultMarkdown } from "../src/modules/vault/vault.markdown.js";
+import { writeRaw } from "../src/modules/vault/vault.store.js";
+import { recordings } from "../src/db/schema.js";
+import { eq } from "drizzle-orm";
 
 const PASSWORD = "audiosettings123";
 
@@ -348,5 +358,64 @@ describe("Audio-Einstellungen pro Nutzer", () => {
     const parakeetWebm = await createRecording(ownerToken, noteSaia, { backend: "parakeet" });
     expect(parakeetWebm.statusCode).toBe(201);
     expect(parakeetWebm.json()).toMatchObject({ backend: "parakeet", privacy: "local_only" });
+  });
+
+  it("liefert Aufnahme-Backend/Privacy mit und gibt das Rohtranskript nur für den Eigentümer heraus", async () => {
+    await saveGwdgKey(ownerToken);
+    const noteId = await createAudioNote(ownerToken);
+    const created = await createRecording(ownerToken, noteId);
+    expect(created.statusCode).toBe(201);
+    expect(created.json()).toMatchObject({ backend: "saia", privacy: "cloud" });
+    const recordingId = created.json().id as string;
+
+    // Direkt einen Upload abschließen (ohne Queue) und ein Rohtranskript anlegen.
+    const direct = createRecordingRow(ownerId, "note", noteId, {
+      mimeType: "audio/webm;codecs=opus",
+      startedAt: new Date("2026-05-02T10:00:00.000Z"),
+    });
+    appendChunk(ownerId, direct.id, 0, Buffer.from("WEBM-RAW-TRANSCRIPT-TEST"));
+    completeRecording(ownerId, direct.id, 1500);
+    const rawPath = rawTranscriptPath(direct.id, new Date("2026-05-02T10:00:00.000Z"), 1);
+    const content = serializeVaultMarkdown(
+      { kind: "transcript", recording_id: direct.id, backend: "saia", model: "whisper-large-v3", revision: 1 },
+      "[00:00–00:01] Rohes Transkript mit Zitrone."
+    );
+    writeRaw(ownerId, { path: rawPath, content, kind: "transcript", sourceId: direct.id, source: "vault" });
+    getDb().update(recordings).set({ transcriptRawPath: rawPath }).where(eq(recordings.id, direct.id)).run();
+
+    // Aufnahme-Daten enthalten Backend/Privacy/Rohtranskript-Pfad.
+    const noteDetail = await app.inject({ method: "GET", url: `/api/notes/${noteId}`, headers: headers(ownerToken) });
+    expect(noteDetail.statusCode).toBe(200);
+    const listed = noteDetail.json().recordings.find((entry: { id: string }) => entry.id === direct.id);
+    expect(listed).toMatchObject({
+      backend: "saia",
+      privacy: "cloud",
+      transcriptRawPath: rawPath,
+    });
+
+    const raw = await app.inject({
+      method: "GET",
+      url: `/api/recordings/${direct.id}/raw-transcript`,
+      headers: headers(ownerToken),
+    });
+    expect(raw.statusCode).toBe(200);
+    expect(raw.json()).toMatchObject({ rawPath, backend: "saia", model: "whisper-large-v3" });
+    expect(raw.json().text).toContain("Rohes Transkript mit Zitrone.");
+    expect(raw.json().frontmatter.kind).toBe("transcript");
+
+    // Fremde Nutzer und nicht vorhandene Rohtranskripte → 404.
+    const foreign = await app.inject({
+      method: "GET",
+      url: `/api/recordings/${direct.id}/raw-transcript`,
+      headers: headers(otherToken),
+    });
+    expect(foreign.statusCode).toBe(404);
+    const noRaw = await app.inject({
+      method: "GET",
+      url: `/api/recordings/${recordingId}/raw-transcript`,
+      headers: headers(ownerToken),
+    });
+    expect(noRaw.statusCode).toBe(404);
+    expect(noRaw.json().error.code).toBe("RAW_TRANSCRIPT_NOT_FOUND");
   });
 });

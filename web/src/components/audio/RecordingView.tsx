@@ -4,7 +4,9 @@ import {
   Box,
   Button,
   Chip,
+  CircularProgress,
   IconButton,
+  MenuItem,
   Paper,
   Stack,
   TextField,
@@ -13,9 +15,33 @@ import {
   Tooltip,
   Typography,
 } from "@mui/material";
-import { Check, Close, ContentCopy, Edit as EditIcon, Pause, PlayArrow } from "@mui/icons-material";
-import { getPlaybackUrl, putSegments, retryJob, type NoteRecording } from "../../api/notesApi";
+import { Check, Close, ContentCopy, Edit as EditIcon, Lock, Pause, PlayArrow } from "@mui/icons-material";
+import {
+  getPlaybackUrl,
+  getRawTranscript,
+  putSegments,
+  retryJob,
+  updateRecordingTranscriptionSettings,
+  type NoteRecording,
+  type RawTranscriptResponse,
+} from "../../api/notesApi";
+import { getAudioSettings, type AudioBackend } from "../../api/audioSettingsApi";
 import { useNotify } from "../../context/NotifyContext";
+
+const BACKEND_LABELS: Record<AudioBackend, string> = {
+  saia: "GWDG SAIA (Cloud)",
+  local: "Lokaler Sidecar",
+  parakeet: "Parakeet (lokal)",
+};
+
+/** Fehlermeldung aus der einheitlichen API-Antwort `{ error: { code, message } }` lesen. */
+function getApiErrorMessage(error: unknown, fallback: string): string {
+  const apiError = (
+    error as { response?: { data?: { error?: { message?: unknown } } } } | null | undefined
+  )?.response?.data?.error;
+  const message = typeof apiError?.message === "string" ? apiError.message.trim() : "";
+  return message || fallback;
+}
 
 function formatMs(ms: number): string {
   const totalSeconds = Math.max(0, Math.floor(ms / 1000));
@@ -68,11 +94,18 @@ export function RecordingView({ recording, onSaved }: Props) {
   const [playing, setPlaying] = useState(false);
   const [currentMs, setCurrentMs] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const [mode, setMode] = useState<"text" | "transcript">("text");
+  const [mode, setMode] = useState<"text" | "transcript" | "raw">("text");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
   const [segments, setSegments] = useState(recording.segments);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [availableBackends, setAvailableBackends] = useState<AudioBackend[] | null>(null);
+  const [rawCache, setRawCache] = useState<Record<string, RawTranscriptResponse>>({});
+  const [rawLoadingId, setRawLoadingId] = useState<string | null>(null);
+  const [rawError, setRawError] = useState<{ recordingId: string; message: string } | null>(null);
+  const rawCacheRef = useRef<Record<string, RawTranscriptResponse>>({});
+  const rawRequestRef = useRef<string | null>(null);
 
   useEffect(() => {
     setSegments(recording.segments);
@@ -110,6 +143,131 @@ export function RecordingView({ recording, onSaved }: Props) {
       audio.removeEventListener("ended", onEnded);
     };
   }, [url]);
+
+  // Backend-Verfügbarkeit einmal laden; ohne Einstellungen bleibt nur das
+  // aktuelle Backend wählbar (Fallback in den abgeleiteten Optionen).
+  useEffect(() => {
+    let cancelled = false;
+    getAudioSettings()
+      .then((settings) => {
+        if (!cancelled) setAvailableBackends(settings.availableBackends);
+      })
+      .catch(() => {
+        if (!cancelled) setAvailableBackends(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const loadRawTranscript = async (recordingId: string, rawPath?: string | null) => {
+    const cached = rawCacheRef.current[recordingId];
+    // Eine neue Rohrevision (geänderter Pfad, z. B. nach Re-Transkription) wird
+    // neu geladen; sonst dient der Cache pro Aufnahme-ID.
+    if (cached && (!rawPath || cached.rawPath === rawPath)) {
+      setRawError(null);
+      return;
+    }
+    if (rawRequestRef.current === recordingId) return;
+    rawRequestRef.current = recordingId;
+    setRawError(null);
+    setRawLoadingId(recordingId);
+    try {
+      const data = await getRawTranscript(recordingId);
+      rawCacheRef.current = { ...rawCacheRef.current, [recordingId]: data };
+      setRawCache(rawCacheRef.current);
+    } catch (err) {
+      setRawError({
+        recordingId,
+        message: getApiErrorMessage(err, "Rohtranskript konnte nicht geladen werden."),
+      });
+    } finally {
+      if (rawRequestRef.current === recordingId) rawRequestRef.current = null;
+      setRawLoadingId((current) => (current === recordingId ? null : current));
+    }
+  };
+
+  // Rohtranskript erst beim Umschalten in den Modus "raw" laden (und je
+  // Aufnahme-ID cachen); Fehler werden im Alert mit Retry angeboten.
+  useEffect(() => {
+    const cached = rawCacheRef.current[recording.id];
+    if (
+      mode === "raw" &&
+      recording.transcriptRawPath &&
+      (!cached || cached.rawPath !== recording.transcriptRawPath) &&
+      rawRequestRef.current !== recording.id
+    ) {
+      void loadRawTranscript(recording.id, recording.transcriptRawPath);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, recording.id, recording.transcriptRawPath]);
+
+  useEffect(() => {
+    if (mode === "raw" && !recording.transcriptRawPath) setMode("text");
+  }, [mode, recording.transcriptRawPath]);
+
+  const currentBackend: AudioBackend | null = recording.backend ?? null;
+  const privacy: "cloud" | "local_only" | null =
+    recording.privacy ?? (currentBackend ? (currentBackend === "saia" ? "cloud" : "local_only") : null);
+
+  // Eindeutige Optionen: verfügbare Backends + das aktuelle. „Nur lokal“ ist
+  // ein harter Deckel – SAIA darf dann nicht angeboten werden.
+  const backendOptions: AudioBackend[] = [];
+  for (const candidate of [...(availableBackends ?? []), ...(currentBackend ? [currentBackend] : [])]) {
+    if (!backendOptions.includes(candidate)) backendOptions.push(candidate);
+  }
+  if (privacy === "local_only") {
+    const saiaIndex = backendOptions.indexOf("saia");
+    if (saiaIndex >= 0) backendOptions.splice(saiaIndex, 1);
+  }
+  const selectedBackendValue =
+    currentBackend && backendOptions.includes(currentBackend) ? currentBackend : "";
+  const rawText = rawCache[recording.id]?.text ?? "";
+
+  const changeBackend = async (next: AudioBackend) => {
+    if (savingSettings || next === currentBackend) return;
+    setSavingSettings(true);
+    try {
+      await updateRecordingTranscriptionSettings(recording.id, { backend: next });
+      notify("Backend geändert – Transkription wird neu eingeplant.");
+      onSaved?.();
+    } catch (err) {
+      notify(getApiErrorMessage(err, "Backend konnte nicht geändert werden."), "error");
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const enforceLocalOnly = async () => {
+    if (savingSettings) return;
+    let target: AudioBackend;
+    if (currentBackend && currentBackend !== "saia") {
+      target = currentBackend;
+    } else {
+      const available = availableBackends ?? [];
+      if (available.includes("local")) {
+        target = "local";
+      } else if (available.includes("parakeet")) {
+        target = "parakeet";
+      } else {
+        notify("Kein lokales Backend verfügbar – bitte zuerst Audio-Einstellungen konfigurieren.", "error");
+        return;
+      }
+    }
+    setSavingSettings(true);
+    try {
+      await updateRecordingTranscriptionSettings(recording.id, {
+        backend: target,
+        privacy: "local_only",
+      });
+      notify("„Nur lokal“ erzwungen – die Aufnahme wird dauerhaft nur lokal verarbeitet.");
+      onSaved?.();
+    } catch (err) {
+      notify(getApiErrorMessage(err, "„Nur lokal“ konnte nicht erzwungen werden."), "error");
+    } finally {
+      setSavingSettings(false);
+    }
+  };
 
   const toggle = async () => {
     const audio = audioRef.current;
@@ -156,7 +314,7 @@ export function RecordingView({ recording, onSaved }: Props) {
   };
 
   const copyText = async () => {
-    const text = segments.map((segment) => segment.text).join(" ");
+    const text = mode === "raw" ? rawText : segments.map((segment) => segment.text).join(" ");
     try {
       await navigator.clipboard.writeText(text);
       notify("Text kopiert");
@@ -170,6 +328,7 @@ export function RecordingView({ recording, onSaved }: Props) {
   );
   const totalMs = recording.durationMs || 0;
   const progress = totalMs > 0 ? Math.min(100, (currentMs / totalMs) * 100) : 0;
+  const copyDisabled = mode === "raw" ? rawText.length === 0 : segments.length === 0;
 
   if (error) {
     return (
@@ -182,6 +341,60 @@ export function RecordingView({ recording, onSaved }: Props) {
   return (
     <Box>
       {url && <audio ref={audioRef} src={url} preload="metadata" />}
+
+      {(currentBackend || privacy || recording.backendModel) && (
+        <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap sx={{ mb: 1 }}>
+          {currentBackend && (
+            <Chip size="small" variant="outlined" label={BACKEND_LABELS[currentBackend] ?? currentBackend} />
+          )}
+          {privacy && (
+            <Chip
+              size="small"
+              variant="outlined"
+              color={privacy === "local_only" ? "success" : "default"}
+              icon={privacy === "local_only" ? <Lock sx={{ fontSize: 14 }} /> : undefined}
+              label={privacy === "local_only" ? "Nur lokal" : "Cloud erlaubt"}
+            />
+          )}
+          {currentBackend && backendOptions.length > 1 && (
+            <TextField
+              select
+              size="small"
+              label="Backend"
+              value={selectedBackendValue}
+              onChange={(event) => void changeBackend(event.target.value as AudioBackend)}
+              disabled={savingSettings}
+              sx={{ minWidth: 200 }}
+            >
+              {backendOptions.map((option) => (
+                <MenuItem key={option} value={option}>
+                  {BACKEND_LABELS[option]}
+                </MenuItem>
+              ))}
+            </TextField>
+          )}
+          {privacy === "cloud" && (
+            <Tooltip title="„Nur lokal“ ist dauerhaft: Die Aufnahme kann danach nicht mehr an einen Cloud-Anbieter gegeben werden.">
+              <span>
+                <Button
+                  size="small"
+                  variant="outlined"
+                  color="warning"
+                  onClick={() => void enforceLocalOnly()}
+                  disabled={savingSettings}
+                >
+                  Nur lokal erzwingen
+                </Button>
+              </span>
+            </Tooltip>
+          )}
+          {recording.backendModel && (
+            <Typography variant="caption" color="text.secondary">
+              Modell: {recording.backendModel}
+            </Typography>
+          )}
+        </Stack>
+      )}
 
       <Stack direction="row" spacing={1} alignItems="center">
         <IconButton onClick={toggle} disabled={!url} aria-label={playing ? "Pause" : "Abspielen"}>
@@ -226,26 +439,35 @@ export function RecordingView({ recording, onSaved }: Props) {
         </Alert>
       )}
 
-      <Stack direction="row" spacing={1} alignItems="center" justifyContent="space-between" sx={{ mt: 1 }}>
+      <Stack
+        direction="row"
+        spacing={1}
+        alignItems="center"
+        justifyContent="space-between"
+        flexWrap="wrap"
+        useFlexGap
+        sx={{ mt: 1 }}
+      >
         <ToggleButtonGroup
           size="small"
           exclusive
           value={mode}
-          onChange={(_event, next: "text" | "transcript" | null) => next && setMode(next)}
+          onChange={(_event, next: "text" | "transcript" | "raw" | null) => next && setMode(next)}
         >
           <ToggleButton value="text">Text</ToggleButton>
           <ToggleButton value="transcript">Transkript</ToggleButton>
+          {recording.transcriptRawPath && <ToggleButton value="raw">Rohtranskript</ToggleButton>}
         </ToggleButtonGroup>
-        <Tooltip title="Text kopieren">
+        <Tooltip title={mode === "raw" ? "Rohtext kopieren" : "Text kopieren"}>
           <span>
-            <IconButton size="small" onClick={copyText} disabled={segments.length === 0}>
+            <IconButton size="small" onClick={copyText} disabled={copyDisabled}>
               <ContentCopy fontSize="small" />
             </IconButton>
           </span>
         </Tooltip>
       </Stack>
 
-      {segments.length === 0 && (
+      {(mode === "text" || mode === "transcript") && segments.length === 0 && (
         <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
           Noch kein Transkript.
         </Typography>
@@ -321,6 +543,52 @@ export function RecordingView({ recording, onSaved }: Props) {
           ))}
         </Stack>
       )}
+
+      {mode === "raw" &&
+        recording.transcriptRawPath &&
+        (rawError?.recordingId === recording.id ? (
+          <Alert
+            severity="error"
+            sx={{ mt: 1 }}
+            action={
+              <Button
+                size="small"
+                color="inherit"
+                onClick={() => void loadRawTranscript(recording.id, recording.transcriptRawPath)}
+              >
+                Erneut versuchen
+              </Button>
+            }
+          >
+            {rawError.message}
+          </Alert>
+        ) : rawLoadingId === recording.id || !rawCache[recording.id] ? (
+          <Stack direction="row" spacing={1} alignItems="center" sx={{ mt: 1 }}>
+            <CircularProgress size={16} />
+            <Typography variant="body2" color="text.secondary">
+              Rohtranskript wird geladen…
+            </Typography>
+          </Stack>
+        ) : (
+          <Box sx={{ mt: 1 }}>
+            <Typography
+              component="pre"
+              variant="body2"
+              sx={{
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-word",
+                fontFamily: "inherit",
+                m: 0,
+                lineHeight: 1.7,
+              }}
+            >
+              {rawCache[recording.id].text}
+            </Typography>
+            <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>
+              Unveränderliche Rohrevision; bearbeitete Segmente stehen unter „Transkript“.
+            </Typography>
+          </Box>
+        ))}
     </Box>
   );
 }

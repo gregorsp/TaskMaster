@@ -3,6 +3,7 @@ import type { User } from "../api/authApi";
 import { logout as apiLogout, refresh } from "../api/authApi";
 import { onAuthExpired } from "../api/client";
 import { listTasks } from "../api/tasksApi";
+import { setPendingRecordingUserId, syncPendingRecordings } from "../audio/recordingStore";
 import { useNotify } from "./NotifyContext";
 
 interface AuthState {
@@ -29,6 +30,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => onAuthExpired(() => setUser(null)), []);
+
+  // Offline gespeicherte Aufnahmen nach Login/Refresh (und sobald die
+  // Verbindung zurück ist) im Hintergrund hochladen; die UI blockiert nicht.
+  const userId = user?.id ?? null;
+  useEffect(() => {
+    setPendingRecordingUserId(userId);
+    if (!userId) return;
+    const resume = () => {
+      void syncPendingRecordings().catch(() => {});
+    };
+    resume();
+    window.addEventListener("online", resume);
+    return () => {
+      window.removeEventListener("online", resume);
+      setPendingRecordingUserId(null);
+    };
+  }, [userId]);
 
   useEffect(() => {
     if (user && !notifiedOverdue.current) {

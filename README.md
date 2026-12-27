@@ -34,7 +34,7 @@
 - **Nutzer & Rollen** – Registrierung, Login und Admin-Rollen; Admins verwalten Nutzer (Rolle, Kapazität, Stammdaten) und können **keine fremden Passwörter zurücksetzen**
 - **KI-Anbieter** – freie Wahl zwischen GWDG Academic Cloud (SAIA), Google Gemini und DeepSeek; eigene, serverseitig verschlüsselte Keys pro Nutzer; persistente Queue mit 1 Req/s, Tagesbudget und 429-/Retry-After-Handling
 - **Privater Vault** – pro Nutzer getrennter, nur über das eigene Konto erreichbarer Bereich unter `VAULT_DIR`: unveränderliche Rohdaten (Write-once, SHA-256-Manifest), Git-versionierte Wiki-/Review-Gerüste, lokaler FTS5-Suchindex (optional `sqlite-vec`) und ein Migrationszentrum in den Einstellungen für Notizen, Tagebuch und Meditationen
-- **Vault-Audio** – Aufnahmen werden beim Upload-Abschluss write-once unter `raw/audio/YYYY/…` abgelegt (SHA-256, Dedupe/Referenzzählung pro Nutzer), aus dem Vault abgespielt und samt Transkript migriert. Transkription wahlweise über **GWDG SAIA Whisper** (eigener Key, Default mit GWDG-Key), einen **lokalen OpenAI-kompatiblen Sidecar** oder **Parakeet** (lokal, Ogg/WebM); ffmpeg normalisiert auf 16 kHz Mono und entfernt Stille; „Nur lokal“ ist ein harter serverseitiger Deckel; Rohtranskripte bleiben als unveränderliche Vault-Revisionen erhalten
+- **Vault-Audio** – Aufnahmen werden beim Upload-Abschluss write-once unter `raw/audio/YYYY/…` abgelegt (SHA-256, Dedupe/Referenzzählung pro Nutzer), aus dem Vault abgespielt und samt Transkript migriert. Transkription wahlweise über **GWDG SAIA Whisper** (eigener Key, Default mit GWDG-Key), einen **lokalen OpenAI-kompatiblen Sidecar** oder **Parakeet** (lokal, Ogg/WebM); ffmpeg normalisiert auf 16 kHz Mono und entfernt Stille; „Nur lokal“ ist ein harter serverseitiger Deckel; Rohtranskripte bleiben als unveränderliche Vault-Revisionen erhalten. Der Browser nimmt mit MIME-Kaskade (WebM/Opus → WebM → MP4) auf, puffert Aufnahmen zuerst in IndexedDB und lädt sie fortsetzbar hoch; Audiodateien können in den Notizen hochgeladen werden
 - **Aufgaben** – Titel, Beschreibung, Fälligkeit (Datum + optionale Uhrzeit), mehrere Verantwortliche, Kategorien (Tags)
 - **Aufgaben-Hierarchie** – Subtasks (Parent/Child) mit Baumansicht und Blockierung des Abschlusses bei offenen Kind-Aufgaben
 - **Aufgaben-Verknüpfungen** – bidirektionale Links zwischen Aufgaben mit interaktivem Graph (DAG, via @xyflow/react)
@@ -135,7 +135,7 @@ npm run dev                 # http://localhost:5173 (proxied /api zu 8080)
 
 ```bash
 cd server
-npm test        # Vitest mit In-Memory-Datenbank (342 Tests in 30 Test-Dateien)
+npm test        # Vitest mit In-Memory-Datenbank (343 Tests in 30 Test-Dateien)
 ```
 
 Abgedeckt werden u. a. Auth-Flow (Login/Refresh), Aufgaben-CRUD, Sichtbarkeit privater Aufgaben, Wiederholungslogik, Kategorien, Habits, Planung, Kapazität, Profil-Updates, Migrationen, KI-Provider/-Queue sowie Vault-Isolation, Write-once, Index-Rebuild, Git und das Migrationszentrum.
@@ -357,8 +357,15 @@ und `/api/tasks/ai-mindmap` nutzen diesen Pfad.
   Retry/Backoff und Tagesbudget; ffmpeg normalisiert auf 16 kHz Mono und entfernt Stille,
   Zeitstempel werden auf das Original zurückgeführt. Rohtranskripte sind unveränderliche
   Vault-Revisionen; Re-Transkription überschreibt keine bearbeiteten Segmente. „Nur lokal“
-  kann nicht zu Cloud geöffnet werden. Die Client-Format-/IndexedDB-Kaskade und die
-  Rohtranskript-Ansicht in der UI folgen im letzten Phase-4-Schritt. Die bestehenden
+  kann nicht zu Cloud geöffnet werden. Der Browser nimmt mit MIME-Kaskade
+  (WebM/Opus → WebM → MP4) auf, prüft den sicheren Kontext, speichert die vollständige
+  Aufnahme zuerst in IndexedDB und lädt sie chunkweise fortsetzbar hoch; ausstehende
+  Aufnahmen werden nach Login/Refresh/`online` dem Ursprungskonto zugeordnet
+  nachgeholt. In den Notizen lassen sich Audiodateien (`.m4a/.mp3/.wav/.ogg/.webm/.flac`)
+  hochladen. Die Aufnahme-Ansicht zeigt Backend und Privacy, erlaubt den Backend-Wechsel
+  bzw. „Nur lokal erzwingen“ und stellt das unveränderliche Rohtranskript neben dem
+  bearbeitbaren Transkript dar. Offline gilt nur für eine geöffnete Sitzung; Datei-Uploads
+  sind nicht fortsetzbar und es gibt noch keine Pending-Verwaltungsansicht. Die bestehenden
   Notiz-/Tagebuch-/Meditationsansichten schreiben noch in die Alt-Tabellen; neue
   Vault-Einträge können über die API angelegt werden. Wiki-Kompilierung, Reflexions-Chat
   und lokale Embeddings folgen in Phase 6.
@@ -476,7 +483,7 @@ TaskMaster/
 │   │   ├── db/            # Schema, Migrationen (26 Stück, SCHEMA_VERSION=23), Client, Seed
 │   │   ├── modules/       # Auth, Tasks, KI, Vault, Notizen, Tagebuch, Meditation, Audio, Statistik, Migration …
 │   │   └── middleware/    # JWT-Guards (auth.hooks.ts), Sichtbarkeitsfilter, Error-Handler
-│   └── test/              # Vitest (342 Tests in 30 Dateien, In-Memory-DB)
+│   └── test/              # Vitest (343 Tests in 30 Dateien, In-Memory-DB)
 └── web/                   # React 19 + Vite + MUI PWA
     └── src/
         ├── api/           # Axios-Clients (401-Refresh-Interceptor)

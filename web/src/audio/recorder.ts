@@ -1,10 +1,25 @@
-import { completeRecording, createRecordingForOwner, uploadChunk } from "../api/notesApi";
+import type { RecordingOwnerType } from "../api/notesApi";
+import {
+  createPendingRecordingId,
+  getPendingRecordingUserId,
+  savePendingRecording,
+  uploadAudioBlobToServer,
+  type PendingRecording,
+} from "./recordingStore";
 
-export type RecordingOwnerType = "note" | "journal_entry" | "journal_answer" | "meditation_session";
+export type { RecordingOwnerType } from "../api/notesApi";
 
-const MIME_CANDIDATES = ["audio/ogg;codecs=opus", "audio/webm;codecs=opus", "audio/webm"];
+/**
+ * MIME-Kaskade: WebM/Opus ist der kleinste gemeinsame Nenner für Chrome,
+ * Firefox und Edge; MP4 ist der Fallback für Safari. Die Endung vergibt der
+ * Server anhand des MIME-Typs (`audio/mp4` → `.m4a`).
+ */
+const MIME_CANDIDATES = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"] as const;
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const SECURE_CONTEXT_ERROR =
+  "Aufnahmen sind nur über HTTPS oder localhost möglich. Bitte die App über eine sichere Verbindung öffnen.";
+const BROWSER_UNSUPPORTED_ERROR = "Dieser Browser unterstützt keine Audioaufnahme.";
+const NO_ACTIVE_RECORDING_ERROR = "Es läuft keine Aufnahme";
 
 let activeRecordings = 0;
 
@@ -14,12 +29,13 @@ export function isRecordingActive(): boolean {
 }
 
 function pickMimeType(): string {
-  for (const candidate of MIME_CANDIDATES) {
-    if (typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(candidate)) {
-      return candidate;
-    }
+  if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") {
+    throw new Error(BROWSER_UNSUPPORTED_ERROR);
   }
-  throw new Error("Dieser Browser kann kein Audio aufnehmen");
+  for (const candidate of MIME_CANDIDATES) {
+    if (MediaRecorder.isTypeSupported(candidate)) return candidate;
+  }
+  throw new Error("Dieser Browser unterstützt kein Audioformat für Aufnahmen.");
 }
 
 export interface StartOptions {
@@ -28,31 +44,46 @@ export interface StartOptions {
 }
 
 export interface StopResult {
-  recordingId: string;
+  /** Server-ID, sobald der Upload abgeschlossen ist; sonst `null`. */
+  recordingId: string | null;
   durationMs: number;
   truncated: boolean;
+  /** `true`, wenn die Aufnahme lokal (IndexedDB) liegt und später hochgeladen wird. */
+  pending: boolean;
 }
 
 /**
- * Aufnahme in 10-s-Chunks, die sofort hochgeladen werden.
+ * Aufnahme mit IndexedDB-first-Upload.
  *
- * Firefox beendet jede Aufnahme, sobald der Tab nicht mehr sichtbar ist —
- * das ist kein Fehlerfall, sondern der Normalfall auf dieser Plattform: die
- * bereits übertragenen Chunks bleiben erhalten, die Aufnahme gilt danach als
- * unvollständig.
+ * Während der Aufnahme werden die 10-s-Blobs ausschließlich im Speicher
+ * gesammelt; es gibt noch keine Server-Aufnahme und keinen Upload. Beim Stoppen
+ * wird die vollständige Aufnahme zuerst als Pending-Eintrag in IndexedDB
+ * gespeichert und erst danach hochgeladen. Schlägt der Upload fehl (offline,
+ * Serverfehler), bleibt der Eintrag erhalten und `stop()` liefert
+ * `{ recordingId: null, pending: true }`; `syncPendingRecordings()` setzt den
+ * Upload später fort.
+ *
+ * Firefox beendet jede Aufnahme, sobald der Tab nicht mehr sichtbar ist — das
+ * ist kein Fehlerfall, sondern der Normalfall auf dieser Plattform. Feuert
+ * `onstop` ohne vorheriges `stop()`, gilt die Aufnahme als vom Browser beendet
+ * (`truncated: true`), wird aber genauso lokal gespeichert und synchronisiert.
  */
 export class AudioRecorder {
   private mediaRecorder: MediaRecorder | null = null;
   private stream: MediaStream | null = null;
-  private recordingId: string | null = null;
+  private localId: string | null = null;
+  private ownerType: RecordingOwnerType | null = null;
+  private ownerId: string | null = null;
+  private mimeType = "";
   private startedAt = 0;
-  private seq = 0;
-  private pending: Blob[] = [];
-  private draining: Promise<void> | null = null;
+  private startedAtIso = "";
+  private chunks: Blob[] = [];
+  private recordingId: string | null = null;
   private stopResolve: ((result: StopResult) => void) | null = null;
+  private stopPromise: Promise<StopResult> | null = null;
+  private finishPromise: Promise<void> | null = null;
+  private stopInitiated = false;
   private stoppedByBrowser = false;
-  private finishing = false;
-  private uploadedBytes = 0;
   private countedActive = false;
   private wakeLock: { release: () => Promise<void> } | null = null;
   private visibilityHandler: (() => void) | null = null;
@@ -65,189 +96,278 @@ export class AudioRecorder {
     return this.startedAt ? Date.now() - this.startedAt : 0;
   }
 
+  /** Server-ID der letzten abgeschlossenen Aufnahme; während der Aufnahme `null`. */
   get activeRecordingId(): string | null {
     return this.recordingId;
   }
 
+  /** Lokale Pending-ID, solange aufgenommen oder hochgeladen wird. */
+  get activeLocalId(): string | null {
+    return this.localId;
+  }
+
   async start(options: StartOptions): Promise<void> {
+    if (this.mediaRecorder || this.finishPromise) {
+      throw new Error("Es läuft bereits eine Aufnahme");
+    }
+    // Vor getUserMedia prüfen: In unsicheren Kontexten ist `mediaDevices`
+    // undefined und die Fehlermeldung wäre sonst nicht hilfreich.
+    if (!window.isSecureContext) {
+      throw new Error(SECURE_CONTEXT_ERROR);
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error(BROWSER_UNSUPPORTED_ERROR);
+    }
     const mimeType = pickMimeType();
 
-    this.stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        channelCount: 1,
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false,
-      },
-    });
+    // AudioContext im User-Click entsperren (v. a. iOS/Safari). Das ist
+    // optional; Fehler dürfen die Aufnahme nicht verhindern.
+    await this.unlockAudioContext();
 
-    const created = await createRecordingForOwner({
-      ownerType: options.ownerType,
-      ownerId: options.ownerId,
-      mimeType,
-      startedAt: new Date().toISOString(),
-    });
+    try {
+      this.stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+      });
 
-    this.recordingId = created.id;
-    this.seq = 0;
-    this.pending = [];
-    this.draining = null;
-    this.uploadedBytes = 0;
-    this.finishing = false;
-    this.stoppedByBrowser = false;
-    this.startedAt = Date.now();
+      this.mimeType = mimeType;
+      this.ownerType = options.ownerType;
+      this.ownerId = options.ownerId;
+      this.localId = createPendingRecordingId();
+      this.recordingId = null;
+      this.startedAt = Date.now();
+      this.startedAtIso = new Date(this.startedAt).toISOString();
+      this.chunks = [];
+      this.stopResolve = null;
+      this.stopPromise = null;
+      this.finishPromise = null;
+      this.stopInitiated = false;
+      this.stoppedByBrowser = false;
 
-    const recorder = new MediaRecorder(this.stream, { mimeType, audioBitsPerSecond: 128_000 });
-    this.mediaRecorder = recorder;
+      const recorder = new MediaRecorder(this.stream, {
+        mimeType,
+        audioBitsPerSecond: 128_000,
+      });
+      this.mediaRecorder = recorder;
 
-    recorder.ondataavailable = (event: BlobEvent) => {
-      if (event.data.size > 0) this.enqueue(event.data);
-    };
+      recorder.ondataavailable = (event: BlobEvent) => {
+        // Nur sammeln: Der Server sieht die Aufnahme erst nach dem Stoppen.
+        if (event.data.size > 0) this.chunks.push(event.data);
+      };
 
-    recorder.onstop = () => {
-      const durationMs = this.elapsedMs;
-      void this.finish(durationMs);
-    };
+      recorder.onstop = () => {
+        // onstop ohne vorheriges stop() heißt: Der Browser hat die Aufnahme
+        // selbst beendet (z. B. Firefox beim Verstecken des Tabs).
+        if (!this.stopInitiated) this.stoppedByBrowser = true;
+        const durationMs = this.elapsedMs;
+        void this.beginFinish(durationMs);
+      };
 
-    this.visibilityHandler = () => {
-      if (document.visibilityState === "visible") {
-        void this.requestWakeLock();
-      } else if (this.mediaRecorder?.state === "recording") {
-        // In Firefox hat der Browser die Aufnahme bereits beendet; der
-        // onstop-Handler markiert das Ergebnis als unvollständig.
-        this.stoppedByBrowser = true;
-      }
-    };
-    document.addEventListener("visibilitychange", this.visibilityHandler);
+      this.visibilityHandler = () => {
+        if (document.visibilityState === "visible") {
+          // Wake Lock nach Rückkehr erneut anfordern; die Aufnahme läuft auch
+          // ohne. Beendet der Browser die Aufnahme beim Verstecken (Firefox),
+          // feuert `onstop` – der Handler oben markiert sie als unvollständig.
+          void this.requestWakeLock();
+        }
+      };
+      document.addEventListener("visibilitychange", this.visibilityHandler);
 
-    await this.requestWakeLock();
-    recorder.start(10_000);
-    activeRecordings += 1;
-    this.countedActive = true;
-  }
-
-  async stop(): Promise<StopResult> {
-    const recorder = this.mediaRecorder;
-    if (!recorder) throw new Error("Es läuft keine Aufnahme");
-
-    const promise = new Promise<StopResult>((resolve) => {
-      this.stopResolve = resolve;
-    });
-
-    if (recorder.state === "recording") {
-      recorder.stop();
-    } else {
-      void this.finish(this.elapsedMs);
+      await this.requestWakeLock();
+      recorder.start(10_000);
+      activeRecordings += 1;
+      this.countedActive = true;
+    } catch (error) {
+      // Keine Mikrofon-Spuren oder Listener zurücklassen, wenn der Start scheitert.
+      this.cleanup();
+      throw error;
     }
-
-    return promise;
-  }
-
-  private enqueue(blob: Blob): void {
-    this.pending.push(blob);
-    void this.drain().catch(() => {});
   }
 
   /**
-   * Startet den Upload, falls keiner läuft, und wartet in jedem Fall auf den
-   * laufenden. Der frühere Kurzschluss (`if (this.draining) return;`) hat beim
-   * Stoppen den letzten Chunk verloren, weil `complete` vor ihm ankam.
+   * Beendet die Aufnahme und liefert das Ergebnis. Ein zweiter Aufruf während
+   * des Abschlusses erhält dasselbe Promise; ohne laufende Aufnahme wird wie
+   * bisher `"Es läuft keine Aufnahme"` geworfen.
    */
-  private async drain(): Promise<void> {
-    if (!this.recordingId) return;
-
-    let active = this.draining;
-    if (!active) {
-      active = this.uploadLoop();
-      this.draining = active;
-      void active
-        .catch(() => {})
-        .finally(() => {
-          if (this.draining === active) this.draining = null;
-        });
+  async stop(): Promise<StopResult> {
+    const recorder = this.mediaRecorder;
+    if (!recorder && !this.finishPromise) {
+      throw new Error(NO_ACTIVE_RECORDING_ERROR);
     }
 
-    await active;
+    if (!this.stopPromise) {
+      this.stopPromise = new Promise<StopResult>((resolve) => {
+        this.stopResolve = resolve;
+      });
+    }
+
+    if (!this.finishPromise && recorder && !this.stopInitiated) {
+      if (recorder.state === "recording" || recorder.state === "paused") {
+        this.stopInitiated = true;
+        try {
+          recorder.stop();
+        } catch {
+          // Manche Browser werfen, wenn der Recorder gerade von selbst endet.
+          this.stoppedByBrowser = true;
+          void this.beginFinish(this.elapsedMs);
+        }
+      } else {
+        // Der Recorder ist bereits inaktiv: Der Browser hat die Aufnahme von
+        // sich aus beendet, `onstop` (samt letztem dataavailable-Chunk) steht
+        // aber noch aus. Nicht sofort abschließen, sonst geht der letzte Chunk
+        // verloren. Ein Fallback-Timer verhindert Hänger, falls das Event
+        // ausnahmsweise ausbleibt. (Ein bereits ausgelöstes `stop()` erkennt
+        // man an `stopInitiated` und wartet oben ebenfalls auf `onstop`.)
+        this.stoppedByBrowser = true;
+        window.setTimeout(() => {
+          if (this.mediaRecorder === recorder && !this.finishPromise) {
+            void this.beginFinish(this.elapsedMs);
+          }
+        }, 1500);
+      }
+    }
+
+    return this.stopPromise;
   }
 
-  private async uploadLoop(): Promise<void> {
-    while (this.pending.length > 0) {
-      const chunk = this.pending[0];
-      let uploaded = false;
+  private async unlockAudioContext(): Promise<void> {
+    try {
+      const audioWindow = window as unknown as {
+        AudioContext?: typeof AudioContext;
+        webkitAudioContext?: typeof AudioContext;
+      };
+      const AudioContextCtor = audioWindow.AudioContext ?? audioWindow.webkitAudioContext;
+      if (!AudioContextCtor) return;
+      const context = new AudioContextCtor();
+      await context.resume().catch(() => {});
+      await context.close().catch(() => {});
+    } catch {
+      // AudioContext ist optional; die Aufnahme funktioniert auch ohne.
+    }
+  }
 
-      for (let attempt = 0; attempt < 6 && !uploaded; attempt++) {
+  private beginFinish(durationMs: number): Promise<void> {
+    if (this.finishPromise) return this.finishPromise;
+    const run = this.runFinish(durationMs).finally(() => {
+      if (this.finishPromise === run) this.finishPromise = null;
+    });
+    this.finishPromise = run;
+    return run;
+  }
+
+  /**
+   * Persistiert die vollständige Aufnahme vor jedem Netzaufruf und versucht
+   * anschließend den Upload. Netzfehler führen nicht zu einer Rejection,
+   * sondern zu `pending: true`; der Pending-Eintrag bleibt für den Sync liegen.
+   */
+  private async runFinish(durationMs: number): Promise<void> {
+    const duration = Math.max(0, Math.round(durationMs));
+    const localId = this.localId;
+    const ownerType = this.ownerType;
+    const ownerId = this.ownerId;
+    const mimeType = this.mimeType || "audio/webm";
+    const startedAt = this.startedAtIso || new Date(Date.now() - duration).toISOString();
+    const stoppedByBrowser = this.stoppedByBrowser;
+    const blob = new Blob(this.chunks, { type: mimeType });
+
+    let result: StopResult = {
+      recordingId: null,
+      durationMs: duration,
+      truncated: true,
+      pending: false,
+    };
+
+    try {
+      if (!localId || !ownerType || !ownerId) {
+        throw new Error("Aufnahmezustand ist unvollständig.");
+      }
+
+      const pendingRecording: PendingRecording = {
+        localId,
+        userId: getPendingRecordingUserId() ?? undefined,
+        ownerType,
+        ownerId,
+        mimeType,
+        startedAt,
+        durationMs: duration,
+        blob,
+        byteSize: blob.size,
+        status: "recorded",
+        createdAt: new Date().toISOString(),
+      };
+
+      let persisted = false;
+      try {
+        // IndexedDB-first: Die komplette Aufnahme liegt lokal, bevor das Netz
+        // überhaupt angefasst wird.
+        await savePendingRecording(pendingRecording);
+        persisted = true;
+      } catch (error) {
+        console.error("[audio] Aufnahme konnte nicht lokal gespeichert werden:", error);
+      }
+
+      if (persisted) {
         try {
-          await uploadChunk(this.recordingId as string, this.seq, chunk);
-          uploaded = true;
-        } catch (error) {
-          const response = (
-            error as { response?: { status?: number; data?: { error?: { code?: string } } } }
-          ).response;
-
-          // Ein erneut gesendeter, bereits gespeicherter Chunk ist kein Fehler.
-          if (response?.status === 200) {
-            uploaded = true;
-            break;
-          }
-          if (response?.data?.error?.code === "RECORDING_COMPLETE") {
-            // Die Aufnahme wurde abgeschlossen, bevor dieser Chunk ankam — das
-            // ist Datenverlust und darf nicht als Erfolg durchgehen.
-            throw new Error("Aufnahme wurde zu früh abgeschlossen – der letzte Abschnitt fehlt");
-          }
-          await sleep(400 * (attempt + 1));
+          const uploaded = await uploadAudioBlobToServer({
+            localId,
+            ownerType,
+            ownerId,
+            blob,
+            mimeType,
+            startedAt,
+            durationMs: duration,
+          });
+          result = {
+            recordingId: uploaded.recordingId,
+            durationMs: duration,
+            truncated: stoppedByBrowser,
+            pending: false,
+          };
+        } catch {
+          // Offline/Serverfehler: Der Pending-Eintrag bleibt für später liegen.
+          result = { recordingId: null, durationMs: duration, truncated: true, pending: true };
+        }
+      } else {
+        // Ohne IndexedDB bleibt nur der direkte Upload; die Aufnahme ist dann
+        // nicht gegen Verbindungsabbrüche abgesichert.
+        try {
+          const uploaded = await uploadAudioBlobToServer({
+            ownerType,
+            ownerId,
+            blob,
+            mimeType,
+            startedAt,
+            durationMs: duration,
+            skipPersistence: true,
+          });
+          result = {
+            recordingId: uploaded.recordingId,
+            durationMs: duration,
+            truncated: stoppedByBrowser,
+            pending: false,
+          };
+        } catch {
+          result = { recordingId: null, durationMs: duration, truncated: true, pending: false };
         }
       }
-
-      if (!uploaded) throw new Error("Chunk konnte nicht hochgeladen werden");
-      this.pending.shift();
-      this.uploadedBytes += chunk.size;
-      this.seq += 1;
-    }
-  }
-
-  /** Wartet, bis alle Chunks übertragen sind — auch solche, die während des Wartens eintreffen. */
-  private async flush(): Promise<void> {
-    for (let guard = 0; guard < 100; guard++) {
-      if (this.draining) {
-        await this.draining;
-        continue;
+    } catch (error) {
+      console.error("[audio] Aufnahme konnte nicht abgeschlossen werden:", error);
+    } finally {
+      try {
+        this.cleanup();
+      } catch (error) {
+        console.error("[audio] Aufräumen nach der Aufnahme fehlgeschlagen:", error);
       }
-      if (this.pending.length === 0) return;
-      await this.drain();
     }
-    throw new Error("Aufnahme konnte nicht vollständig hochgeladen werden");
-  }
 
-  private async finish(durationMs: number): Promise<void> {
-    if (this.finishing) return;
-    this.finishing = true;
-
-    const recordingId = this.recordingId;
+    if (result.recordingId) this.recordingId = result.recordingId;
     const resolve = this.stopResolve;
     this.stopResolve = null;
-
-    let uploadComplete = false;
-    try {
-      await this.flush();
-      uploadComplete = true;
-    } catch {
-      uploadComplete = false;
-    }
-
-    if (recordingId && uploadComplete) {
-      try {
-        await completeRecording(recordingId, durationMs, this.uploadedBytes);
-      } catch {
-        uploadComplete = false;
-      }
-    }
-
-    this.cleanup();
-    this.finishing = false;
-
-    if (recordingId && resolve) {
-      resolve({ recordingId, durationMs, truncated: this.stoppedByBrowser || !uploadComplete });
-    }
+    resolve?.(result);
   }
 
   private cleanup(): void {
@@ -259,11 +379,22 @@ export class AudioRecorder {
       document.removeEventListener("visibilitychange", this.visibilityHandler);
       this.visibilityHandler = null;
     }
-    void this.wakeLock?.release().catch(() => {});
+    const wakeLock = this.wakeLock;
     this.wakeLock = null;
+    if (wakeLock) {
+      try {
+        void wakeLock.release().catch(() => {});
+      } catch {
+        // Wake Lock ist optional.
+      }
+    }
     this.stream?.getTracks().forEach((track) => track.stop());
     this.stream = null;
     this.mediaRecorder = null;
+    this.ownerType = null;
+    this.ownerId = null;
+    this.localId = null;
+    this.chunks = [];
   }
 
   private async requestWakeLock(): Promise<void> {

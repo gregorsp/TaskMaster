@@ -258,3 +258,21 @@ bleiben synthetisch/getestet, keine privaten Dokumente an den Endpunkt. Der Pars
 - Die Ergebnisse sind ein Momentbild vom 2026-12-27; Modellliste und Limits können sich
   ändern. Der Modellkatalog wird zur Laufzeit geprüft und gegen die statische Allowlist
   geschnitten.
+
+## Nachtrag Phase 4: Live-Smoke der umgesetzten Audio-Pipeline (2026-12-27)
+
+Zusätzlich zu den manuellen Phase-0-Aufrufen wurde die umgesetzte Pipeline einmal
+end-to-end mit einer synthetischen deutschen TTS-Aufnahme (Windows-SAPI-Stimme, ca. 12 s,
+WAV) geprüft – über die echten App-Routen, die echte ffmpeg-Vorverarbeitung, die
+Audio-Queue und den echten SAIA-Endpunkt. Der Key wurde nur zur Laufzeit aus der lokalen
+DSH-Credential-Ablage gelesen und nicht ausgegeben oder geloggt; die temporären Dateien
+wurden danach entfernt. Verbrauch: **1 SAIA-Request**.
+
+Ergebnis: `audio-settings` wählte mit hinterlegtem GWDG-Key automatisch `saia`
+(`privacy=cloud`); der Upload wurde write-once im Vault abgelegt; ffmpeg entfernte Stille
+(`trimmed: true`); die Queue lieferte `done` mit `whisper-large-v3`, 3 Segmenten und
+`SPEAKER_00`; das Rohtranskript wurde als `_r1.md` samt `transcript_revisions`-Eintrag
+geschrieben; `GET /api/recordings/:id/raw-transcript` lieferte den korrekten Text
+(„Dies ist ein synthetischer Test der Audio-Pipeline von TaskMaster. Der schnelle braune
+Fuchs springt über den faulen Hund. …“); die FTS-Suche nach „Fuchs“ fand 1 Treffer.
+Details und Grenzen: [Phase-4-Umsetzungsstand](phase-4-audio-pipeline.md).

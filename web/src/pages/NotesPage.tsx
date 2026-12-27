@@ -18,10 +18,11 @@ import {
   TextField,
   Typography,
 } from "@mui/material";
-import { GraphicEq, Mic, NoteAdd, Search } from "@mui/icons-material";
+import { GraphicEq, Mic, NoteAdd, Search, UploadFile } from "@mui/icons-material";
 import { useTranscriptionRefresh } from "../asr/useTranscriptionRefresh";
 import { createNote, deleteNote, listNotes, type NoteListItem } from "../api/notesApi";
 import { AudioRecorder } from "../audio/recorder";
+import { uploadAudioFileAsRecording } from "../audio/recordingStore";
 import { NoteDialog } from "../components/notes/NoteDialog";
 import { useNotify } from "../context/NotifyContext";
 
@@ -61,7 +62,9 @@ export function NotesPage() {
   const [recording, setRecording] = useState<{ noteId: string; startedAt: number } | null>(null);
   const [elapsed, setElapsed] = useState(0);
   const [recordError, setRecordError] = useState<string | null>(null);
+  const [uploadingFile, setUploadingFile] = useState(false);
   const recorderRef = useRef<AudioRecorder | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -100,6 +103,7 @@ export function NotesPage() {
   }, [searchParams, setSearchParams]);
 
   const startRecording = async () => {
+    if (uploadingFile) return;
     setRecordError(null);
     let noteId: string | null = null;
     try {
@@ -115,7 +119,7 @@ export function NotesPage() {
       setRecording({ noteId: note.id, startedAt: Date.now() });
       setElapsed(0);
     } catch (error) {
-      setRecordError(String(error));
+      setRecordError(error instanceof Error ? error.message : String(error));
       if (noteId) await deleteNote(noteId).catch(() => {});
       notify("Aufnahme konnte nicht gestartet werden", "error");
     }
@@ -127,15 +131,53 @@ export function NotesPage() {
     if (!recorder) return;
     try {
       const result = await recorder.stop();
-      if (result.truncated) notify("Die Aufnahme wurde unterbrochen und ist unvollständig", "warning");
+      if (result.pending || !result.recordingId) {
+        // Aufnahme liegt lokal (IndexedDB) und wird bei der nächsten Verbindung
+        // automatisch hochgeladen; die Notiz existiert bereits.
+        notify(
+          "Aufnahme wurde lokal gespeichert und wird bei der nächsten Verbindung hochgeladen.",
+          "warning"
+        );
+      } else if (result.truncated) {
+        notify("Die Aufnahme wurde unterbrochen und ist unvollständig", "warning");
+      }
       setRecording(null);
       recorderRef.current = null;
       await load();
       setOpenNoteId(noteId);
     } catch (error) {
-      notify(String(error), "error");
+      notify(error instanceof Error ? error.message : String(error), "error");
       setRecording(null);
       recorderRef.current = null;
+      await load();
+      setOpenNoteId(noteId);
+    }
+  };
+
+  const uploadAudioFile = async (file: File) => {
+    if (uploadingFile || recording) return;
+    setUploadingFile(true);
+    let noteId: string | null = null;
+    try {
+      const title = file.name.replace(/\.[^.]+$/, "").trim().slice(0, 200) || "Audiodatei";
+      const note = await createNote({ kind: "audio", title });
+      noteId = note.id;
+      await uploadAudioFileAsRecording({ ownerType: "note", ownerId: note.id, file });
+      notify("Audiodatei hochgeladen");
+      await load();
+      setOpenNoteId(note.id);
+    } catch (error) {
+      // Leere Notiz möglichst nicht zurücklassen; der Server räumt eine
+      // eventuell angefangene Aufnahme beim Löschen der Notiz mit auf.
+      if (noteId) await deleteNote(noteId).catch(() => {});
+      notify(
+        error instanceof Error && error.message
+          ? error.message
+          : "Audiodatei konnte nicht hochgeladen werden",
+        "error"
+      );
+    } finally {
+      setUploadingFile(false);
     }
   };
 
@@ -157,7 +199,7 @@ export function NotesPage() {
         <Typography variant="h5" fontWeight={600}>
           Notizen
         </Typography>
-        <Stack direction="row" spacing={1} alignItems="center">
+        <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
           <FormControlLabel
             control={<Switch checked={onlyOpen} onChange={(event) => setOnlyOpen(event.target.checked)} />}
             label="Nur offene"
@@ -165,7 +207,32 @@ export function NotesPage() {
           <Button startIcon={<NoteAdd />} onClick={() => setTextDialogOpen(true)}>
             Text
           </Button>
-          <Button variant="contained" startIcon={<Mic />} onClick={startRecording} disabled={Boolean(recording)}>
+          <Button
+            variant="outlined"
+            startIcon={<UploadFile />}
+            onClick={() => fileInputRef.current?.click()}
+            disabled={Boolean(recording) || uploadingFile}
+          >
+            Audiodatei hochladen
+          </Button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".m4a,.mp3,.wav,.ogg,.webm,.flac,audio/*"
+            hidden
+            onChange={(event) => {
+              const file = event.target.files?.[0] ?? null;
+              // Auswahl zurücksetzen, damit dieselbe Datei erneut gewählt werden kann.
+              event.target.value = "";
+              if (file) void uploadAudioFile(file);
+            }}
+          />
+          <Button
+            variant="contained"
+            startIcon={<Mic />}
+            onClick={startRecording}
+            disabled={Boolean(recording) || uploadingFile}
+          >
             Aufnehmen
           </Button>
         </Stack>
@@ -260,7 +327,7 @@ export function NotesPage() {
             </Typography>
             <Alert severity="warning" sx={{ width: "100%" }}>
               Dieser Tab muss sichtbar bleiben und der Bildschirm an — sonst beendet der Browser die Aufnahme.
-              Bereits übertragene Teile bleiben erhalten.
+              Die Aufnahme wird beim Stoppen lokal gespeichert und danach hochgeladen.
             </Alert>
             {recordError && <Alert severity="error">{recordError}</Alert>}
           </Stack>
