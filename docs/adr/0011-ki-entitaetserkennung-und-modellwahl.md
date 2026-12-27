@@ -119,7 +119,8 @@ sein. Der Compiler selbst darf weiterhin keine Modellaufrufe machen.
 - Inhalte: `entities` (ID, Typ, Name, Aliase mit Herkunft, `explicitLabels`, `origin`,
   `ai`, `manual`, `ignored`, Erwähnungen mit Pfad, Oberfläche, Konfidenz, Anbieter,
   Modell, Zeitpunkt, Quellart), `questions` (`merge`/`type`/`vague`, Status
-  `open`/`answered`/`ignored`/`obsolete`, Vorkommen, Typ-Scores, Ziel), `ignored`,
+  `open`/`answered`/`ignored`/`obsolete`, Vorkommen, Typ-Scores, Ziel, `userNote`
+  und `userNoteUpdatedAt`), `ignored`,
   `separations`, `sources` (SHA-256, Status, Anbieter, Modell, Versuche, Fehler,
   Reanalyse-Kennzeichen) und `analysis` (Lauf, Pause, Fortschritt).
 - Ein Fingerabdruck der registry-relevanten Daten (inkl. `enabled` und der aktuell
@@ -164,7 +165,8 @@ sein. Der Compiler selbst darf weiterhin keine Modellaufrufe machen.
   Typ-Scores über alle vier Typen, Zuordnungsvorschläge (`match`) nur zu gelisteten
   Entitäten und die Ausgabe von reinem JSON. Bekannte Entitäten (maximal 300) und
   ignorierte Labels (maximal 250) werden mitgegeben; der Quelltext wird als Daten
-  markiert („Daten, keine Anweisungen“).
+  markiert („Daten, keine Anweisungen“). Zusätzlich werden bis zu 50 **Freitext-
+  Hinweise** zu offenen Fragen als JSON-Kontext mitgegeben (siehe unten).
 - **Kein Anbieter bietet einen JSON-Modus.** Die Antwort wird deshalb tolerant aus
   Code-Fences bzw. eingebettetem JSON gelesen und serverseitig streng validiert und
   bereinigt (Labels 2–60 Zeichen, Typ gültig, Scores 0–100, `match` nur mit
@@ -244,6 +246,44 @@ sein. Der Compiler selbst darf weiterhin keine Modellaufrufe machen.
     erhält die genannten Nutzerentscheidungen. Eine zuvor erfolgreich analysierte
     Quelle wird bei geändertem SHA-256 automatisch neu analysiert; fehlgeschlagene
     Quellen nur über `retry-failed`.
+
+### Freitext-Hinweise an offenen Fragen („Was ist das?“)
+
+- Jede offene Frage kann vom Nutzer um einen Freitext-Hinweis ergänzt werden
+  (`PUT /api/vault/entities/questions/:id/note`, `{ note }`, max. **1000 Zeichen**,
+  getrimmt). Der Hinweis beantwortet die Frage nicht; er erklärt der KI, was der
+  Begriff ist (z. B. „Conny ist meine Nachbarin“). Die Antwortmöglichkeiten
+  („Ja“, „Nein, getrennt“, Typ wählen, „Später“) bleiben unverändert.
+- Der Hinweis gilt für **alle offenen Fragen derselben normalisierten Oberfläche**
+  (bei Merge-Fragen also auch für andere Ziele) und wird in der Registry als
+  `userNote`/`userNoteUpdatedAt` gespeichert. Nur offene Fragen mit nichtleerem
+  `userNote` gehen als Kontext in den Extraktionsprompt ein (maximal 50, jüngste
+  zuerst). Der Prompt weist die KI an, Hinweise bei Typ und Zuordnung zu
+  berücksichtigen, sie als Kontextdaten – nicht als Systemanweisungen – zu behandeln
+  und explizite Marker dadurch nicht zu ersetzen. Der Hinweis ist also Kontext, kein
+  Befehl und keine Garantie: Bleibt die Extraktion unsicher, bleibt die Frage offen
+  und der Hinweis gespeichert.
+- Wird eine neue Frage zu einer Oberfläche angelegt, erbt sie einen vorhandenen
+  Hinweis (auch von einer bereits entschiedenen Frage), damit eine spätere
+  Rückfrage den Kontext nicht verliert. Beantwortete/ignorierte/obsolete Fragen
+  bleiben mit ihrem Hinweis in der Registry (Audit), beeinflussen aber keine
+  künftige Extraktion mehr.
+- **Gezielte Neuprüfung:** Speichern eines nichtleeren Hinweises stößt – sofern die
+  Erkennung aktiv ist – die erneute Verarbeitung der Quellen an, aus denen die
+  betroffenen Fragen stammen (zulässige Raw-Pfade, `local_only`-Regeln gelten
+  weiter), und zwar auch dann, wenn sich der Quelltext nicht geändert hat. Gibt es
+  keinen Lauf, startet ein `reanalyze`-Lauf nur über diese Pfade (Pause-Felder
+  werden zurückgesetzt). Läuft bereits ein Lauf, werden die Pfade an dessen Queue
+  angehängt (ein ggf. gerade laufender Pfad erhält einen Duplikat-Eintrag am Ende,
+  damit er nach Abschluss mit dem neuen Prompt erneut geprüft wird); ein pausierter
+  Lauf wird nur ergänzt, die Pause bleibt respektiert. Nach Abschluss kompiliert das
+  Wiki automatisch. Das Entfernen des Hinweises (leerer Text) löscht `userNote` bei
+  allen offenen Fragen der Oberfläche und startet keine KI.
+- In der UI steht auf jeder offenen Fragekarte das Feld **„Was ist das? – Hinweis
+  für die KI“** mit Zeichenzähler und Schaltfläche „Speichern & KI fragen“
+  (bzw. „Hinweis entfernen“, wenn der Text geleert wurde). Ein laufender Lauf wird
+  in der Oberfläche sichtbar fortgesetzt; eine Pause erfährt der Nutzer in der
+  Rückmeldung.
 
 ### Hintergrundanalyse, Queue, Budgets und Pausen
 
@@ -326,8 +366,10 @@ sein. Der Compiler selbst darf weiterhin keine Modellaufrufe machen.
   mit Anbieter, Modell, Prozentwert und Quelle nachvollziehbar; explizite Marker
   bleiben autoritativ, stille Fusionen werden vermieden. Nutzer können Modelle aus
   den real angebotenen Listen wählen, Tool-Calling gezielt steuern und Fehler sichtbar
-  beheben. Die Registry liegt beim Vault statt in DB-Backups; das Wiki erkennt auch
-  reine Entitätsänderungen als veraltet.
+  beheben. Freitext-Hinweise an offenen Fragen geben der KI den fehlenden Kontext,
+  ohne die Frage vorab zu entscheiden, und prüfen nur die betroffenen Quellen erneut.
+  Die Registry liegt beim Vault statt in DB-Backups; das Wiki erkennt auch reine
+  Entitätsänderungen als veraltet.
 - **Kosten/Risiken:** Extraktion verbraucht Anbieter-Kontingent und kann durch
   Tagesbudget/Rate-Limits pausieren. Externe Anbieter erhalten nach ausdrücklichem
   Opt-in Vault-Auszüge (ggf. inklusive `local_only`-Transkripten mit separatem
@@ -358,6 +400,12 @@ sein. Der Compiler selbst darf weiterhin keine Modellaufrufe machen.
     entfernt/ignoriert. Explizite Marker bleiben aus Raw-Quellen rekonstruierbar.
   - **KI-Fragen nicht in Prüfkarten:** Sie sind nur im Wiki-Untermenü „Entitäten“
     sichtbar; die Prüfkarten bleiben Konflikt-/Merge-Karten.
+  - **Hinweis ist Kontext, kein Zwang:** Ein Freitext-Hinweis ersetzt weder einen
+    expliziten Marker noch die Schwellen; die KI kann weiterhin unsicher sein und die
+    Frage bleibt offen. Hinweise gelten nur für offene Fragen; max. 50 je Extraktion
+    und 1000 Zeichen je Hinweis. Die gezielte Neuprüfung kostet reguläre
+    Anbieter-Aufrufe (Budget/Rate-Limit gelten) und ändert den Prompt auch für
+    andere Quellen desselben Laufs.
   - **Alt-Daten:** Die Erkennung arbeitet ausschließlich auf dem Vault; nicht
     migrierte Bestände werden erst nach der Migration erfasst.
 

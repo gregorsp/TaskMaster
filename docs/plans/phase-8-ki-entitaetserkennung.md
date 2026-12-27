@@ -2,7 +2,7 @@
 
 **Datum:** 2026-12-27
 
-**Branch:** `feat/private-ai-vault`
+**Branch:** `main` (Phase-8-Commit `af50f30`; Freitext-Hinweis an offenen Fragen als Nachbeitrag auf `main`)
 
 **Grundlage:** [Phase-0-Bericht](phase-0-audit-und-entscheidungen.md) (Q12),
 [ADR 0005](../adr/0005-ki-provider-und-job-queue.md),
@@ -14,20 +14,23 @@ Phase 8 ist umgesetzt: eine **optionale KI-Entitätserkennung** für Personen, T
 Orte und Organisationen im Wiki sowie eine **globale Modellwahl mit Tool-Modell je
 Anbieter** auf Basis dynamischer Anbieterlisten. Die Erkennung ist standardmäßig aus,
 arbeitet nur auf dem Vault und nur mit ausdrücklich freigegebenem Anbieter;
-`local_only`-Transkripte benötigen ein zusätzliches Opt-in. Der Wiki-Compiler bleibt
-deterministisch und ruft zur Kompilierzeit keine KI auf – er liest nur gespeicherte,
-gekennzeichnete Registry-Daten. **Schema:** `SCHEMA_VERSION = 27`, 30 Migrationen
-(`0000`–`0029`), 34 Tabellen. **Tests:** 408 Tests in 36 Dateien (neu:
-`entity-ai.test.ts` mit 17 Tests; `migration.test.ts` 32; `account-deletion.test.ts`
-weiterhin 2; `wiki-compiler.test.ts` 10). **Container-Smoke:** 29/29 Prüfungen lokal
+`local_only`-Transkripte benötigen ein zusätzliches Opt-in. Jede offene Frage kann
+zusätzlich einen Freitext-Hinweis „Was ist das?“ erhalten, der der KI als Kontext
+mitgegeben wird und die betroffenen Quellen gezielt erneut prüfen lässt. Der
+Wiki-Compiler bleibt deterministisch und ruft zur Kompilierzeit keine KI auf – er
+liest nur gespeicherte, gekennzeichnete Registry-Daten. **Schema:**
+`SCHEMA_VERSION = 27`, 30 Migrationen (`0000`–`0029`), 34 Tabellen. **Tests:** 409
+Tests in 36 Dateien (neu: `entity-ai.test.ts` mit 18 Tests; `migration.test.ts` 32;
+`account-deletion.test.ts` weiterhin 2; `wiki-compiler.test.ts` 10).
+**Container-Smoke:** 29/29 Prüfungen lokal
 grün (Schema 27, Entitäten- und Modelllisten-Smoke). **Live-Smoke gegen GWDG**
 (rein synthetische Notiz/Meditation): erfolgreich – Katalog mit 14 Modellen,
 `qwen3.6-35b-a3b` empfohlen/verfügbar; „Cornelia Meyer“ (explizit) und „Conny“
 (Meditation) extrahiert, echte Zuordnung 90 % ⇒ Auto-Link (keine Merge-Frage), Alias
 „Conny“, 2 Quellen (1 explizit, 1 KI), Wiki-Seite mit „KI-erkannt“/GWDG/Prozent/
 „1 explizit, 1 KI“; `LIVE ENTITY SMOKE: OK`. Die Web-UI ist umgesetzt (Modellwahl,
-KI-Erkennung, Wiki-Untermenü Entitäten); ihr Build wird im Abschlussbericht des Leads
-verifiziert.
+KI-Erkennung, Wiki-Untermenü Entitäten, Freitext-Hinweis an Fragekarten); `tsc -b`
+und der Vite-Produktionsbuild sind grün.
 
 ## 1. Architektur und Datenfluss
 
@@ -164,7 +167,8 @@ Journal-Eintrag; `SCHEMA_VERSION = 27` in `server/src/db/version.ts`).
 - `questions`: `kind` (`merge`/`type`/`vague`), `surface`/`normalized`, Typ,
   `typeConfidence`, `typeScores`, Ziel (`targetEntityId`/`targetName`),
   `matchConfidence`, `occurrences` (max. 200), Status
-  (`open`/`answered`/`ignored`/`obsolete`), `resolution`, Zeitstempel.
+  (`open`/`answered`/`ignored`/`obsolete`), `resolution`, Freitext-Hinweis
+  `userNote`/`userNoteUpdatedAt`, Zeitstempel.
 - `ignored`: Einträge mit Label, Normalisierung, Typ, optional Entitäts-/Fragenbezug.
 - `separations`: gespeicherte „Nein, getrennt“-Entscheidungen
   (`surfaceNormalized`, Ziel-ID/-Name).
@@ -183,7 +187,10 @@ Journal-Eintrag; `SCHEMA_VERSION = 27` in `server/src/db/version.ts`).
   generischen Wörter; kürzeste im Text vorkommende Oberfläche; Typ-Scores 0–100 für
   alle vier Typen; `match` nur auf gelistete IDs; explizite Marker autoritativ und
   nur als Merge-Vorschlag auf eine **andere** Entität; ignorierte Labels nicht
-  ausgeben; Quelltext als Daten, nicht als Anweisung; reines JSON.
+  ausgeben; Quelltext als Daten, nicht als Anweisung; reines JSON. **Freitext-Hinweise**
+  zu offenen Fragen (max. 50, je max. 1000 Zeichen) gehen als JSON-Kontext mit;
+  Regel 8 verlangt, sie bei Typ/Zuordnung zu berücksichtigen, sie als Kontextdaten
+  (keine Systemanweisungen) zu behandeln und explizite Marker nicht zu ersetzen.
 - **Grenzen:** Quelltext max. 60.000 Zeichen (Kürzung mit Marker, **kein Chunking**);
   bekannte Entitäten max. 300 (Aliase max. 8), ignorierte Labels max. 250; validierte
   Erwähnungen max. 100 (Prompt bittet um max. 60).
@@ -249,6 +256,34 @@ Journal-Eintrag; `SCHEMA_VERSION = 27` in `server/src/db/version.ts`).
 - Auto-Kompilierung nach Läufen mit Änderungen, nach jeder Entscheidung und nach
   Einstellungsänderungen; `raw/` bleibt unverändert.
 
+### Freitext-Hinweise an offenen Fragen („Was ist das?“)
+
+- `PUT /questions/:id/note` (`{ note }`) speichert einen getrimmten Hinweis von max.
+  1000 Zeichen an der Frage (nur `open`, sonst 409 `ENTITY_QUESTION_RESOLVED`;
+  unbekannte ID 404; zu lang 400 `ENTITY_NOTE_TOO_LONG`). Der Hinweis gilt für alle
+  offenen Fragen derselben normalisierten Oberfläche. Leerer Text entfernt ihn.
+- **Prompt-Kontext:** Nur offene Fragen mit nichtleerem `userNote` werden der KI
+  mitgegeben (max. 50, nach `userNoteUpdatedAt` sortiert, jüngste zuerst). Neue
+  Fragen derselben Oberfläche erben einen vorhandenen Hinweis (auch von bereits
+  entschiedenen Fragen). Entschiedene/ignorierte/obsolete Fragen behalten den
+  Hinweis in der Registry (Audit), gehen aber nicht mehr in den Prompt ein.
+- **Gezielte Neuprüfung:** Bei aktivierter Erkennung werden die zulässigen Quellen
+  der betroffenen Fragen (aus `occurrences[].rawPath`; `local_only`/Ausschlussregeln
+  gelten weiter) erneut verarbeitet, auch ohne SHA-256-Änderung. Ohne laufenden Lauf
+  startet ein `mode: "reanalyze"`-Lauf nur über diese Pfade (Pause-Felder werden
+  geleert, `wake`). Bei laufendem Lauf werden die Pfade an die Queue angehängt
+  (`wake`); bei pausiertem Lauf nur ergänzt, die Pause bleibt. Der laufende Pfad
+  wird per Duplikat-Eintrag am Ende erneut geprüft (Queue-Entfernung entfernt nur
+  die erste Fundstelle). Leerer Hinweis löst keine KI aus. Nach Abschluss kompiliert
+  das Wiki automatisch. Das Entfernen eines Hinweises setzt `userNote` bei allen
+  offenen Fragen der Oberfläche zurück.
+- **UI:** Auf jeder offenen Fragekarte steht das mehrzeilige Textfeld **„Was ist das?
+  – Hinweis für die KI“** (max. 1000 Zeichen, Zeichenzähler, „Speichern & KI fragen“
+  bzw. „Hinweis entfernen“; nach dem Speichern „Hinweis gespeichert“ mit Zeitpunkt).
+  Polling überschreibt ungespeicherte Eingaben nicht, solange der gespeicherte
+  Hinweis unverändert ist. Die Rückmeldung unterscheidet laufenden Lauf, Pause und
+  ausgeschaltete Erkennung.
+
 ### Hintergrundanalyse, Pausen, Budget
 
 - Scheduler alle 10 s (`startEntityAnalysisScheduler`), gestartet in `index.ts` nur
@@ -289,6 +324,7 @@ Variante) und unter `/api/vault/entities` registriert.
 | POST | `/analysis/reanalyze` | „Alles neu analysieren“ mit aktuellem Modell |
 | POST | `/manual` | Manuelle Entität anlegen (`name`, `type`, `aliases?`, max. 30 Aliase) – 201 |
 | POST | `/questions/:id/answer` | `{action: merge|separate|type|accept|ignore|later, type?}` |
+| PUT | `/questions/:id/note` | Freitext-Hinweis „Was ist das?“ an einer offenen Frage speichern (`{note}`, max. 1000 Zeichen); Kontext für die KI + gezielte Neuprüfung der betroffenen Quellen |
 | POST | `/:id/rename` | Entität umbenennen (alter Name wird Alias) |
 | POST | `/:id/type` | Typ ändern (nicht bei expliziten Entitäten) |
 | POST | `/:id/merge` | Entitäten zusammenführen (`sourceIds`, optional `name`; nur gleicher Typ, Quellen nicht ignoriert) |
@@ -368,8 +404,8 @@ Die UI ist umgesetzt. Neue/geänderte Dateien: `web/src/api/aiModelsApi.ts`,
 `web/src/components/settings/EntityRecognitionSection.tsx`,
 `web/src/components/entities/EntitiesPanel.tsx` (+ `EntityCard`, `QuestionCard`,
 `EntityDialogs`, `entitiesShared`), `SettingsPage.tsx`, `WikiPage.tsx`,
-`wikiApi.ts`, `VaultMigrationSection.tsx`. Der Web-Build wird im Abschlussbericht des
-Leads verifiziert:
+`wikiApi.ts`, `VaultMigrationSection.tsx`. Der Web-Build ist verifiziert (`tsc -b`
+und Vite-Produktionsbuild grün, `dist` nach `server/public` kopiert):
 
 - **Einstellungen:** Modellwahl je Anbieter (globales Modell und Tool-Modell) aus
   der dynamischen Anbieterliste, mit Empfehlungen, Warnungen und Hinweis auf
@@ -377,7 +413,8 @@ Leads verifiziert:
   Freischaltung externer Anbieter (Warnung), Schwellen, `local_only`-Opt-in
   (zusätzliche Warnung bei externem Anbieter) und GWDG-Hinweis.
 - **Wiki-Untermenü „Entitäten“:** Filterchips nach Typ/Status, offene Fragen
-  (Merge/Typ/vage) mit Antwortaktionen, Merge/Umbenennen/Typ/Trennen/Ignorieren/
+  (Merge/Typ/vage) mit Antwortaktionen und Textfeld „Was ist das? – Hinweis für die
+  KI“, Merge/Umbenennen/Typ/Trennen/Ignorieren/
   Entfernen, manuelles Anlegen, Ignorierliste mit Wiederherstellung, Analyse-Status
   und Aktionen (Weiter, Abbrechen, Fehlgeschlagene erneut, Alles neu analysieren).
 - **Wiki:** Die bestehende Seite zeigt die erweiterten Zähler/Ordner und die
@@ -388,15 +425,15 @@ Leads verifiziert:
 | Prüfung | Ergebnis |
 |---|---|
 | `server`: `npm run build` | grün (Lead-Lauf) |
-| `server`: `npm test` | **408 Tests in 36 Dateien grün** (Lead-Lauf; neu `entity-ai.test.ts` 17, `migration.test.ts` 32, `wiki-compiler.test.ts` 10, `account-deletion.test.ts` 2) |
-| `entity-ai.test.ts` | 17/17 (Modelllisten, Modellwahl, Tool-Modell, Pausen, Budget-Auto-Fortsetzung, fehlgeschlagene Quellen/Retry, Abbruch/Weiter, Schwellen, Typfragen, explizite Marker, local_only, Scheduler/externe Freigabe, Reanalyse) |
+| `server`: `npm test` | **409 Tests in 36 Dateien grün** (Lead-Lauf; neu `entity-ai.test.ts` 18, `migration.test.ts` 32, `wiki-compiler.test.ts` 10, `account-deletion.test.ts` 2) |
+| `entity-ai.test.ts` | 18/18 (Modelllisten, Modellwahl, Tool-Modell, Pausen, Budget-Auto-Fortsetzung, fehlgeschlagene Quellen/Retry, Abbruch/Weiter, Schwellen, Typfragen, explizite Marker, local_only, Scheduler/externe Freigabe, Reanalyse, Freitext-Hinweise) |
 | `migration.test.ts` | 32/32, inkl. 0029-Defaults und `UP_TO_DATE` |
 | `account-deletion.test.ts` | 2/2, inkl. Purge beider neuer Tabellen |
 | `wiki-compiler.test.ts` | 10/10, Zählwerte/Seitenlisten um Orte/Organisationen erweitert |
 | Smoke (`scripts/docker-smoke.mjs`) | 29/29 lokal grün (Schema 27, Entitäten-/Modelllisten-Smoke) |
 | Live-GWDG-Extraktions-Smoke (synthetisch) | **OK**: Katalog 14 Modelle, `qwen3.6-35b-a3b` empfohlen/verfügbar; „Cornelia Meyer“ explizit + „Conny“ (Meditation) → echte Zuordnung **90 %** (≥80 ⇒ Auto-Link, keine Merge-Frage), Alias „Conny“, 2 Quellen (1 explizit, 1 KI), Wiki-Seite mit KI-erkannt/GWDG/Prozent/„1 explizit, 1 KI“; `LIVE ENTITY SMOKE: OK` |
 | `git diff --check` | sauber |
-| Web-Build | **nicht in diesem Doku-Lauf verifiziert**; siehe Abschlussbericht des Leads |
+| Web-Build | **grün**: `tsc -b` + Vite-Produktionsbuild (inkl. PWA), `dist` → `server/public`; danach Server-Smoke 29/29 |
 
 **Ehrliche Grenzen der Verifikation:** Die Provider-Aufrufe in `entity-ai.test.ts`
 sind gemockt (GWDG/Gemini/DeepSeek inkl. Katalog, Chat, Extraktion, 429). Der
@@ -404,7 +441,10 @@ funktionale Live-Smoke gegen GWDG mit rein synthetischen Daten war erfolgreich
 (siehe Tabelle und Intro); er belegt den End-to-End-Pfad für einen Auto-Link-Fall,
 **nicht** die generelle Extraktionsqualität und **nicht** den Merge-Fragen-Pfad –
 dessen 74-%-Rückfrage ist nur mit gemockten Provider-Antworten getestet. Die Web-UI
-und ihr Build werden parallel abgeschlossen und hier nicht als verifiziert behauptet.
+ist gebaut und API-seitig gesmoket, aber nicht visuell im Browser durchgeklickt.
+Der Pfad „Freitext-Hinweis → Prompt-Kontext → gezielte Neuprüfung → automatische
+Anlage“ ist mit gemockten Provider-Antworten getestet; der Live-Smoke umfasste
+keine Hinweis-Eingabe.
 
 ## 9. Abnahme-Beispiele und Testabdeckung
 
@@ -421,6 +461,7 @@ und ihr Build werden parallel abgeschlossen und hier nicht als verifiziert behau
 | **Fehlgeschlagene Quellen** | Ungültige Modellantwort („kein-json“) ⇒ Quelle `failed`, Lauf `completed` mit `failed:1`, kein Entitäts-/Frage-Artefakt; „Fehlgeschlagene erneut versuchen“ reiht die Quelle wieder ein; nach erfolgreichem Lauf `failed:0`, Entität vorhanden | „zählt endgültig fehlgeschlagene Quellen und verarbeitet sie über „Fehlgeschlagene erneut versuchen““ |
 | **Korrekturen** | Manuell anlegen (nicht KI), Merge (Alias „Conny“/„Corni“ → „Cornelia Meyer“), Split, Typ ändern, Umbenennen, Ignorieren/Wiederherstellen, Entfernen; Wiki-Seiten folgen | „zeigt manuell angelegte Entitäten, unterstützt Merge/Umbenennen/Typ/Trennen/Ignorieren/Entfernen“ |
 | **Schwellenänderung** | Geänderte Schwellen wirken nur auf künftige Analysen; offene Karte „Conny“ (62 %) bleibt; neue Quelle: Timo 72 % ⇒ Auto-Anlage bei 70, Jana 45 % ⇒ verworfen bei 50; `auto=question` ⇒ 400 | „wendet geänderte Schwellen nur auf künftige Analysen an und lässt offene Karten unverändert“ |
+| **Freitext-Hinweis „Was ist das?“** | Hinweis an offener Frage (max. 1000 Zeichen) wird gespeichert und im Prompt mitgegeben; unveränderte Extraktion ⇒ Frage bleibt offen, Hinweis bleibt; Quelle wird gezielt neu geprüft; mit Hinweis ordnet die KI „Conny“ als Ort ein (92 %) ⇒ Entität angelegt, Frage weg, Hinweis in der Registry erhalten; fremde Frage ⇒ 404; zu lang ⇒ 400 | „speichert Freitext-Hinweise an offenen Fragen, gibt sie der KI mit und prüft die betroffenen Quellen gezielt neu“ |
 | **Scheduler / externe Freigabe** | Neuer Raw-Eintrag wird im Scheduler-Tick automatisch erkannt; nach Freigabe von Gemini mit Gemini-Key wird Gemini Analyse-Anbieter und die Erwähnung trägt `provider: "gemini"`; Sperren setzt sichtbar auf GWDG zurück | „erkennt neue Quellen automatisch im Scheduler-Tick und respektiert externe Anbieter-Freigabe“ |
 | **Kontolöschung** | Beide neuen Tabellen und das Vault-Verzeichnis (inkl. Registry) werden entfernt; fremde Daten/Vaults bleiben | `account-deletion.test.ts` (2) |
 | **Migration 0029** | Tabellen mit sicheren Defaults; Bestandsnutzer erhalten; `SCHEMA_VERSION = 27`; `UP_TO_DATE` | `migration.test.ts` – „0029: legt Modellwahl- und Entitäts-KI-Einstellungen mit sicheren Defaults an“ |
@@ -453,20 +494,26 @@ und ihr Build werden parallel abgeschlossen und hier nicht als verifiziert behau
   und Entitätslabels enthalten.
 - **Fragen/Prüfkarten:** KI-Fragen stehen nicht in `pending-cards.md`, sondern im
   Entitäten-Untermenü. Bestehende Konflikt-/Merge-Prüfkarten bleiben unverändert.
+- **Hinweis ist Kontext, kein Zwang:** Der Freitext-Hinweis ersetzt weder einen
+  expliziten Marker noch die Schwellen; die KI kann weiterhin unsicher sein und die
+  Frage bleibt offen. Max. 50 Hinweise je Extraktion (jüngste zuerst), max. 1000
+  Zeichen je Hinweis; die gezielte Neuprüfung kostet reguläre Anbieter-Aufrufe und
+  ändert den Prompt auch für andere Quellen desselben Laufs. Entschiedene Fragen
+  wirken nicht mehr als Prompt-Kontext.
 - **Ausschalten:** Entitäten/Aliase mit KI-Ursprung werden ausgeblendet, die Registry
   bleibt. Explizite und manuelle Entitäten bleiben sichtbar. Der Code-Pfad ist
   implementiert, aber nicht durch einen eigenen Test „disable“ abgesichert.
 - **Kein Löschen von Raw** und kein nachträgliches Entfernen einzelner
   Quellenerwähnungen per UI; nur Registry-Entitäten werden entfernt/ignoriert.
-- **Web-UI:** Die Ansichten sind implementiert (o. g. Dateien); der Web-Build wurde in
-  diesem Doku-Lauf nicht ausgeführt. Sein Ergebnis steht im Abschlussbericht des Leads.
+- **Web-UI:** Die Ansichten sind implementiert (o. g. Dateien) und gebaut; ein
+  visueller Browser-Durchlauf (Klicktest) steht aus.
 
 ## 11. Abschluss Phase 8
 
 Phase 8 erweitert das Wiki um eine transparente, opt-in-KI-Entitätserkennung und
 ergänzt die globale Modellwahl samt Tool-Modell, ohne den deterministischen Compiler
 oder die Vault-Schutzgrenze aufzugeben. Schema 27 mit 30 Migrationen und 34 Tabellen;
-408 Tests in 36 Dateien; Smoke 29/29 lokal grün. Alle Entscheidungen sind in
+409 Tests in 36 Dateien; Smoke 29/29 lokal grün. Alle Entscheidungen sind in
 [ADR 0011](../adr/0011-ki-entitaetserkennung-und-modellwahl.md) festgehalten; die
 Anpassungen an Vault- und Wiki-Grundsätzen stehen in
 [ADR 0006](../adr/0006-vault-fundament.md) und

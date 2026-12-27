@@ -152,6 +152,9 @@ export interface EntityQuestionDto {
   matchConfidence: number | null;
   /** Bei Merge-Fragen die Zuordnungskonfidenz, sonst die Typkonfidenz (0–100). */
   confidence: number;
+  /** Vom Nutzer geschriebene Erklärung „Was ist das?“ (für die KI). */
+  userNote: string | null;
+  userNoteUpdatedAt: string | null;
   occurrences: EntityQuestionOccurrenceDto[];
   createdAt: string;
   updatedAt: string;
@@ -270,6 +273,17 @@ export async function answerEntityQuestion(
   return data;
 }
 
+export async function saveEntityQuestionNote(
+  questionId: string,
+  note: string
+): Promise<EntitySnapshot> {
+  const { data } = await client.put<EntitySnapshot>(
+    `${ENTITY_BASE}/questions/${encodeURIComponent(questionId)}/note`,
+    { note }
+  );
+  return data;
+}
+
 export async function renameEntity(id: string, name: string): Promise<EntitySnapshot> {
   const { data } = await client.post<EntitySnapshot>(
     `${ENTITY_BASE}/${encodeURIComponent(id)}/rename`,
@@ -337,6 +351,8 @@ const ENTITY_ERROR_MESSAGES: Record<string, string> = {
   ENTITY_TYPE_FIXED: "Der Typ explizit markierter Entitäten ist fest.",
   ENTITY_MODEL_MISSING:
     "Kein Modell für die Entitätserkennung verfügbar. Bitte oben unter KI ein globales Modell wählen.",
+  ENTITY_NOTE_TOO_LONG: "Der Hinweis darf höchstens 1000 Zeichen lang sein.",
+  ENTITY_QUESTION_RESOLVED: "Diese Frage ist bereits entschieden.",
 };
 
 /** Fehlermeldung der Entitäts-API lesen (Servermeldung hat Vorrang). */

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Alert,
   Box,
@@ -7,6 +7,7 @@ import {
   LinearProgress,
   Paper,
   Stack,
+  TextField,
   Typography,
 } from "@mui/material";
 import {
@@ -131,6 +132,8 @@ interface QuestionCardProps {
   /** Läuft gerade eine Aktion für diese Karte? Schlüssel z. B. "merge", "type:person". */
   busyAction: string | null;
   onAnswer: (question: EntityQuestionDto, answer: EntityQuestionAnswer) => void;
+  /** Freitext-Hinweis „Was ist das?“ an die KI senden. */
+  onSaveNote: (question: EntityQuestionDto, note: string) => void;
 }
 
 /**
@@ -144,8 +147,14 @@ export function QuestionCard({
   actionsDisabled,
   busyAction,
   onAnswer,
+  onSaveNote,
 }: QuestionCardProps) {
   const [showTypeChoices, setShowTypeChoices] = useState(false);
+  const [noteDraft, setNoteDraft] = useState(question.userNote ?? "");
+
+  useEffect(() => {
+    setNoteDraft(question.userNote ?? "");
+  }, [question.id, question.userNote]);
 
   const target = question.targetEntityId
     ? entities.find((entity) => entity.id === question.targetEntityId)
@@ -190,10 +199,26 @@ export function QuestionCard({
       b.score - a.score || ENTITY_TYPES.indexOf(a.type) - ENTITY_TYPES.indexOf(b.type)
   );
   const topType: EntityType = distribution[0]?.type ?? question.type;
+  const savedNote = (question.userNote ?? "").trim();
+  const trimmedNoteDraft = noteDraft.trim();
+  const noteDirty = trimmedNoteDraft !== savedNote;
+  const noteBusy = busyAction === "note";
+  const noteActionLabel = !noteDirty
+    ? savedNote
+      ? "Hinweis gespeichert"
+      : "Speichern & KI fragen"
+    : trimmedNoteDraft
+      ? "Speichern & KI fragen"
+      : "Hinweis entfernen";
 
   const answer = (value: EntityQuestionAnswer) => {
     if (actionsDisabled) return;
     onAnswer(question, value);
+  };
+
+  const saveNote = () => {
+    if (actionsDisabled || !noteDirty) return;
+    onSaveNote(question, noteDraft);
   };
 
   return (
@@ -284,6 +309,69 @@ export function QuestionCard({
       )}
 
       <QuestionSources question={question} />
+
+      <Box
+        sx={{
+          mt: 1.75,
+          p: 1.5,
+          borderRadius: 1.5,
+          bgcolor: "action.hover",
+        }}
+      >
+        <Typography variant="subtitle2" component="h4" fontWeight={600}>
+          Was ist das? – Hinweis für die KI
+        </Typography>
+        <Typography
+          variant="caption"
+          color="text.secondary"
+          display="block"
+          sx={{ mt: 0.25, mb: 0.75 }}
+        >
+          Beschreibe in eigenen Worten, was „{question.surface}“ ist – z. B. „Conny ist meine
+          Nachbarin, nicht Cornelia“ oder „Apple ist ein Technikkonzern“. Beim Speichern wird der
+          Hinweis an die KI gegeben und die betroffenen Quellen werden erneut geprüft; er bleibt
+          auch für künftige Analysen gespeichert.
+        </Typography>
+        <TextField
+          multiline
+          minRows={2}
+          maxRows={5}
+          fullWidth
+          size="small"
+          value={noteDraft}
+          onChange={(event) => setNoteDraft(event.target.value)}
+          placeholder="Was ist das? – z. B. „Conny ist meine Nachbarin.“"
+          disabled={actionsDisabled}
+          inputProps={{
+            maxLength: 1000,
+            "aria-label": `Was ist ${question.surface}? Hinweis für die KI`,
+          }}
+          helperText={`${noteDraft.trim().length}/1000 Zeichen · Hinweis für die KI, ersetzt keine expliziten Marker.`}
+        />
+        <Stack
+          direction="row"
+          spacing={1}
+          alignItems="center"
+          flexWrap="wrap"
+          useFlexGap
+          sx={{ mt: 1 }}
+        >
+          <Button
+            size="small"
+            variant="outlined"
+            onClick={saveNote}
+            loading={noteBusy}
+            disabled={actionsDisabled || !noteDirty}
+          >
+            {noteActionLabel}
+          </Button>
+          {savedNote && !noteDirty && question.userNoteUpdatedAt && (
+            <Typography variant="caption" color="text.secondary">
+              Gespeichert: {formatDateTime(question.userNoteUpdatedAt)}
+            </Typography>
+          )}
+        </Stack>
+      </Box>
 
       {question.kind === "merge" && (
         <Stack

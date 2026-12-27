@@ -140,6 +140,9 @@ function normalizeQuestions(raw: unknown): StoredQuestion[] {
       typeConfidence: typeof value.typeConfidence === "number" ? value.typeConfidence : 0,
       typeScores:
         value.typeScores && typeof value.typeScores === "object" ? value.typeScores : {},
+      userNote: typeof value.userNote === "string" ? value.userNote : null,
+      userNoteUpdatedAt:
+        typeof value.userNoteUpdatedAt === "string" ? value.userNoteUpdatedAt : null,
       occurrences: Array.isArray(value.occurrences) ? value.occurrences : [],
       createdAt: typeof value.createdAt === "string" ? value.createdAt : new Date(0).toISOString(),
       updatedAt: typeof value.updatedAt === "string" ? value.updatedAt : new Date(0).toISOString(),

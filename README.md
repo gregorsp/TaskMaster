@@ -139,10 +139,10 @@ npm run dev                 # http://localhost:5173 (proxied /api zu 8080)
 
 ```bash
 cd server
-npm test        # Vitest mit In-Memory-Datenbank (408 Tests in 36 Test-Dateien)
+npm test        # Vitest mit In-Memory-Datenbank (409 Tests in 36 Test-Dateien)
 ```
 
-Abgedeckt werden u. a. Auth-Flow (Login/Refresh), Aufgaben-CRUD, Sichtbarkeit privater Aufgaben, Wiederholungslogik, Kategorien, Habits, Planung, Kapazität, Profil-Updates, Migrationen, KI-Provider/-Queue, dynamische Modelllisten/Modellwahl, Vault-Isolation, Write-once, Index-Rebuild, Git, Migrationszentrum, Task-Agent, Wiki/Reflexion, KI-Entitätserkennung (`entity-ai.test.ts`, 17 Tests) sowie die vollständige Kontolöschung.
+Abgedeckt werden u. a. Auth-Flow (Login/Refresh), Aufgaben-CRUD, Sichtbarkeit privater Aufgaben, Wiederholungslogik, Kategorien, Habits, Planung, Kapazität, Profil-Updates, Migrationen, KI-Provider/-Queue, dynamische Modelllisten/Modellwahl, Vault-Isolation, Write-once, Index-Rebuild, Git, Migrationszentrum, Task-Agent, Wiki/Reflexion, KI-Entitätserkennung (`entity-ai.test.ts`, 18 Tests) sowie die vollständige Kontolöschung.
 
 ## Deployment (CasaOS / Raspberry Pi)
 
@@ -509,7 +509,10 @@ nutzt einen strengen Prompt plus serverseitige Validierung. Details:
   Manuelles Anlegen, Umbenennen, Typwechsel, Trennen, Ignorieren (umkehrbar) und
   Entfernen sind möglich; KI-Entitäten werden bei einer Neu-Analyse nicht still
   gelöscht. Offene KI-Fragen stehen im Wiki-Untermenü **Entitäten**, nicht in den
-  Prüfkarten.
+  Prüfkarten. Jede offene Frage hat ein Freitextfeld **„Was ist das? – Hinweis für die KI“**
+  (max. 1000 Zeichen): Der Hinweis wird gespeichert, bei künftigen Analysen als Kontext
+  mitgegeben und löst eine gezielte erneute Prüfung der betroffenen Quellen aus; ein
+  laufender Lauf wird ergänzt, Pausen werden respektiert.
 - **Hintergrund, Budget, Pausen:** Der Scheduler prüft alle 10 s und verarbeitet je
   Nutzer sequenziell eine Quelle pro Queue-Job (`purpose: entity_extraction`). Es gelten
   Token-Bucket und Tagesbudget; bei Budget/Rate-Limit, fehlendem Key, nicht verfügbarem
@@ -681,7 +684,7 @@ TaskMaster/
 │   │   ├── db/            # Schema, Migrationen (30 Stück, SCHEMA_VERSION=27), Client, Seed
 │   │   ├── modules/       # Auth, Tasks, Task-Agent, KI/Modellwahl, Entitätserkennung, Vault, Wiki, Reflexion, Notizen, Tagebuch, Meditation, Audio, Statistik, Migration …
 │   │   └── middleware/    # JWT-Guards (auth.hooks.ts), Sichtbarkeitsfilter, Error-Handler
-│   └── test/              # Vitest (408 Tests in 36 Dateien, In-Memory-DB)
+│   └── test/              # Vitest (409 Tests in 36 Dateien, In-Memory-DB)
 └── web/                   # React 19 + Vite + MUI PWA
     └── src/
         ├── api/           # Axios-Clients (401-Refresh-Interceptor)

@@ -79,6 +79,8 @@ export interface EntityQuestionDto {
   targetName: string | null;
   matchConfidence: number | null;
   confidence: number;
+  userNote: string | null;
+  userNoteUpdatedAt: string | null;
   occurrences: EntityQuestionOccurrenceDto[];
   createdAt: string;
   updatedAt: string;
@@ -440,6 +442,8 @@ function toQuestionDto(
       question.kind === "merge"
         ? question.matchConfidence ?? question.typeConfidence
         : question.typeConfidence,
+    userNote: typeof question.userNote === "string" && question.userNote.trim() ? question.userNote.trim() : null,
+    userNoteUpdatedAt: question.userNoteUpdatedAt ?? null,
     occurrences,
     createdAt: question.createdAt,
     updatedAt: question.updatedAt,
@@ -1340,6 +1344,109 @@ export async function answerEntityQuestion(
     writeEntityRegistry(userId, registry);
   });
   if (needsCompile) await autoCompile(userId);
+  return getEntitySnapshot(userId);
+}
+
+/**
+ * Speichert einen Freitext-Hinweis („Was ist das?“) an einer offenen Frage.
+ * Der Hinweis gilt für alle offenen Fragen derselben Oberfläche, wird der KI
+ * bei künftigen Analysen mitgegeben und löst – sofern die Erkennung aktiv ist –
+ * eine gezielte erneute Prüfung der betroffenen Quellen aus. Ein aktiver Lauf
+ * wird dafür um die Quellen ergänzt; eine Pause bleibt respektiert.
+ */
+export async function saveEntityQuestionNote(
+  userId: string,
+  questionId: string,
+  rawNote: string
+): Promise<EntitySnapshot> {
+  const note = rawNote.trim();
+  if (note.length > 1000) {
+    throw error(400, "ENTITY_NOTE_TOO_LONG", "Der Hinweis darf höchstens 1000 Zeichen lang sein.");
+  }
+  let wake = false;
+  await withEntityRegistryLock(userId, () => {
+    const nowDate = new Date();
+    const now = nowIso(nowDate);
+    const registry = readEntityRegistry(userId);
+    const question = registry.questions.find((candidate) => candidate.id === questionId);
+    if (!question) throw error(404, "ENTITY_QUESTION_NOT_FOUND", "Frage nicht gefunden.");
+    if (question.status !== "open") {
+      throw error(409, "ENTITY_QUESTION_RESOLVED", "Diese Frage ist bereits entschieden.");
+    }
+    const related = registry.questions.filter(
+      (candidate) => candidate.status === "open" && candidate.normalized === question.normalized
+    );
+    for (const entry of related) {
+      entry.userNote = note || null;
+      entry.userNoteUpdatedAt = note ? now : null;
+      entry.updatedAt = now;
+    }
+
+    const settings = getEntityAiSettings(userId);
+    if (note && settings.enabled) {
+      const { sources } = listEntityAnalysisSources(userId, settings.includeLocalOnly);
+      const eligiblePaths = new Set(sources.map((source) => source.path));
+      const paths = [...new Set(related.flatMap((entry) => entry.occurrences.map((occurrence) => occurrence.rawPath)))]
+        .filter((path) => eligiblePaths.has(path));
+      if (paths.length > 0) {
+        const analysis = registry.analysis;
+        const appendForRun = (run: NonNullable<typeof analysis.run>): number => {
+          let appended = 0;
+          for (const path of paths) {
+            const occurrences = run.queue.filter((queued) => queued === path).length;
+            if (path === run.currentPath) {
+              // Aktuelle Quelle läuft ggf. noch mit dem alten Prompt: nach dem
+              // Abschluss genau einmal erneut mit dem Hinweis prüfen.
+              if (occurrences <= 1) {
+                run.queue.push(path);
+                run.total += 1;
+                appended += 1;
+              }
+            } else if (occurrences === 0) {
+              run.queue.push(path);
+              run.total += 1;
+              appended += 1;
+            }
+          }
+          return appended;
+        };
+
+        if (analysis.run) {
+          appendForRun(analysis.run);
+          if (analysis.state === "running") {
+            wake = true;
+          }
+        } else {
+          const effective = effectiveAnalysisProvider(settings);
+          const provider = effective.provider;
+          const model = resolveModelForRequest(userId, provider, "entity_extraction", false);
+          analysis.run = {
+            id: uuid(),
+            mode: "reanalyze",
+            queue: [...paths],
+            total: paths.length,
+            processed: 0,
+            failed: 0,
+            currentPath: null,
+            startedAt: now,
+            provider,
+            model,
+            cancelRequested: false,
+          };
+          analysis.state = "running";
+          analysis.pauseReason = null;
+          analysis.error = null;
+          analysis.resumeAfter = null;
+          analysis.pauseProvider = null;
+          analysis.pauseModel = null;
+          analysis.lastRunMode = "reanalyze";
+          wake = true;
+        }
+      }
+    }
+    writeEntityRegistry(userId, registry, nowDate);
+  });
+  if (wake) void wakeEntityAnalysis(userId);
   return getEntitySnapshot(userId);
 }
 

@@ -109,6 +109,9 @@ export interface StoredQuestion {
   targetEntityId?: string | null;
   targetName?: string | null;
   matchConfidence?: number | null;
+  /** Vom Nutzer geschriebene Erklärung „Was ist das?“ – wird der KI bei künftigen Analysen mitgegeben. */
+  userNote?: string | null;
+  userNoteUpdatedAt?: string | null;
   occurrences: QuestionOccurrence[];
   status: "open" | "answered" | "ignored" | "obsolete";
   resolution?: "merged" | "separated" | "created" | "typed" | "ignored" | "later" | "removed" | null;

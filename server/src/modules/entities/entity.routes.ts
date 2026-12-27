@@ -14,6 +14,7 @@ import {
   removeEntity,
   renameEntity,
   retryFailedEntitySources,
+  saveEntityQuestionNote,
   splitEntity,
   unignoreEntry,
   updateEntitySettings,
@@ -70,6 +71,10 @@ const answerSchema = z
     message: "Für action=type muss ein Typ angegeben werden.",
   });
 
+const questionNoteSchema = z.object({
+  note: z.string().max(1000),
+});
+
 function parseAnswer(input: z.infer<typeof answerSchema>): EntityQuestionAnswer {
   if (input.action === "type") return { action: "type", type: input.type! };
   return { action: input.action };
@@ -125,6 +130,13 @@ export async function entityRoutes(app: FastifyInstance) {
     const { id } = request.params as { id: string };
     const input = answerSchema.parse(request.body ?? {});
     return answerEntityQuestion(user.id, id, parseAnswer(input));
+  });
+
+  app.put("/questions/:id/note", async (request) => {
+    const user = request.user as { id: string };
+    const { id } = request.params as { id: string };
+    const input = questionNoteSchema.parse(request.body ?? {});
+    return saveEntityQuestionNote(user.id, id, input.note);
   });
 
   app.delete("/ignored/:id", async (request) => {

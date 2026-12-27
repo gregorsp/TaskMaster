@@ -785,6 +785,67 @@ describe("KI-Entitätserkennung – Erkennung & Wiki", () => {
     expect(invalid.body.error.code).toBe("ENTITY_THRESHOLD_INVALID");
   });
 
+  it("speichert Freitext-Hinweise an offenen Fragen, gibt sie der KI mit und prüft die betroffenen Quellen gezielt neu", async () => {
+    const note = await writeEntry(ownerId, { title: "Notiz", body: "Conny war da." });
+    net.extractions.set(note.path, {
+      mentions: [mention("Conny", "person", 62, typeScores({ person: 62, theme: 8, place: 5, organization: 4 }))],
+    });
+    let snap = await enableAi();
+    expect(snap.questions).toHaveLength(1);
+    const question = snap.questions[0];
+    expect(question).toMatchObject({ surface: "Conny", kind: "vague" });
+    const callsBeforeHint = net.chatCalls.length;
+
+    const tooLong = await request("PUT", `/api/vault/entities/questions/${question.id}/note`, {
+      note: "x".repeat(1001),
+    });
+    expect(tooLong.statusCode).toBe(400);
+
+    const hint = "Conny ist ein Ort in der Nähe, keine Person.";
+    const saved = await request("PUT", `/api/vault/entities/questions/${question.id}/note`, { note: hint });
+    expect(saved.statusCode, JSON.stringify(saved.body)).toBe(200);
+    expect(saved.body.questions).toHaveLength(1);
+    expect(saved.body.questions[0]).toMatchObject({ id: question.id, surface: "Conny", userNote: hint });
+    await waitForEntityAnalysisIdle(ownerId, 8000);
+    snap = await snapshot();
+    expect(snap.questions).toHaveLength(1);
+    expect(snap.questions[0].userNote).toBe(hint);
+    expect(net.chatCalls.length).toBeGreaterThan(callsBeforeHint);
+    const hintPrompt = JSON.stringify(net.chatCalls[net.chatCalls.length - 1].body);
+    expect(hintPrompt).toContain("Conny ist ein Ort in der Nähe, keine Person.");
+    expect(hintPrompt).toContain("Nutzerhinweise");
+
+    // Die KI nutzt den Hinweis: gleiche Quelle, jetzt als Ort mit hoher Sicherheit.
+    net.extractions.set(note.path, {
+      mentions: [mention("Conny", "place", 92, typeScores({ place: 92, person: 4, theme: 2, organization: 2 }))],
+    });
+    const askedAgain = await request("PUT", `/api/vault/entities/questions/${question.id}/note`, { note: hint });
+    expect(askedAgain.statusCode, JSON.stringify(askedAgain.body)).toBe(200);
+    await waitForEntityAnalysisIdle(ownerId, 8000);
+    const resolved = await snapshot();
+    expect(resolved.questions).toHaveLength(0);
+    expect(resolved.entities.find((entity: any) => entity.name === "Conny")).toMatchObject({
+      type: "place",
+      origin: "ai",
+      ai: true,
+    });
+    const lastPrompt = JSON.stringify(net.chatCalls[net.chatCalls.length - 1].body);
+    expect(lastPrompt).toContain("Conny ist ein Ort in der Nähe, keine Person.");
+    const registry = registryFile();
+    expect(registry.questions.some((entry: any) => entry.userNote === hint)).toBe(true);
+
+    // Hinweise sind kontogebunden: fremde Nutzer sehen die Frage nicht.
+    await seedUser("entity_other");
+    const otherToken = await login("entity_other@entityai.test");
+    const foreign = await app.inject({
+      method: "PUT",
+      url: `/api/vault/entities/questions/${question.id}/note`,
+      headers: { authorization: `Bearer ${otherToken}` },
+      payload: { note: "Fremder Hinweis" },
+    });
+    expect(foreign.statusCode).toBe(404);
+  });
+
   it("zeigt manuell angelegte Entitäten, unterstützt Merge/Umbenennen/Typ/Trennen/Ignorieren/Entfernen", async () => {
     const conny = await request("POST", "/api/vault/entities/manual", { name: "Conny", type: "person", aliases: ["Con"] });
     expect(conny.statusCode, JSON.stringify(conny.body)).toBe(201);

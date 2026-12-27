@@ -36,6 +36,7 @@ import {
   removeEntity,
   renameEntity,
   retryFailedEntitySources,
+  saveEntityQuestionNote,
   splitEntity,
   unignoreEntry,
   type EffectiveEntityView,
@@ -441,6 +442,28 @@ export function EntitiesPanel() {
     );
   };
 
+  const handleSaveNote = (question: EntityQuestionDto, note: string) => {
+    if (busyRef.current !== null) return;
+    const trimmed = note.trim();
+    const key = `note:${question.id}`;
+    void runAction(
+      key,
+      () => saveEntityQuestionNote(question.id, trimmed),
+      (next) => {
+        if (!trimmed) return "Hinweis für die KI entfernt.";
+        if (!next.settings.enabled) return "Hinweis gespeichert.";
+        if (next.analysis.state === "running" || next.analysis.active) {
+          return "Hinweis gespeichert – die betroffenen Quellen werden von der KI erneut geprüft.";
+        }
+        if (next.analysis.state === "paused") {
+          return "Hinweis gespeichert – die KI berücksichtigt ihn, sobald die Analyse fortgesetzt wird.";
+        }
+        return "Hinweis gespeichert – die KI berücksichtigt ihn bei künftigen Analysen.";
+      },
+      "info"
+    );
+  };
+
   /* ------------------------------- Analyse -------------------------------- */
 
   const handleCancel = () => {
@@ -477,7 +500,11 @@ export function EntitiesPanel() {
   );
 
   const questionBusy = useMemo(() => {
-    if (!busy || !busy.startsWith("answer:")) return null;
+    if (!busy) return null;
+    if (busy.startsWith("note:")) {
+      return { questionId: busy.slice("note:".length), action: "note" };
+    }
+    if (!busy.startsWith("answer:")) return null;
     const rest = busy.slice("answer:".length);
     const separator = rest.indexOf(":");
     if (separator < 0) return null;
@@ -959,6 +986,7 @@ export function EntitiesPanel() {
                         : null
                     }
                     onAnswer={handleAnswer}
+                    onSaveNote={handleSaveNote}
                   />
                 ))}
               </Stack>

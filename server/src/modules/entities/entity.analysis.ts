@@ -332,7 +332,18 @@ async function prepareNextSource(userId: string): Promise<RunSnapshot | null> {
   });
 }
 
-function buildKnownEntities(userId: string): { views: EffectiveEntityView[]; known: ExtractionKnownEntity[]; ignored: string[] } {
+function buildKnownEntities(userId: string): {
+  views: EffectiveEntityView[];
+  known: ExtractionKnownEntity[];
+  ignored: string[];
+  userNotes: Array<{
+    surface: string;
+    kind: StoredQuestion["kind"];
+    type: StoredQuestion["type"];
+    targetName: string | null;
+    note: string;
+  }>;
+} {
   const views = listEffectiveEntityViews(userId);
   const registry = readEntityRegistry(userId);
   const known: ExtractionKnownEntity[] = views.map((view) => ({
@@ -342,14 +353,33 @@ function buildKnownEntities(userId: string): { views: EffectiveEntityView[]; kno
     aliases: view.aliases,
     explicit: view.explicit,
   }));
-  return { views, known, ignored: registry.ignored.map((entry) => entry.label) };
+  const userNotes = registry.questions
+    .filter(
+      (question) =>
+        question.status === "open" &&
+        typeof question.userNote === "string" &&
+        question.userNote.trim().length > 0
+    )
+    .sort(
+      (a, b) =>
+        (b.userNoteUpdatedAt ?? b.updatedAt).localeCompare(a.userNoteUpdatedAt ?? a.updatedAt)
+    )
+    .slice(0, 50)
+    .map((question) => ({
+      surface: question.surface,
+      kind: question.kind,
+      type: question.type,
+      targetName: question.targetName ?? null,
+      note: question.userNote!.trim(),
+    }));
+  return { views, known, ignored: registry.ignored.map((entry) => entry.label), userNotes };
 }
 
 async function extractWithAi(
   userId: string,
   snapshot: RunSnapshot
 ): Promise<{ result: ExtractionResult; model: string }> {
-  const { known, ignored } = buildKnownEntities(userId);
+  const { known, ignored, userNotes } = buildKnownEntities(userId);
   const messages = buildExtractionMessages({
     source: {
       path: snapshot.source.path,
@@ -361,6 +391,7 @@ async function extractWithAi(
     },
     knownEntities: known,
     ignoredLabels: ignored,
+    userNotes,
   });
   let lastError: unknown = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -590,6 +621,12 @@ async function applySourceResult(
         }
         existing.updatedAt = now;
       } else {
+        const noteSource = registry.questions.find(
+          (question) =>
+            question.normalized === input.normalized &&
+            typeof question.userNote === "string" &&
+            question.userNote.trim().length > 0
+        );
         registry.questions.push({
           id: uuid(),
           kind: input.kind,
@@ -601,6 +638,8 @@ async function applySourceResult(
           targetEntityId: targetId,
           targetName: input.target?.name ?? null,
           matchConfidence: input.matchConfidence ?? null,
+          userNote: noteSource?.userNote?.trim() ?? null,
+          userNoteUpdatedAt: noteSource?.userNoteUpdatedAt ?? noteSource?.updatedAt ?? null,
           occurrences: [input.occurrence],
           status: "open",
           resolution: null,
@@ -852,7 +891,8 @@ async function applySourceResult(
       error: null,
       reanalysis: snapshot.mode === "reanalyze",
     };
-    run.queue = run.queue.filter((path) => path !== snapshot.path);
+    const queueIndex = run.queue.indexOf(snapshot.path);
+    if (queueIndex >= 0) run.queue.splice(queueIndex, 1);
     run.processed += 1;
     run.currentPath = null;
     run.model = actualModel;
@@ -885,7 +925,8 @@ async function markSourceFailed(
       error: safeMessage,
       reanalysis: snapshot.mode === "reanalyze",
     };
-    run.queue = run.queue.filter((path) => path !== snapshot.path);
+    const queueIndex = run.queue.indexOf(snapshot.path);
+    if (queueIndex >= 0) run.queue.splice(queueIndex, 1);
     run.processed += 1;
     run.failed += 1;
     run.currentPath = null;
