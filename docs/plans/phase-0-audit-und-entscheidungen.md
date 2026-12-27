@@ -178,8 +178,8 @@ Quellen: [GWDG AI Docs](https://docs.ai.gwdg.de/en/index.html),
 - **Rate Limits:** Default neuer Accounts **1 Request/s, 400/h, 800/Tag**; institutionelle
   Limits können abweichen. 429 liefert `Retry-After`, `x-ratelimit-scope` (`token|user|organisation`)
   und `x-should-retry`; Zähler stehen in `x-ratelimit-*`. 429 kann auch ein Budgetlimit sein und
-  muss dann dauerhaft stoppen. Der Audio-Quota ist laut Community-Messung separat (nicht offiziell
-  bestätigt).
+  muss dann dauerhaft stoppen. Der Live-Smoke-Test zeigt gemeinsame Tages-/Stundenzähler für
+  Chat, Audio und Docling (Abschnitt 5); die tatsächlichen Limits sind kontospezifisch.
 - **Fehler:** OpenAI-kompatibel `{error:{message,type,param,code}}`, Engine-Router `{detail:"..."}`,
   Gateway `{message:"...",request_id:"..."}`. Immer Status + `message` auswerten, nicht auf
   `type`/`code` verlassen; `request_id` für Support protokollieren, nicht rohe Bodyinhalte leaken.
@@ -187,15 +187,16 @@ Quellen: [GWDG AI Docs](https://docs.ai.gwdg.de/en/index.html),
   `whisper-large-v2` und `whisper-large-v3`; dokumentierte Felder: `file`, `model`,
   `response_format` (`json|verbose_json|text|srt|vtt`), `diarize`, `prompt`. Doku nennt als
   Dateiformate `wav|mp4|mp3|flac` (UI unterstützt mehr); `language` und
-  `timestamp_granularities` sind nicht dokumentiert und werden nicht vorausgesetzt. Die JSON-
-  Struktur und Diarization-Ausgabe sind erst im Smoke-Test zu bestätigen.
+  `timestamp_granularities` sind nicht dokumentiert und werden nicht vorausgesetzt. Die JSON-/
+  Diarization-Struktur wurde im Smoke-Test bestätigt (Abschnitt 5).
 - **Docling:** `POST https://chat-ai.academiccloud.de/v1/documents/convert/file`, multipart
   `files=@...`, Antwort enthält `document.md_content`, `json_content`, `status`, `errors` u. a.
   Optional; für Phase „Dokumentimport“ vorgesehen.
 - **Reasoning:** Die GWDG-Doku beschreibt die Steuerung nicht abschließend. Der Chat-AI-Quellcode
   nutzt für interne Qwen/GLM-Modelle `chat_template_kwargs` (z. B. `enable_thinking:false` bzw.
   `reasoning_effort`), nicht das top-level `reasoning_effort` der OpenAI-kompatiblen Modelle.
-  Das muss der Smoke-Test bestätigen. `qwen3-omni-30b-a3b-instruct` ist multimodal, aber
+  Der Smoke-Test bestätigt Tool-Calling bei deaktiviertem Thinking; Details in Abschnitt 5.
+  `qwen3-omni-30b-a3b-instruct` ist multimodal, aber
   `tools: false`; nur als Audio-Testpfad, nicht fürs Tool-Calling.
 - **Arcana/SAIA-RAG:** GWDG verbietet nicht pauschal jede Nutzung, aber die Terms schränken
   geschützte/vertrauliche Daten ein, Collections sind serverseitig persistent und teilbar, und
@@ -380,54 +381,39 @@ Quellen: [GWDG AI Docs](https://docs.ai.gwdg.de/en/index.html),
   write-once im Vault abgelegt, KI liest nur. Kein automatischer Upload privater Dokumente ohne
   ausdrückliche Nutzeraktion.
 
-## 5. API-Smoke-Test-Plan (GWDG)
+## 5. API-Smoke-Test (GWDG)
 
-**Bereits ausgeführt (ohne Key, nur harmlose GETs, 2026-12-27):**
+**Status:** Durchgeführt am 2026-12-27 mit einem lokal aus der DSH-Credential-Ablage gelesenen
+GWDG-Key; der Key wurde nicht im Chat, in Logs oder Ergebnisdateien ausgegeben. Vollständiger
+[Ergebnisbericht](saia-smoke-test-results.md).
 
-| Aufruf | Ergebnis |
-|---|---|
-| `GET https://chat-ai.academiccloud.de/v1/models` ohne Auth | HTTP 401, `{"error":{"message":"No authentication provided","type":"authentication_error",...}}` |
-| `GET https://saia.gwdg.de/v1/audio/transcriptions` ohne Auth | HTTP 405, `{"detail":"Method Not Allowed"}`, `allow: POST` |
-| `GET https://chat-ai.academiccloud.de/v1/documents/convert/file` ohne Auth | HTTP 405, `{"detail":"Method Not Allowed"}`, `allow: POST` |
+**Ohne Auth (nur Erreichbarkeit/Fehlerformate):** `GET /v1/models` → HTTP 401 im
+OpenAI-Fehlerformat; `GET` auf Audio- und Docling-Pfad → HTTP 405 mit `{"detail":"Method Not Allowed"}`.
 
-Damit sind Erreichbarkeit und zwei Fehlerformate belegt; **kein** authentifizierter Test,
-keine Aussage zu Entitlements, Modellstatus oder Audio-Ausgabe.
+**Mit Auth (synthetische Daten, 7 zählende Requests, kein 429 ausgelöst):**
 
-**Voraussetzung:** Ein SAIA-Key wird lokal in der Prozessumgebung oder einer ignorierten `.env`
-als `SAIA_API_KEY` bereitgestellt. Der Key wird **nicht im Chat** geteilt und nie in Logs/
-Ergebnisdateien geschrieben.
+- **Modelle:** `GET /v1/models` liefert 14 Modelle, alle `ready`, alle `owned_by: "chat-ai"`,
+  kein `external`-Feld und kein `(External)`-Name. Die sieben genannten IDs sind bestätigt.
+- **Limits:** live **10 Requests/10 s, 400/Stunde, 800/Tag**. Chat-, Audio- und
+  Docling-Aufrufe teilten sich sichtbar dieselben Tages-/Stundenzähler. `x-ratelimit-scope` und
+  `x-should-retry` erschienen nicht auf Erfolgsantworten; 429-Verhalten bleibt Doku + Mock.
+- **Tool-Calling:** `qwen3.6-35b-a3b` und `qwen3.8-27b` liefern mit
+  `chat_template_kwargs.enable_thinking=false` echte `tool_calls` und 0 Reasoning-Tokens.
+  `glm-5.3-flash` akzeptiert `enable_thinking:true, reasoning_effort:"low"`; bei trivialem
+  Prompt wurden 0 Reasoning-Tokens gemeldet (kein Qualitätsnachweis).
+- **Audio:** `whisper-large-v3` mit `verbose_json` liefert `segments[]` mit
+  `start/end/text/avg_logprob`; `diarize=true` ergänzt `speaker` pro Segment und Labels im
+  Text. `whisper-large-v2` mit `language=de` und `response_format=json` liefert nur `text`.
+  Diarization erfordert `verbose_json`.
+- **Docling:** synthetische Markdown-Datei → HTTP 200, `status: "success"`, `errors: []`,
+  `document.md_content` vorhanden.
+- **Fehler:** unbekanntes Modell → HTTP 404 mit `error.message: "Unknown model/service"`.
 
-**Geplante Schritte (nach Freigabe, mit Key, langsam/genau protokolliert):**
-
-1. **Modelle:** `GET /v1/models` mit Key; Schema, alle sieben Kandidaten, Status, Namen,
-   Modalitäten, etwaige `external`-Felder und Duplikate erfassen. Allowlist nur aus exakt
-   bestätigten IDs; `eurollm-22b-instruct-2512` fliegt raus, falls die ID nicht oder nicht
-   `ready` ist. Kein Vertrauen auf reine Namenslisten.
-2. **Limits:** Limit-Header über einen harmlosen autorisierten GET (z. B. `/v1/models` oder
-   API-Basispfad) erfassen; tatsächliche Werte statt der dokumentierten Defaults notieren.
-3. **Audio-Vertrag:** synthetisches, nicht-privates WAV (lokal erzeugter Ton bzw. Offline-TTS)
-   an `/v1/audio/transcriptions` senden; `whisper-large-v3`, `response_format=verbose_json`,
-   `diarize=false`, kurzer `prompt`; danach einmal `diarize=true` und ggf. `json`. Antwortfelder,
-   Segment-/Speaker-Struktur, Fehlerfälle und Latenz dokumentieren. `language` und
-   `timestamp_granularities` nur separat testen, nicht voraussetzen. `whisper-large-v2` nur bei
-   Bedarf/Fallback. Keine echten Aufnahmen, kein Quota-Stresstest.
-4. **Docling:** synthetische, unkritische kurze PDF-/Markdown-Datei an
-   `/v1/documents/convert/file`; `document.md_content`, `status`, `errors`, Größe und Laufzeit
-   erfassen.
-5. **Reasoning/Tool-Calling:** minimale Chat-Aufrufe an die vorgesehenen Qwen-/GLM-Modelle;
-   `chat_template_kwargs` (Thinking aus/ein) und Tool-Definitionen prüfen. Top-Level-
-   `reasoning_effort` nicht als selbstverständlich annehmen.
-6. **Fehler/429:** ausschließlich mit Mocks/Fixtures testen; 401, 404, 400, 429 (alle drei
-   Fehlerformen, `Retry-After`, Scope, `x-should-retry`) und Timeout; keine absichtliche
-   Quota-Ausschöpfung.
-7. **Ergebnis:** sanitierte Erkenntnisse in `docs/plans/saia-smoke-test-results.md` festhalten
-   (Status, Header, Struktur, keine Inhalte/Keys). Modell-Allowlist und Routing erst danach
-   festschreiben.
-
-**Ungelöste Punkte vor dem Live-Test:** Voice-AI-Entitlement (Free-Tarif schließt Voice AI
-laut einer Doku-Seite aus, andere Seiten nennen es inklusive), direkte API-Unterstützung aller
-UI-Audioformate und Größenlimits, `language`, JSON-/Diarization-Ausgabe, exakte EuroLLM-ID,
-Doku `do_ocr`-Default. Alle werden im Smoke-Test geklärt oder bewusst nicht verwendet.
+**Noch offen für die Umsetzung:** 429-Headerverhalten (nur Doku/Mocks, kein Limit ausgelöst),
+`(External)`-Blockierung (im Live-Account war kein solches Modell gelistet → Fixtures),
+weitere Audio-/Dokumentformate, Gemini-/DeepSeek-APIs sowie echte Diarization-/PDF-Qualität.
+Die Produktions-Keys sind davon getrennt: Jeder Nutzer hinterlegt eigene Keys (Q13); der
+Smoke-Test-Key war kein Produktions-Fallback.
 
 ## 6. Phasenplan nach Freigabe
 
@@ -501,10 +487,10 @@ sind. Reflexions-Chat und Wiki sind von Modul A/B abhängig, nicht umgekehrt.
 | Q13 | **Jeder Nutzer gibt seine eigenen API-Keys ein**, auch für GWDG SAIA; verschlüsselte Speicherung nur auf dem Server, keine Rückgabe an den Client, kein `localStorage`/IndexedDB/JS-Bundle. |
 | Q14 | **Ja** – Task-Agent und Reflexions-/Mentoring-Chat bleiben getrennte Datenräume und Tool-Sessions; ein späterer ausdrücklich bestätigter Übergabeschritt bleibt möglich. |
 
-**Externer Blocker für den authentifizierten Smoke-Test:** Für den Test wird ein SAIA-Key lokal
-als `SAIA_API_KEY` bereitgestellt (nicht im Chat); das ist ausschließlich der Testschlüssel, kein
-Produktions-Fallback. Ohne Key können die Live-Schritte nicht ausgeführt werden; die
-Allowlist-/Fehlerlogik wird dann zunächst ausschließlich mit Fixtures getestet.
+**Smoke-Test:** Der authentifizierte GWDG-Smoke-Test wurde am 2026-12-27 mit lokalem Key und
+synthetischen Daten durchgeführt (siehe [Ergebnisbericht](saia-smoke-test-results.md)). Offene
+Punkte werden mit Fixtures und gezielten Folgeprüfungen abgedeckt; ein Produktions-Fallback-Key
+existiert nicht.
 
 ## 9. Quellen und Verifikation
 
