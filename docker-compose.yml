@@ -68,6 +68,8 @@ services:
       AI_DAILY_REQUEST_LIMIT: ${AI_DAILY_REQUEST_LIMIT:-800}
       AI_MAX_RETRY_AFTER_SEC: ${AI_MAX_RETRY_AFTER_SEC:-60}
       AI_REQUEST_TIMEOUT_MS: ${AI_REQUEST_TIMEOUT_MS:-120000}
+      # Audio-Pipeline: maximale Versuche pro Transkriptionsjob; ffmpeg ist im Image.
+      AUDIO_MAX_ATTEMPTS: ${AUDIO_MAX_ATTEMPTS:-3}
       # ------------------------------------------------------------
       # Migration / Backup
       # ------------------------------------------------------------

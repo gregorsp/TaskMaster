@@ -376,6 +376,40 @@ export const vaultAudioBlobs = sqliteTable(
   (table) => [primaryKey({ columns: [table.userId, table.sha256] })]
 );
 
+/** Per-User-Einstellungen für die Audio-Pipeline (Backend, lokaler Sidecar, Prompt, Diarize). */
+export const userAudioSettings = sqliteTable("user_audio_settings", {
+  userId: text("user_id")
+    .primaryKey()
+    .references(() => users.id, { onDelete: "cascade" }),
+  /** Bevorzugtes Backend (`saia` | `local` | `parakeet`); SAIA nur mit hinterlegtem GWDG-Key. */
+  backend: text("backend").notNull().default("saia"),
+  localEndpoint: text("local_endpoint"),
+  localModel: text("local_model").notNull().default("whisper-1"),
+  diarize: integer("diarize", { mode: "boolean" }).notNull().default(true),
+  parakeetEnabled: integer("parakeet_enabled", { mode: "boolean" }).notNull().default(false),
+  /** Optionaler Vokabular-Prompt (freigegebene Namen/Begriffe), max. 500 Zeichen. */
+  prompt: text("prompt"),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+/** Append-only Verweise auf unveränderliche Rohtranskript-Revisionen im Vault. */
+export const transcriptRevisions = sqliteTable(
+  "transcript_revisions",
+  {
+    id: text("id").primaryKey(),
+    recordingId: text("recording_id")
+      .notNull()
+      .references(() => recordings.id, { onDelete: "cascade" }),
+    revision: integer("revision").notNull(),
+    rawPath: text("raw_path").notNull(),
+    backend: text("backend").notNull(),
+    model: text("model"),
+    providerRequestId: text("provider_request_id"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [index("idx_transcript_revisions_recording").on(table.recordingId, table.revision)]
+);
+
 export const transcriptionJobs = sqliteTable(
   "transcription_jobs",
   {

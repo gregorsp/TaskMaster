@@ -16,6 +16,7 @@ import { MODEL_TOTAL_BYTES, modelStatus } from "./server/modelStore.js";
 import { readLastRun, readNextRun, readRunHistory } from "./server/runlog.js";
 import { isModelLoaded, isTranscriptionRunActive, runTranscriptionBatch } from "./server/runner.js";
 import { getOverview } from "./overview.service.js";
+import { getAudioSettingsResponse, saveAudioSettings } from "./audioSettings.service.js";
 
 const claimSchema = z.object({
   deviceId: z.string().trim().min(1).max(100),
@@ -41,6 +42,15 @@ const overviewQuerySchema = z.object({
 
 const requeueSchema = z.object({
   scope: scopeSchema.default("mine"),
+});
+
+const audioSettingsSchema = z.object({
+  backend: z.enum(["saia", "local", "parakeet"]).optional(),
+  localEndpoint: z.string().max(300).nullable().optional(),
+  localModel: z.string().trim().min(1).max(120).optional(),
+  diarize: z.boolean().optional(),
+  parakeetEnabled: z.boolean().optional(),
+  prompt: z.string().max(500).nullable().optional(),
 });
 
 export async function transcriptionRoutes(app: FastifyInstance) {
@@ -101,6 +111,17 @@ export async function transcriptionRoutes(app: FastifyInstance) {
       limit: input.limit,
       offset: input.offset,
     });
+  });
+
+  app.get("/audio-settings", async (request) => {
+    const user = request.user as { id: string };
+    return getAudioSettingsResponse(user.id);
+  });
+
+  app.put("/audio-settings", async (request) => {
+    const user = request.user as { id: string };
+    const input = audioSettingsSchema.parse(request.body ?? {});
+    return saveAudioSettings(user.id, input);
   });
 
   app.post("/requeue", async (request, reply) => {

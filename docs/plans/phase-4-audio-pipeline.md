@@ -93,45 +93,121 @@ Bekannter Hinweis: Die Test-Suite enthält nun mehr dateisystem- und git-lastige
 der Standard-Timeout von 5 s war unter 4 parallelen Workern zu knapp (`vitest.config.ts`:
 `testTimeout`/`hookTimeout` 20 s).
 
-## Teil 2 – noch offen
+## Teil 2 – Server-Backends, Queue und Rohtranskripte (umgesetzt)
 
-1. **Per-User-Audio-Einstellungen und Backend-Wahl:** `user_audio_settings` (Backend `saia`
-   Default | `local` | `parakeet` inaktiv per Default), lokalem Endpoint/Modell, Diarize-Option,
-   API + Settings-UI. Neue Aufnahmen erhalten Backend/Privacy aus der Nutzerwahl;
-   `privacy = local_only` ist ein harter serverseitiger Deckel (Queue/Claim/Upload lehnen
-   Cloud-Backends ab). Pro Aufnahme kann zwischen freigeschalteten Backends gewechselt werden.
-2. **SAIA-Whisper-Adapter:** `POST https://saia.gwdg.de/v1/audio/transcriptions`, multipart,
-   per-Nutzer-GWDG-Key, `whisper-large-v3`, Fallback `whisper-large-v2` nur bei nachweislich
-   nicht verfügbarem Modell, `verbose_json`, `segments[].{start,end,text,speaker}`,
-   `diarize`, Vokabular-`prompt`, `language`; Fehler-/429-Handling aus Modul A; Key nie loggen.
-3. **Lokaler OpenAI-kompatibler Sidecar-Adapter:** konfigurierbarer Endpoint/Modell,
-   multipart, kein Cloud-Fallback, Server-Queue.
-4. **ffmpeg/VAD:** 16 kHz Mono, Stille-Entfernung (`silencedetect`/VAD), abgeleitete ASR-Datei
-   (WAV/FLAC), Trim-Mapping zurück auf Original-Zeitstempel; Original bleibt für Playback.
-   `ffmpeg` als Systemwerkzeug (Dockerfile/Compose/Doku); fehlendes ffmpeg mit klarer
-   Fehlermeldung.
-5. **Server-Queue für Remote-Backends:** persistente Verarbeitung von `transcription_jobs`
-   mit `backend IN ('saia','local')`, Token-Bucket/Tagesbudget aus Modul A, Retries/Backoff,
-   harte „Nur lokal“-Prüfung bei Claim/Queue, keine Browser-Claims; Ergebnis schreibt
-   Rohtranskript (write-once, neue Revision) und bearbeitbare Segmente nur, wenn keine
-   Nutzer-Edits vorliegen; `backend_model`, `provider_request_id`, `transcript_raw_path`
-   setzen; bestehende Parakeet-Pfade bleiben erhalten.
-6. **Rohtranskript vs. Edit bei Re-Transkription:** Edits nicht überschreiben; Raw-Revisionen
-   append-only; API/UI zur Anzeige/Übernahme.
-7. **Client:** MIME-Kaskade `audio/webm;codecs=opus` → `audio/webm` → `audio/mp4`,
-   Dateiendung passend, Secure-Context-Prüfung, `AudioContext.resume()` im User-Click,
-   IndexedDB-first (Blob vollständig vor Upload), idempotenter Upload mit Fortschritt/Resume/
-   Retry, Datei-Upload für `.m4a/.mp3/.wav/.ogg/.webm/.flac`, Offline nur bei bereits
-   geöffneter Sitzung.
-8. **UI:** Audio-Backend-Einstellungen (SAIA/lokal/Parakeet, Warnhinweise, lokale URL),
-   Aufnahme-/Upload-Flows mit Fortschritt/Retry, Anzeige von Backend/Privacy pro Aufnahme,
-   Wechsel pro Aufnahme, Rohtranskript-/Edit-Unterscheidung.
-9. **Tests/Doku:** Adapter-Mocks für SAIA/lokal, Privacy-Hard-Ceiling-Tests, Queue-/Retry-/
-   Budget-Tests, ffmpeg-Mock/Temp-WAV-Tests, Rohtranskript-Revisionstests, clientseitige
-   Format-/Retry-Tests; ADR 0007, README/AGENTS/.env/Dockerfile; ggf. Live-Smoke mit
-   synthetischem Audio (nur lokaler DSH-Key, nie ausgeben).
+### Datenmodell (Migration 0027, `SCHEMA_VERSION = 25`)
+
+- `user_audio_settings`: `backend` (`saia` | `local` | `parakeet`), `local_endpoint`,
+  `local_model` (Default `whisper-1`), `diarize` (Default true), `parakeet_enabled`
+  (Default false), `prompt` (max. 500 Zeichen), `updated_at`.
+- `transcript_revisions`: append-only Verweise auf unveränderliche Rohtranskripte
+  (`recording_id`, `revision`, `raw_path`, `backend`, `model`, `provider_request_id`).
+- `recordings.backend`/`privacy` sind jetzt aktiv; Bestandsaufnahmen bleiben
+  `parakeet`/`local_only`. Neue Aufnahmen ohne eigenen GWDG-Key bleiben aus
+  Kompatibilitätsgründen beim lokalen Parakeet-Weg; mit GWDG-Key ist SAIA der Default.
+  Ohne Key/Endpunkt und mit inkompatiblem Format (z. B. M4A) liefert die Anlage einen
+  klaren Fehler (`AUDIO_BACKEND_INCOMPATIBLE`).
+
+### Audio-Einstellungen (`audioSettings.service.ts`)
+
+- Default-Auflösung, Endpunkt-Validierung (nur http/https, keine Zugangsdaten/Query,
+  localhost/private Netze/kurze Docker-Namen; öffentliche Hosts und `169.254.0.0/16`
+  werden abgelehnt), Backend-Verfügbarkeit (SAIA → GWDG-Key; lokal → Endpunkt; Parakeet →
+  explizit aktiviert und nur Ogg/WebM).
+- `GET/PUT /api/transcription/audio-settings`; `PUT /api/recordings/:id/transcription-settings`
+  für Backend-/Privacy-Wechsel pro Aufnahme. Ein Wechsel setzt den Job zurück (pending,
+  `attempts=0`, `epoch+1`), sodass ein laufender Worker sein Ergebnis verwirft.
+- **Local-only-Deckel:** `privacy=local_only` verbietet SAIA dauerhaft; `local_only→cloud`
+  liefert `409 AUDIO_PRIVACY_LOCKED`. Cloud→local ist erlaubt; `saia + local_only` wird
+  abgelehnt. Der Server prüft zusätzlich in der Queue vor jedem Cloud-Aufruf.
+- Neuanlage (`POST /api/recordings`, Notiz-Route) akzeptiert optionale `backend`/`privacy`-
+  Overrides und gibt `backend`/`privacy` in der Antwort zurück.
+
+### ffmpeg-Vorverarbeitung (`audioPreprocess.ts`)
+
+- `ffmpeg` als Systemwerkzeug (`FFMPEG_PATH`, Default `ffmpeg`; im Docker-Runtime-Image
+  installiert), Aufruf ausschließlich per `execFile` (keine Shell).
+- Normalisierung auf 16 kHz Mono WAV, `silencedetect=noise=-35dB:d=0.8`, Zusammenbau der
+  nicht-stillen Abschnitte zu einer abgeleiteten FLAC-ASR-Datei. Bei fehlender Dauer oder
+  wenn Kürzen fast alles entfernen würde, wird das vollständige normalisierte Audio genutzt.
+- `TrimInterval[]` mappt ASR-Zeitstempel auf Original-Zeit (`mapTrimmedToOriginalMs`);
+  Originaldatei bleibt unverändert für Playback/Archiv. Temporäres Arbeitsverzeichnis wird
+  immer aufgeräumt; fehlendes ffmpeg → klarer `AUDIO_FFMPEG_MISSING`-Fehler.
+
+### SAIA-/Sidecar-Adapter (`audioAdapters.ts`)
+
+- **SAIA:** `POST https://saia.gwdg.de/v1/audio/transcriptions`, multipart, eigener GWDG-Key
+  (nie geloggt), `whisper-large-v3`, Fallback `whisper-large-v2` nur bei 400/404/409/422 mit
+  Modell-Hinweis (nicht bei 401/429/5xx), `verbose_json`, `segments[].{start,end,text,speaker}`,
+  `diarize`, `prompt`, `language`. Speaker-Prefixe im Text werden bei vorhandenem
+  `speaker`-Feld entfernt. Jeder HTTP-Aufruf (inkl. Fallback) läuft über das globale
+  Token-Bucket/Tagesbudget aus Modul A (`acquireAiProviderRequest(userId,"gwdg")`).
+- **Lokaler Sidecar:** `POST <endpoint>/audio/transcriptions`, kein Authorization-Header,
+  Modell aus den Einstellungen, kein Cloud-Fallback. Reine `text`-Antworten werden zu
+  einem Segment (0–Dauer) ergänzt.
+- Fehler: 401/403 → `AUDIO_AUTH_FAILED` (nicht retryable, ohne Key-Leak), 429 →
+  `AUDIO_RATE_LIMITED` mit `Retry-After`/`x-should-retry`, 5xx/Netz/Timeout → retryable,
+  sonstige 4xx → `AUDIO_UPSTREAM_REJECTED`. Nachrichten werden redigiert und gekürzt.
+
+### Audio-Queue (`audioQueue.ts`)
+
+- Verarbeitet ausschließlich `transcription_jobs` mit `recordings.backend IN ('saia','local')`
+  und `recordings.status='ready'`; Browser (`claimJob`) und Parakeet-Nachtlauf
+  (`listServerQueue`, Retry-Pfad) beanspruchen nur `backend='parakeet'`. `startAudioQueue`/
+  `stopAudioQueue` sind in `index.ts` verdrahtet; `recoverInterruptedAudioJobs` reiht hängende
+  Remote-Jobs beim Start wieder ein.
+- Ein Worker, sequenziell. Claim setzt `running`, `epoch+1`, `attempts+1`, `claimedBy=backend`.
+  Nach jedem `await` wird geprüft, ob Job-Epoch/Backend/Privacy noch aktuell sind; sonst wird
+  das Ergebnis verworfen.
+- Retry nur bei retryable Fehlern bis `AUDIO_MAX_ATTEMPTS` (Default 3); `Retry-After` wird
+  beachtet (über `AI_MAX_RETRY_AFTER_SEC` hinaus → sofort failed). Tagesbudget-/Auth-Fehler
+  sind nicht retryable.
+- Ergebnis: Rohtranskript-Revision `raw/transcripts/YYYY/…_<recordingId>_r<n>.md` (write-once,
+  Frontmatter mit Backend/Modell/Provider-ID/Revision/Trim-Flag, Zeitzeilen mit Speaker),
+  `transcript_revisions`-Eintrag, `recordings.transcript_raw_path/backend_model/
+  provider_request_id`, Index-Rebuild (FTS findet Transkripte). Bearbeitbare Segmente werden
+  nur eingefügt, wenn noch keine existieren; **Re-Transkription überschreibt keine Edits**.
+  Die vorherige Rohrevision bleibt unverändert erhalten.
+- Test-Seam: `configureAudioQueueForTests({preprocess, saia, local, acquire, maxAttempts,
+  pollMs})`, `runAudioQueueOnce`, `resetAudioQueueForTests`.
+
+### UI (Audio-Einstellungen)
+
+- `web/src/api/audioSettingsApi.ts` und `web/src/components/settings/AudioSettingsSection.tsx`:
+  Backend-Auswahl (SAIA/lokal/Parakeet), SAIA-Hinweis bei fehlendem GWDG-Key, Endpunkt-URL,
+  Modell, „Parakeet aktivieren“, Diarisierung, Vokabular-Prompt, Speichern/Verwerfen,
+  Fehler-/Erfolgsmeldungen; in `SettingsPage` zwischen KI und Vault eingebunden.
+
+### Verifikation Teil 2
+
+| Prüfung | Ergebnis |
+|---|---|
+| `cd server && npm run build` | erfolgreich |
+| `cd server && npm test` | **342/342 Tests in 30 Dateien grün** |
+| `cd web && npm run build` | `tsc -b` + Vite + PWA erfolgreich |
+| `test/audio-settings.test.ts` (2) | Defaults/Fallback, GWDG-Key-Pflicht, Endpunkt-Validierung (öffentliche/metadata/credentials/query abgelehnt), Backend-/Prompt-Speicherung, Ableitung neuer Aufnahmen, Local-only-Deckel, Job-Reset mit Epoch, Fremdzugriff 404, Parakeet-Aktivierung/Format |
+| `test/audio-pipeline.test.ts` (9) | SAIA-Request/Felder/Speaker-Mapping, v3→v2-Fallback nur bei Modellfehler, 401 ohne Key-Leak, 429 Retry-After, lokaler Sidecar ohne Auth, `silencedetect`-Parsing/Trim-Mapping, echter ffmpeg-Lauf mit synthetischem Audio, SAIA-Queue inkl. Rohtranskript/Trim-Rückabbildung/Editschutz/Revisionen, lokale Queue + Local-only-Deckel + Parakeet-Isolation, Retry-Bis-Limit/Nicht-Retryable/Recovery |
+| `test/migration.test.ts` (30) | 0027-Schema + Rückbau in Bestandstests |
+| ffmpeg | auf dem Entwicklungsrechner vorhanden; Integrationstest mit synthetischem WAV (1 s Stille, 1 s Sinus, 1 s Stille) grün |
+
+## Teil 2b – noch offen
+
+1. **Client-Recorder/Upload:** MIME-Kaskade `audio/webm;codecs=opus` → `audio/webm` →
+   `audio/mp4`, Dateiendung passend, Secure-Context-Prüfung mit klarer Meldung,
+   `AudioContext.resume()` im User-Click, IndexedDB-first (Blob vollständig vor Upload),
+   idempotenter Upload mit Fortschritt/Resume/Retry ohne Datenverlust, Datei-Upload für
+   `.m4a/.mp3/.wav/.ogg/.webm/.flac`, Offline nur bei bereits geöffneter Sitzung.
+2. **Aufnahme-UI/Backend-Anzeige:** Backend/Privacy pro Aufnahme anzeigen und wechseln
+   (`PUT /api/recordings/:id/transcription-settings`), Rohtranskript vs. bearbeitetes
+   Transkript sichtbar machen; `AudioPage`/`RecordingView` an neue Queue/Backends anbinden.
+3. **Parakeet-Rohtranskripte:** Geräte-Parakeet schreibt weiterhin nur bearbeitbare Segmente;
+   optional später ebenfalls eine Rohrevision erzeugen.
+4. **Tests/Doku:** clientseitige Format-/Retry-/IndexedDB-Tests, ggf. Browser-Smoke,
+   Live-Smoke SAIA mit synthetischem Audio (nur lokaler DSH-Key, nie ausgeben),
+   Docker-/ARM64-Smoke mit ffmpeg (Phase 7).
 
 ## Nächster Schritt
 
-Teil 2 mit per-User-Audio-Settings, ffmpeg-Vorverarbeitung und den SAIA-/Sidecar-Adaptern
-sowie der persistenten Server-Queue fortsetzen; danach Client/UI und Tests/Doku.
+Teil 2b: Client-Recorder (MIME-Kaskade, Secure Context, IndexedDB-first, Resume/Retry,
+Datei-Upload), Backend-/Privacy-Anzeige und -Wechsel in der Aufnahme-UI sowie
+Rohtranskript-/Edit-Ansicht; danach Phase 4 final verifizieren und committen.

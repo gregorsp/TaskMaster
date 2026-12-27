@@ -16,6 +16,7 @@ import {
   startVaultAutoMigrationScheduler,
   stopVaultAutoMigrationScheduler,
 } from "./modules/vault/vault.migration.js";
+import { startAudioQueue, stopAudioQueue } from "./modules/transcription/audioQueue.js";
 
 const KEYLEN = 64;
 
@@ -105,6 +106,7 @@ async function main() {
   const restartAfterMigration = () => {
     console.log("Migration abgeschlossen – Neustart für den Normalbetrieb.");
     stopAiQueue();
+    stopAudioQueue();
     stopVaultAutoMigrationScheduler();
     stopTranscriptionScheduler();
     stopAutoSave();
@@ -118,6 +120,7 @@ async function main() {
   const gracefulShutdown = async () => {
     app.log.info("Shutting down...");
     stopAiQueue();
+    stopAudioQueue();
     stopVaultAutoMigrationScheduler();
     stopTranscriptionScheduler();
     await app.close();
@@ -136,6 +139,7 @@ async function main() {
     console.log(`Server running on http://0.0.0.0:${config.port} (${mode})`);
     if (!migrationMode) {
       startAiQueue();
+      startAudioQueue();
       startVaultAutoMigrationScheduler();
       startTranscriptionScheduler((message) => console.log(`[transcription] ${message}`));
     }

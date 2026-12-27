@@ -20,6 +20,9 @@ function hashPassword(password: string, salt: string): Promise<string> {
 
 /** Baut die Phase-4-Audio-Erweiterungen (0026) zurück, ohne Textmigration anzufassen. */
 function rollbackAudioStorageV24(): void {
+  getRawDb().run("DROP TABLE IF EXISTS transcript_revisions");
+  getRawDb().run("DROP TABLE IF EXISTS user_audio_settings");
+  getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1794800000000]);
   getRawDb().run("DROP TABLE IF EXISTS vault_audio_blobs");
   const recordingColumns =
     getRawDb().exec("PRAGMA table_info(recordings)")[0]?.values.map((row) => row[1] as string) ?? [];
@@ -332,6 +335,38 @@ describe("Migration – runMigration", () => {
     closeDb();
   });
 
+  it("0027: legt Audio-Backend-Einstellungen und Transkript-Revisionen an und erhält Nutzerdaten", async () => {
+    await initDb();
+    const db = getDb();
+    migrate(db, { migrationsFolder: "./src/db/migrations" });
+
+    getRawDb().run("DROP TABLE transcript_revisions");
+    getRawDb().run("DROP TABLE user_audio_settings");
+    getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1794800000000]);
+    getRawDb().run("UPDATE app_meta SET value = '24' WHERE key = 'schema_version'");
+
+    const uid = uuid();
+    db.insert(users).values({
+      id: uid,
+      username: "audio_settings_legacy",
+      email: "audio-settings-legacy@test.com",
+      passwordHash: "salt:hash",
+      displayName: "Audio Settings Legacy",
+      createdAt: new Date(),
+    }).run();
+
+    runMigration();
+
+    const tables = getRawDb()
+      .exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('user_audio_settings', 'transcript_revisions') ORDER BY name")[0]
+      .values.map((row) => row[0] as string);
+    expect(tables).toEqual(["transcript_revisions", "user_audio_settings"]);
+    const preserved = getRawDb().exec("SELECT COUNT(*) FROM users WHERE id = ?", [uid])[0].values[0][0];
+    expect(preserved).toBe(1);
+    expect(getDbState(db, getRawDb()).state).toBe("UP_TO_DATE");
+    closeDb();
+  });
+
   it("0012: repairs corrupted planned_date literal from broken 0008 migration", async () => {
     await initDb();
     const db = getDb();
@@ -509,7 +544,7 @@ describe("Migration – 0019 Nutzer-Organisation", () => {
     getRawDb().run("ALTER TABLE users DROP COLUMN token_version");
     getRawDb().run("ALTER TABLE tasks DROP COLUMN pomodoro_minutes");
     getRawDb().run("UPDATE app_meta SET value = '16' WHERE key = 'schema_version'");
-    for (const when of [1794000000000, 1794100000000, 1794200000000, 1794300000000, 1794400000000, 1794500000000, 1794600000000, 1794700000000]) {
+    for (const when of [1794000000000, 1794100000000, 1794200000000, 1794300000000, 1794400000000, 1794500000000, 1794600000000, 1794700000000, 1794800000000]) {
       getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [when]);
     }
 

@@ -9,6 +9,7 @@ import {
   replaceSegments,
 } from "./recordings.service.js";
 import { PLAYBACK_TOKEN_TTL, createPlaybackToken } from "./playback.token.js";
+import { updateRecordingTranscriptionSettings } from "../transcription/audioSettings.service.js";
 
 const completeSchema = z.object({
   durationMs: z.number().int().min(0).max(24 * 60 * 60 * 1000),
@@ -20,6 +21,13 @@ const createRecordingSchema = z.object({
   ownerId: z.string().uuid(),
   mimeType: z.string().min(1).max(120),
   startedAt: z.string().datetime().optional(),
+  backend: z.enum(["saia", "local", "parakeet"]).optional(),
+  privacy: z.enum(["cloud", "local_only"]).optional(),
+});
+
+const transcriptionSettingsSchema = z.object({
+  backend: z.enum(["saia", "local", "parakeet"]).optional(),
+  privacy: z.enum(["cloud", "local_only"]).optional(),
 });
 
 const segmentsSchema = z.object({
@@ -49,6 +57,8 @@ export async function recordingsRoutes(app: FastifyInstance) {
     const recording = createRecording(user.id, input.ownerType, input.ownerId, {
       mimeType: input.mimeType,
       startedAt: input.startedAt ? new Date(input.startedAt) : new Date(),
+      backend: input.backend,
+      privacy: input.privacy,
     });
     return reply.status(201).send(recording);
   });
@@ -117,5 +127,12 @@ export async function recordingsRoutes(app: FastifyInstance) {
       url: `/api/recordings/${id}/audio?token=${token}`,
       expiresAt: Date.now() + PLAYBACK_TOKEN_TTL,
     };
+  });
+
+  app.put("/:id/transcription-settings", async (request, reply) => {
+    const user = request.user as { id: string };
+    const { id } = request.params as { id: string };
+    const patch = transcriptionSettingsSchema.parse(request.body ?? {});
+    return updateRecordingTranscriptionSettings(user.id, id, patch);
   });
 }

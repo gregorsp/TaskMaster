@@ -143,6 +143,10 @@ const envSchema = z.object({
   AI_MAX_RETRY_AFTER_SEC: z.coerce.number().int().min(1).max(3600).default(60),
   /** Timeout eines einzelnen Provider-HTTP-Aufrufs. */
   AI_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(1000).max(600_000).default(120_000),
+  /** Maximale Versuche pro Audio-Transkriptionsjob (SAIA/Sidecar) inklusive erstem Versuch. */
+  AUDIO_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(3),
+  /** Pfad/Name des ffmpeg-Systemwerkzeugs für die ASR-Vorverarbeitung. */
+  FFMPEG_PATH: z.string().min(1).max(500).default("ffmpeg"),
 });
 
 const parsed = envSchema.parse(process.env);
@@ -209,6 +213,8 @@ export const config = {
   aiDailyRequestLimit: parsed.AI_DAILY_REQUEST_LIMIT,
   aiMaxRetryAfterSec: parsed.AI_MAX_RETRY_AFTER_SEC,
   aiRequestTimeoutMs: parsed.AI_REQUEST_TIMEOUT_MS,
+  audioMaxAttempts: parsed.AUDIO_MAX_ATTEMPTS,
+  ffmpegPath: parsed.FFMPEG_PATH,
   modelsDir:
     parsed.MODEL_DIR ||
     (parsed.NODE_ENV === "test"

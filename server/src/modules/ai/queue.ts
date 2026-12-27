@@ -98,6 +98,9 @@ async function acquireProviderRequest(userId: string, provider: AiProvider): Pro
   }
 }
 
+/** Für die Audio-Queue: teilt Token-Bucket und Tagesbudget mit den Chat-Aufrufen. */
+export { acquireProviderRequest as acquireAiProviderRequest };
+
 function getJob(jobId: string) {
   return getDb().select().from(aiJobs).where(eq(aiJobs.id, jobId)).get();
 }

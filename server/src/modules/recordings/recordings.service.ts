@@ -17,7 +17,10 @@ import {
   attachRecordingBlob,
   extensionForAudioMimeType,
   releaseRecordingStorage,
+  type AudioBackend,
+  type AudioPrivacy,
 } from "../vault/vault.audio.js";
+import { resolveNewRecordingAudio } from "../transcription/audioSettings.service.js";
 
 export type RecordingOwnerType = "note" | "journal_entry" | "journal_answer" | "meditation_session";
 
@@ -56,6 +59,9 @@ export function extensionForMimeType(mimeType: string): string {
 export interface CreateRecordingInput {
   mimeType: string;
   startedAt: Date;
+  /** Optionaler Backend-/Privacy-Override; sonst gelten die Nutzereinstellungen. */
+  backend?: AudioBackend;
+  privacy?: AudioPrivacy;
 }
 
 export function getOwnedRecording(userId: string, recordingId: string) {
@@ -146,6 +152,10 @@ export function createRecording(
   const id = uuid();
   const filename = `${id}.${extensionForMimeType(input.mimeType)}`;
   const now = new Date();
+  const audio = resolveNewRecordingAudio(userId, input.mimeType, {
+    backend: input.backend,
+    privacy: input.privacy,
+  });
 
   createAudioFile(filename);
 
@@ -163,6 +173,8 @@ export function createRecording(
       durationMs: 0,
       language,
       status: "uploading",
+      backend: audio.backend,
+      privacy: audio.privacy,
       startedAt: input.startedAt,
       createdAt: now,
     })
@@ -181,7 +193,7 @@ export function createRecording(
     })
     .run();
 
-  return { id, ordinal: existing.length, expectedSeq: 0, language };
+  return { id, ordinal: existing.length, expectedSeq: 0, language, backend: audio.backend, privacy: audio.privacy };
 }
 
 export function deleteRecordingsForOwner(userId: string, ownerType: RecordingOwnerType, ownerId: string): void {

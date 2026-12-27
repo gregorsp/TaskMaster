@@ -8,6 +8,7 @@ import { CheckCircleOutline as CheckCircleOutlineIcon } from "@mui/icons-materia
 import { useAuth } from "../context/AuthContext";
 import { useNotify } from "../context/NotifyContext";
 import { VaultMigrationSection } from "../components/vault/VaultMigrationSection";
+import { AudioSettingsSection } from "../components/settings/AudioSettingsSection";
 import {
   updateDefaultPrivate, updateHabitConfirm, updateTranscriptionLanguage,
   saveAiKey, setAiProvider, clearAiKey, updatePomodoroSettings,
@@ -452,6 +453,8 @@ export function SettingsPage() {
           })}
         </RadioGroup>
       </Paper>
+
+      <AudioSettingsSection />
 
       <VaultMigrationSection />
 

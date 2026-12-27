@@ -34,7 +34,7 @@
 - **Nutzer & Rollen** – Registrierung, Login und Admin-Rollen; Admins verwalten Nutzer (Rolle, Kapazität, Stammdaten) und können **keine fremden Passwörter zurücksetzen**
 - **KI-Anbieter** – freie Wahl zwischen GWDG Academic Cloud (SAIA), Google Gemini und DeepSeek; eigene, serverseitig verschlüsselte Keys pro Nutzer; persistente Queue mit 1 Req/s, Tagesbudget und 429-/Retry-After-Handling
 - **Privater Vault** – pro Nutzer getrennter, nur über das eigene Konto erreichbarer Bereich unter `VAULT_DIR`: unveränderliche Rohdaten (Write-once, SHA-256-Manifest), Git-versionierte Wiki-/Review-Gerüste, lokaler FTS5-Suchindex (optional `sqlite-vec`) und ein Migrationszentrum in den Einstellungen für Notizen, Tagebuch und Meditationen
-- **Vault-Audio** – Aufnahmen werden beim Upload-Abschluss write-once unter `raw/audio/YYYY/…` abgelegt (SHA-256, Dedupe/Referenzzählung pro Nutzer), aus dem Vault abgespielt und samt bestehendem Transkript in den Vault migriert; weitere Transkriptions-Backends (SAIA, lokaler Sidecar) folgen in Phase 4
+- **Vault-Audio** – Aufnahmen werden beim Upload-Abschluss write-once unter `raw/audio/YYYY/…` abgelegt (SHA-256, Dedupe/Referenzzählung pro Nutzer), aus dem Vault abgespielt und samt Transkript migriert. Transkription wahlweise über **GWDG SAIA Whisper** (eigener Key, Default mit GWDG-Key), einen **lokalen OpenAI-kompatiblen Sidecar** oder **Parakeet** (lokal, Ogg/WebM); ffmpeg normalisiert auf 16 kHz Mono und entfernt Stille; „Nur lokal“ ist ein harter serverseitiger Deckel; Rohtranskripte bleiben als unveränderliche Vault-Revisionen erhalten
 - **Aufgaben** – Titel, Beschreibung, Fälligkeit (Datum + optionale Uhrzeit), mehrere Verantwortliche, Kategorien (Tags)
 - **Aufgaben-Hierarchie** – Subtasks (Parent/Child) mit Baumansicht und Blockierung des Abschlusses bei offenen Kind-Aufgaben
 - **Aufgaben-Verknüpfungen** – bidirektionale Links zwischen Aufgaben mit interaktivem Graph (DAG, via @xyflow/react)
@@ -89,6 +89,7 @@ Nicht umgesetzt, aber angedacht:
 | Suchindex (Vault) | `node:sqlite` (FTS5, optional `sqlite-vec`) – getrennt von der Haupt-DB |
 | Vault-Versionierung | isomorphic-git (lokales Repository pro Nutzer, kein Remote) |
 | Markdown/Frontmatter | Markdown + YAML (`yaml`) |
+| Audio-Vorverarbeitung | `ffmpeg` als Systemwerkzeug (16 kHz Mono, Stille-Entfernung; im Docker-Image) |
 | PWA | vite-plugin-pwa |
 | Deployment | Docker (Multi-Arch: `linux/arm64` + `linux/amd64`), Image auf GHCR |
 
@@ -134,7 +135,7 @@ npm run dev                 # http://localhost:5173 (proxied /api zu 8080)
 
 ```bash
 cd server
-npm test        # Vitest mit In-Memory-Datenbank (330 Tests in 28 Test-Dateien)
+npm test        # Vitest mit In-Memory-Datenbank (342 Tests in 30 Test-Dateien)
 ```
 
 Abgedeckt werden u. a. Auth-Flow (Login/Refresh), Aufgaben-CRUD, Sichtbarkeit privater Aufgaben, Wiederholungslogik, Kategorien, Habits, Planung, Kapazität, Profil-Updates, Migrationen, KI-Provider/-Queue sowie Vault-Isolation, Write-once, Index-Rebuild, Git und das Migrationszentrum.
@@ -270,6 +271,8 @@ Unter CasaOS setzt du dieselben Variablen in den App-Einstellungen des Container
 | `AI_DAILY_REQUEST_LIMIT` | `800` | Lokales Tagesbudget pro Nutzer und KI-Anbieter (zählt jeden Provider-HTTP-Aufruf) |
 | `AI_MAX_RETRY_AFTER_SEC` | `60` | Längste automatische Wartezeit bei 429/Retry-After; längere Werte werden als Fehler mit Retry-After gemeldet |
 | `AI_REQUEST_TIMEOUT_MS` | `120000` | Timeout eines einzelnen Provider-HTTP-Aufrufs |
+| `AUDIO_MAX_ATTEMPTS` | `3` | Maximale Versuche pro Audio-Transkriptionsjob (SAIA/lokaler Sidecar) inklusive erstem Versuch |
+| `FFMPEG_PATH` | `ffmpeg` | Pfad/Name des ffmpeg-Systemwerkzeugs für die ASR-Vorverarbeitung (im Docker-Image installiert) |
 
 Erläuterungen:
 
@@ -346,12 +349,19 @@ und `/api/tasks/ai-mindmap` nutzen diesen Pfad.
   endgültig löschen“) entfernt die Alt-Kopien nach erneuter Hash-Prüfung.
 - **Audio (Phase 4):** Originale werden beim Upload-Abschluss in `raw/audio/` abgelegt
   (Dedupe innerhalb des Nutzers, GC bei letzter Referenz); das Migrationszentrum überführt
-  Alt-Aufnahmen und bestehende Transkripte (`raw/transcripts/`) in den Vault. Backend-Wahl
-  (SAIA Whisper, lokaler Sidecar, optional Parakeet), ffmpeg-Vorverarbeitung und die
-  Client-Format-/IndexedDB-Kaskade folgen im nächsten Schritt. Die bestehenden Notiz-/
-  Tagebuch-/Meditationsansichten schreiben noch in die Alt-Tabellen; neue Vault-Einträge
-  können über die API angelegt werden. Wiki-Kompilierung, Reflexions-Chat und lokale
-  Embeddings folgen in Phase 6.
+  Alt-Aufnahmen und bestehende Transkripte (`raw/transcripts/`) in den Vault. In den
+  Einstellungen wählt jeder Nutzer das Transkriptions-Backend (SAIA Whisper mit eigenem
+  GWDG-Key, lokaler OpenAI-kompatibler Sidecar oder ausdrücklich aktiviertes Parakeet) sowie
+  Vokabular-Prompt/Diarisierung; Backend und Privacy werden pro Aufnahme gespeichert und
+  sind dort umstellbar. Die Server-Queue verarbeitet SAIA/lokale Jobs sequenziell mit
+  Retry/Backoff und Tagesbudget; ffmpeg normalisiert auf 16 kHz Mono und entfernt Stille,
+  Zeitstempel werden auf das Original zurückgeführt. Rohtranskripte sind unveränderliche
+  Vault-Revisionen; Re-Transkription überschreibt keine bearbeiteten Segmente. „Nur lokal“
+  kann nicht zu Cloud geöffnet werden. Die Client-Format-/IndexedDB-Kaskade und die
+  Rohtranskript-Ansicht in der UI folgen im letzten Phase-4-Schritt. Die bestehenden
+  Notiz-/Tagebuch-/Meditationsansichten schreiben noch in die Alt-Tabellen; neue
+  Vault-Einträge können über die API angelegt werden. Wiki-Kompilierung, Reflexions-Chat
+  und lokale Embeddings folgen in Phase 6.
 - **Schutzgrenze:** keine Verschlüsselung at rest; Host-Root, Docker-Volume und Backups des
   Volumes liegen außerhalb des App-Schutzmodells. Der Index ist eine sensible Kopie.
 
@@ -466,7 +476,7 @@ TaskMaster/
 │   │   ├── db/            # Schema, Migrationen (26 Stück, SCHEMA_VERSION=23), Client, Seed
 │   │   ├── modules/       # Auth, Tasks, KI, Vault, Notizen, Tagebuch, Meditation, Audio, Statistik, Migration …
 │   │   └── middleware/    # JWT-Guards (auth.hooks.ts), Sichtbarkeitsfilter, Error-Handler
-│   └── test/              # Vitest (330 Tests in 28 Dateien, In-Memory-DB)
+│   └── test/              # Vitest (342 Tests in 30 Dateien, In-Memory-DB)
 └── web/                   # React 19 + Vite + MUI PWA
     └── src/
         ├── api/           # Axios-Clients (401-Refresh-Interceptor)

@@ -28,6 +28,11 @@ ENV NODE_ENV=production
 ENV PORT=8080
 ENV DB_PATH=/app/data/taskmaster.db
 ENV ONNXRUNTIME_NODE_INSTALL=skip
+# ffmpeg ist Systemwerkzeug der Audio-Pipeline (16 kHz Mono, Stille-Entfernung).
+# Nur für SAIA-/Sidecar-Transkription nötig; Parakeet bleibt unabhängig davon.
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ffmpeg \
+  && rm -rf /var/lib/apt/lists/*
 COPY server/package.json server/package-lock.json ./
 RUN npm ci --omit=dev
 COPY --from=server-build /app/dist ./dist
