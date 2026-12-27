@@ -34,6 +34,7 @@
 - **Nutzer & Rollen** – Registrierung, Login und Admin-Rollen; Admins verwalten Nutzer (Rolle, Kapazität, Stammdaten) und können **keine fremden Passwörter zurücksetzen**
 - **KI-Anbieter** – freie Wahl zwischen GWDG Academic Cloud (SAIA), Google Gemini und DeepSeek; eigene, serverseitig verschlüsselte Keys pro Nutzer; persistente Queue mit 1 Req/s, Tagesbudget und 429-/Retry-After-Handling
 - **Task-Agent** – Chat mit Werkzeugen (Aufgabenliste, Tages-Slots/Arbeitslast in Pomodoros, Serienvorschau) auf eigenen/zugewiesenen Aufgaben; Änderungen nur als persistente Vorschläge mit serverseitigem Diff, Fingerprint, Ablauf und Bestätigungskarte; kein Vault-Zugriff, kein Löschen, kein `force`/`cascade`
+- **Wiki & Reflexion** – deterministischer Wiki-Compiler ohne KI aus den eigenen Raw-Quellen (Themen, Personen, Ereignisse, Zeitachsen, Muster, Übersicht, Protokoll) mit Prüfkarten statt stillem Überschreiben; Reflexions-/Mentoring-Chat ausschließlich aus dem eigenen Vault mit FTS5-Quellen, geprüften Zitatbezügen `[n]` und write-once gespeicherten Rohreflexionen; Provider-/Modellwahl sichtbar und gespeichert
 - **Privater Vault** – pro Nutzer getrennter, nur über das eigene Konto erreichbarer Bereich unter `VAULT_DIR`: unveränderliche Rohdaten (Write-once, SHA-256-Manifest), Git-versionierte Wiki-/Review-Gerüste, lokaler FTS5-Suchindex (optional `sqlite-vec`) und ein Migrationszentrum in den Einstellungen für Notizen, Tagebuch und Meditationen
 - **Vault-Audio** – Aufnahmen werden beim Upload-Abschluss write-once unter `raw/audio/YYYY/…` abgelegt (SHA-256, Dedupe/Referenzzählung pro Nutzer), aus dem Vault abgespielt und samt Transkript migriert. Transkription wahlweise über **GWDG SAIA Whisper** (eigener Key, Default mit GWDG-Key), einen **lokalen OpenAI-kompatiblen Sidecar** oder **Parakeet** (lokal, Ogg/WebM); ffmpeg normalisiert auf 16 kHz Mono und entfernt Stille; „Nur lokal“ ist ein harter serverseitiger Deckel; Rohtranskripte bleiben als unveränderliche Vault-Revisionen erhalten. Der Browser nimmt mit MIME-Kaskade (WebM/Opus → WebM → MP4) auf, puffert Aufnahmen zuerst in IndexedDB und lädt sie fortsetzbar hoch; Audiodateien können in den Notizen hochgeladen werden
 - **Aufgaben** – Titel, Beschreibung, Fälligkeit (Datum + optionale Uhrzeit), mehrere Verantwortliche, Kategorien (Tags)
@@ -136,7 +137,7 @@ npm run dev                 # http://localhost:5173 (proxied /api zu 8080)
 
 ```bash
 cd server
-npm test        # Vitest mit In-Memory-Datenbank (369 Tests in 32 Test-Dateien)
+npm test        # Vitest mit In-Memory-Datenbank (388 Tests in 34 Test-Dateien)
 ```
 
 Abgedeckt werden u. a. Auth-Flow (Login/Refresh), Aufgaben-CRUD, Sichtbarkeit privater Aufgaben, Wiederholungslogik, Kategorien, Habits, Planung, Kapazität, Profil-Updates, Migrationen, KI-Provider/-Queue sowie Vault-Isolation, Write-once, Index-Rebuild, Git und das Migrationszentrum.
@@ -369,8 +370,8 @@ und `/api/tasks/ai-mindmap` nutzen diesen Pfad.
   bearbeitbaren Transkript dar. Offline gilt nur für eine geöffnete Sitzung; Datei-Uploads
   sind nicht fortsetzbar und es gibt noch keine Pending-Verwaltungsansicht. Die bestehenden
   Notiz-/Tagebuch-/Meditationsansichten schreiben noch in die Alt-Tabellen; neue
-  Vault-Einträge können über die API angelegt werden. Wiki-Kompilierung, Reflexions-Chat
-  und lokale Embeddings folgen in Phase 6.
+  Vault-Einträge können über die API angelegt werden. Wiki-Kompilierung und Reflexions-Chat
+  sind in Phase 6 hinzugekommen (siehe unten); lokale Embeddings bleiben offen.
 - **Schutzgrenze:** keine Verschlüsselung at rest; Host-Root, Docker-Volume und Backups des
   Volumes liegen außerhalb des App-Schutzmodells. Der Index ist eine sensible Kopie.
 
@@ -399,6 +400,40 @@ und `/api/tasks/ai-mindmap` nutzen diesen Pfad.
   Vorschlag ankündigen, ohne ihn anzulegen – angewendet wird ausschließlich, was als
   echter Vorschlag in der Datenbank liegt und bestätigt wurde. Details:
   [Phase-5-Bericht](docs/plans/phase-5-task-agent.md), [ADR 0008](docs/adr/0008-task-agent-vorschlaege.md).
+
+### Wiki und Reflexions-Chat (Phase 6)
+
+- **Wiki-Compiler:** `/wiki` (Navigation „Wiki“) kompiliert den eigenen Vault
+  deterministisch und ohne KI: Themen aus `tags`/`#hashtags`, Personen aus `people` und
+  `[[Name]]`, Ereignisse nach Monat (plus `undatiert`), Zeitachse nach Jahr, Muster bei
+  Wiederkehr (≥ 3 Quellen und ≥ 2 Monate oder ≥ 5 Quellen), dazu `purpose.md`, `index.md`
+  und ein Änderungsprotokoll. Gleiche Quellen ergeben byte-identische Seiten; ein Lauf
+  ohne Änderungen ändert nichts. `raw/` wird nur gelesen; Reflexionen und Audio zählen
+  nicht als Wiki-Quellen.
+- **Prüfkarten statt Überschreiben:** Manuell geänderte oder nicht mehr benötigte
+  generierte Seiten werden nicht still überschrieben bzw. gelöscht. Sie erscheinen in
+  `reviews/pending-cards.md` als Konflikt; unsichere Zusammenführungen verschiedener
+  Schreibweisen desselben Slugs (z. B. „Team Arbeit“/„team-arbeit“) als Merge-Karte.
+  Auflösen: eigene Änderung in eine Raw-Quelle überführen oder die geänderte Wiki-Seite
+  entfernen und neu kompilieren. `pending-cards.md` selbst wird immer neu erzeugt.
+- **Reflexion:** `/reflection` (Navigation „Reflexion“) ist ein getrennter Datenraum ohne
+  Werkzeuge und ohne Aufgaben-/Kalender-/Fremdzugriff. Passende Quellen kommen aus dem
+  lokalen FTS5-Index des eigenen Vaults (bis zu 5 Suchtreffer, mit jüngsten Raw-Einträgen
+  auf bis zu 6 aufgefüllt; ohne Treffer die 4 jüngsten) und werden nummeriert als reine
+  Daten in den Prompt gegeben. Frühere Reflexionen sind nie Quelle (kein Feedback-Loop).
+  Das Modell darf nur `[n]` der gelieferten Quellen zitieren; ungültige Nummern entfernt
+  der Server, die Quellen werden mit `zitiert`-Markierung gespeichert.
+- **Speicherung:** Jede Nachricht wird als unveränderliche Rohdatei
+  `raw/reflections/YYYY/…` mit Frage, Antwort, Quellen, Provider, Modell und `session_id`
+  abgelegt (write-once; mehrere Züge einer Session sind getrennte Dateien). Scheitert nur
+  das Speichern, wird die Antwort mit `saveError` ausgeliefert. Die Historie bleibt im
+  Browser; gespeicherte Reflexionen sind in der Seite und über die Entry-APIs lesbar.
+- **KI und Grenzen:** Es gilt der gewählte Anbieter (GWDG/Gemini/DeepSeek; extern mit
+  Warnhinweis), feste Reflexionsmodelle bei GWDG (EuroLLM/DeepSeek V4 Flash gesperrt),
+  keine automatische Provider-Fallback-Logik. Kein Streaming, keine Embedding-/Vektorsuche,
+  keine automatische Hintergrund-Kompilierung, kein MCP. Details:
+  [Phase-6-Bericht](docs/plans/phase-6-wiki-und-reflexion.md),
+  [ADR 0009](docs/adr/0009-wiki-und-reflexion.md).
 
 ### Nächtliche Transkription auf dem Server
 
@@ -499,6 +534,11 @@ Fehlerantworten sind einheitlich: `{ "error": { "code", "message" } }`.
 | POST | `/api/vault/migration/run` | Migration starten (202) | angemeldet (eigener Vault) |
 | POST | `/api/vault/migration/abort` | Laufende Migration abbrechen | angemeldet (eigener Vault) |
 | POST | `/api/vault/migration/cleanup` | Migrierte Alt-Kopien endgültig löschen | angemeldet (eigener Vault) |
+| GET | `/api/vault/wiki/status` | Wiki-Status (Quellen, Zähler, veraltet, Prüfkarten) | angemeldet (eigener Vault) |
+| POST | `/api/vault/wiki/compile` | Wiki deterministisch kompilieren | angemeldet (eigener Vault) |
+| GET | `/api/vault/wiki/pages` | Generierte Wiki-/Review-Seiten | angemeldet (eigener Vault) |
+| GET | `/api/vault/wiki/page?path=` | Einzelne Wiki-/Review-Seite inkl. Frontmatter/Body | angemeldet (eigener Vault) |
+| POST | `/api/vault/reflections/chat` | Reflexions-Chat (Quellen aus eigenem Vault, Zitate, Rohreflexion) | angemeldet (eigener Vault) |
 
 ## Projektstruktur
 
@@ -514,16 +554,16 @@ TaskMaster/
 │   ├── src/
 │   │   ├── config.ts      # Env-Konfiguration (zod, kommentiert)
 │   │   ├── db/            # Schema, Migrationen (29 Stück, SCHEMA_VERSION=26), Client, Seed
-│   │   ├── modules/       # Auth, Tasks, Task-Agent, KI, Vault, Notizen, Tagebuch, Meditation, Audio, Statistik, Migration …
+│   │   ├── modules/       # Auth, Tasks, Task-Agent, KI, Vault, Wiki, Reflexion, Notizen, Tagebuch, Meditation, Audio, Statistik, Migration …
 │   │   └── middleware/    # JWT-Guards (auth.hooks.ts), Sichtbarkeitsfilter, Error-Handler
-│   └── test/              # Vitest (369 Tests in 32 Dateien, In-Memory-DB)
+│   └── test/              # Vitest (388 Tests in 34 Dateien, In-Memory-DB)
 └── web/                   # React 19 + Vite + MUI PWA
     └── src/
         ├── api/           # Axios-Clients (401-Refresh-Interceptor)
-        ├── components/    # Layout, Auth, Tasks (inkl. TaskTree, TaskGraph, TaskForm, Modals), Agent-Vorschlagskarten, Vault-Migrationszentrum
+        ├── components/    # Layout, Auth, Tasks (inkl. TaskTree, TaskGraph, TaskForm, Modals), Agent-Vorschlagskarten, Wiki-/Reflexions-Ansichten, Vault-Migrationszentrum
         ├── context/       # Auth, Theme, Notify
         ├── hooks/         # u. a. useOverdueCount (Polling 60 s)
-        └── pages/         # Dashboard, Kalender, Matrix, Tagesansicht, Planung, Kategorien, Task-Agent, Admin, Profil, Migration
+        └── pages/         # Dashboard, Kalender, Matrix, Tagesansicht, Planung, Kategorien, Task-Agent, Wiki, Reflexion, Admin, Profil, Migration
 ```
 
 ## Mitmachen

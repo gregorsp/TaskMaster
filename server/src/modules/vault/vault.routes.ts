@@ -19,6 +19,13 @@ import {
   startVaultMigration,
 } from "./vault.migration.js";
 import { verifyVaultIntegrity } from "./vault.store.js";
+import {
+  compileVaultWiki,
+  getWikiPage,
+  getWikiStatus,
+  listWikiPages,
+} from "../wiki/wiki.compiler.js";
+import { runReflectionChat } from "../reflection/reflection.service.js";
 
 /**
  * Vault-API. Alle Endpunkte sind ausschließlich an die angemeldete Sitzung
@@ -65,6 +72,10 @@ const gitLogQuery = z.object({
 
 const migrationSettingsSchema = z.object({
   mode: z.enum(["manual", "auto"]),
+});
+
+const wikiPageQuery = z.object({
+  path: z.string().trim().min(1).max(500),
 });
 
 export async function vaultRoutes(app: FastifyInstance) {
@@ -146,5 +157,41 @@ export async function vaultRoutes(app: FastifyInstance) {
   app.post("/migration/cleanup", async (request) => {
     const user = request.user as { id: string };
     return cleanupMigratedLegacyData(user.id);
+  });
+
+  // -- Phase 6: Wiki-Compiler (deterministisch, ohne KI) ---------------------
+
+  app.get("/wiki/status", async (request) => {
+    const user = request.user as { id: string };
+    return getWikiStatus(user.id);
+  });
+
+  app.post("/wiki/compile", async (request) => {
+    const user = request.user as { id: string };
+    return compileVaultWiki(user.id);
+  });
+
+  app.get("/wiki/pages", async (request) => {
+    const user = request.user as { id: string };
+    return listWikiPages(user.id);
+  });
+
+  app.get("/wiki/page", async (request, reply) => {
+    const user = request.user as { id: string };
+    const query = wikiPageQuery.parse(request.query ?? {});
+    const page = getWikiPage(user.id, query.path);
+    if (!page) {
+      return reply
+        .status(404)
+        .send({ error: { code: "WIKI_PAGE_NOT_FOUND", message: "Wiki-Seite nicht gefunden." } });
+    }
+    return page;
+  });
+
+  // -- Phase 6: Reflexions-/Mentoring-Chat (nur eigener Vault) ----------------
+
+  app.post("/reflections/chat", async (request) => {
+    const user = request.user as { id: string };
+    return runReflectionChat(user.id, request.body ?? {});
   });
 }

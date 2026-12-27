@@ -306,6 +306,22 @@ export function writeDerivedFile(userId: string, relPath: string, content: strin
   writeFileSync(dest, content, "utf8");
 }
 
+/**
+ * Entfernt eine vom Compiler erzeugte abgeleitete Datei unter `wiki/` oder
+ * `reviews/` (z. B. eine verwaiste Themen-Seite). Die `.gitignore` bleibt
+ * unangetastet. Raw-Dateien sind hier grundsätzlich nicht erreichbar.
+ */
+export function deleteDerivedFile(userId: string, relPath: string): boolean {
+  const safe = assertDerivedPath(relPath);
+  if (safe === ".gitignore") {
+    throw new VaultError(400, "VAULT_PATH_INVALID", "Die .gitignore darf nicht entfernt werden.");
+  }
+  const dest = resolveUserVaultPath(userId, safe);
+  if (!existsSync(dest)) return false;
+  unlinkSync(dest);
+  return true;
+}
+
 export function derivedFileExists(userId: string, relPath: string): boolean {
   try {
     const safe = assertDerivedPath(relPath);

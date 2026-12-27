@@ -18,6 +18,8 @@ import { SettingsPage } from "./pages/SettingsPage";
 import { BrainstormingPage } from "./pages/BrainstormingPage";
 import { GtdGuidePage } from "./pages/GtdGuidePage";
 import { TaskAgentPage } from "./pages/TaskAgentPage";
+import { WikiPage } from "./pages/WikiPage";
+import { ReflectionPage } from "./pages/ReflectionPage";
 import { AdminPage } from "./pages/AdminPage";
 import { ProfilePage } from "./pages/ProfilePage";
 import { AudioPage } from "./pages/AudioPage";
@@ -84,6 +86,8 @@ export default function App() {
           <Route path="brainstorming" element={<BrainstormingPage />} />
           <Route path="gtd" element={<GtdGuidePage />} />
           <Route path="agent" element={<TaskAgentPage />} />
+          <Route path="wiki" element={<WikiPage />} />
+          <Route path="reflection" element={<ReflectionPage />} />
           <Route path="profile" element={<ProfilePage />} />
           <Route path="settings" element={<SettingsPage />} />
           <Route path="audio" element={<AudioPage />} />

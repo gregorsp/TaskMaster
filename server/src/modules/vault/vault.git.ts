@@ -104,6 +104,15 @@ const SCAFFOLD_FILES: ScaffoldFile[] = [
   { path: "wiki/timeline/.gitkeep", content: "" },
 ];
 
+/**
+ * Inhalt einer bekannten Gerüst-Datei (oder null). Der Wiki-Compiler nutzt das,
+ * um unveränderte Scaffold-Dateien als "vom System" zu erkennen und beim ersten
+ * Lauf ohne Konflikt zu übernehmen.
+ */
+export function getVaultScaffoldContent(relPath: string): string | null {
+  return SCAFFOLD_FILES.find((file) => file.path === relPath)?.content ?? null;
+}
+
 const gitLocks = new Map<string, Promise<unknown>>();
 
 /** Serialisiert alle Git-Operationen pro Nutzer. */
