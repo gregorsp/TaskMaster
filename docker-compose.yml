@@ -45,14 +45,20 @@ services:
     environment:
       # WICHTIG: In Produktion auf einen langen, zufälligen Wert setzen!
       # Erzeugen mit: openssl rand -hex 32
-      JWT_SECRET: ${JWT_SECRET:-change-me-in-production}
+      # Pflicht: Ohne Wert oder mit einem Platzhalter startet der Container nicht.
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET muss in .env gesetzt werden (mindestens 32 zufällige Zeichen)}
+      # Optionales eigenes Secret für Audio-Abspiel-URLs (sonst aus JWT_SECRET abgeleitet):
+      PLAYBACK_TOKEN_SECRET: ${PLAYBACK_TOKEN_SECRET:-}
       # Lebensdauern der Tokens (optional, Defaults sind vernünftig):
       JWT_ACCESS_TTL: ${JWT_ACCESS_TTL:-15m}
       JWT_REFRESH_TTL: ${JWT_REFRESH_TTL:-7d}
       # Pfad zur SQLite-Datei (innerhalb des Volumes):
       DB_PATH: /app/data/taskmaster.db
+      # Persistenter Private Vault (ab Phase 3 genutzt; liegt im selben Volume):
+      VAULT_DIR: ${VAULT_DIR:-/app/data/vault}
       # Initialer Admin-User – wird nur beim ERSTEN Start angelegt,
-      # wenn noch keine Nutzer existieren. Danach ignoriert.
+      # wenn noch keine Nutzer existieren. Danach ignoriert. In Produktion wird
+      # `admin123` beim ersten Start abgelehnt (ADMIN_PASSWORD stark setzen).
       ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@taskmaster.local}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
       NODE_ENV: production

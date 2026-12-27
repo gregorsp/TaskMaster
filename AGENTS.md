@@ -6,7 +6,7 @@
 - The Fastify server doubles as the SPA host in production: it serves the built React app from `server/public/` (copied from `web/dist/` during Docker build) and falls back to `index.html` for client-side routing.
 - DB is SQLite via `sql.js` (WASM, no native modules). Drizzle ORM for schema + queries. Migrations are in `server/src/db/migrations/`.
 - Nightly server-side transcription (optional, `TRANSCRIBE_SERVER=true`) runs the same Parakeet model in a `worker_threads` worker via `onnxruntime-node`; the only native dependency. Everything else stays toolchain-free.
-- Current schema version: `SCHEMA_VERSION = 20` (defined in `server/src/db/version.ts`). There are 23 migration files (`0000` through `0022`). Migrations from `0017` on are hand-written (no drizzle snapshot) — add the journal entry by hand and keep `when` increasing. (`0020` briefly added goals/time blocks; `0021` removes them again and adds `users.pomodoro_settings`.)
+- Current schema version: `SCHEMA_VERSION = 21` (defined in `server/src/db/version.ts`). There are 24 migration files (`0000` through `0023`). Migrations from `0017` on are hand-written (no drizzle snapshot) — add the journal entry by hand and keep `when` increasing. (`0020` briefly added goals/time blocks; `0021` removes them again and adds `users.pomodoro_settings`; `0023` adds `users.token_version`.)
 
 ### Server startup flow
 
@@ -97,7 +97,7 @@ Each module follows a consistent pattern:
 
 | File | Purpose |
 |---|---|
-| `auth.hooks.ts` | Exports `authGuard` (verifies JWT from `Authorization: Bearer` header, populates `request.user` with `{ id, isAdmin }`) and `adminGuard` (checks `request.user.isAdmin`). |
+| `auth.hooks.ts` | Exports `authGuard` (verifies JWT from `Authorization: Bearer`, rejects refresh tokens as access tokens, reloads user existence and current `isAdmin` from the DB and populates `request.user`) and `adminGuard` (checks `request.user.isAdmin`). |
 | `visibility.ts` | Exports `visibilityFilter(userId)` (SQL WHERE clause: public, creator, or assignee — no admin bypass), `isVisibleToUserSync(taskId, userId)` (fail-closed) and the async `isVisibleToUser` wrapper. Used by every task-reading module. |
 | `error.handler.ts` | Fastify `setErrorHandler` that normalizes all errors to `{ error: { code, message } }`. Handles Zod validation errors (400), Fastify validation errors (400), and custom errors with `statusCode`/`code`. |
 
@@ -117,7 +117,7 @@ Each module follows a consistent pattern:
 
 | Table | Purpose |
 |---|---|
-| `users` | User accounts: id, username, email, passwordHash, displayName, isAdmin, profilePicture, capacity, **pomodoroSettings** (JSON: work/short/long minutes, long break every N, sound — see `lib/pomodoro.ts`), confirmHabitCompletion, transcriptionLanguage, **defaultPrivate** (new tasks private by default, default true), **aiProvider** / **aiKeyEncrypted** (encrypted per-user AI key), createdAt |
+| `users` | User accounts: id, username, email, passwordHash, displayName, isAdmin, profilePicture, capacity, **pomodoroSettings** (JSON: work/short/long minutes, long break every N, sound — see `lib/pomodoro.ts`), confirmHabitCompletion, transcriptionLanguage, **defaultPrivate** (new tasks private by default, default true), **aiProvider** / **aiKeyEncrypted** (encrypted per-user AI key), **tokenVersion** (bumped on password change/logout), createdAt |
 | `tasks` | Tasks with 28 columns including: title, description, dueAt, baseDate, lastCompletedAt, isCompleted, completedAt, isImportant, isUrgent, pomodoros, **pomodoroMinutes** (per-task focus length, NULL = user default), urgencyMode, urgencyValue, isPrivate, isHabit, **status** (`next`/`waiting`/`someday`; reference material is no status — the clarify wizard turns it into a note), **duration** (`under_2_min`/`15_min`) and **energy** (`low`/`high`) — kept for existing data, no longer in the UI. Value lists live only in `tasks.schema.ts` (`TASK_STATUSES`/`TASK_DURATIONS`/`TASK_ENERGIES`), German status labels only in `web/src/components/tasks/gtd.ts`, recurrenceType, recurrenceRule, parentId, plannedDate |
 | `task_assignees` | Join table: taskId ↔ userId (composite PK) |
 | `task_categories` | Join table: taskId ↔ categoryId (composite PK) |
@@ -178,7 +178,7 @@ When changing `server/src/db/schema.ts`:
 ### Private tasks visibility
 
 - Private tasks (`isPrivate = true`) are **server-filtered**. `visibility.ts` adds a WHERE clause to all task queries: the user must be the creator, an assignee, or the task must be public. **There is deliberately no admin bypass** — admins see private tasks only if they created them or are assigned.
-- Habits (`isHabit = true`) are always private and invisible to everyone else, **including admins**. Stats’ `scope=all` omits habit data entirely (`habits.available === false`).
+- Habits (`isHabit = true`) are always private and invisible to everyone else, **including admins**. All cross-user `scope=all` statistics are disabled (Phase 1); habits are only evaluated in the caller's own `scope=mine`.
 - New tasks default to private per user (`users.default_private`); the client may override with an explicit `isPrivate`. Subtasks inherit the parent’s privacy — changing a parent’s privacy cascades to all descendants.
 - Only the **creator** may change `isPrivate`, `assigneeIds` or delete a task. Assignees may edit content, categories, contexts and status.
 - Relationship endpoints (`/links`, `/subtasks`, `/siblings`) filter by visibility, `parentId` is validated (existence + visibility + cycle), occurrence deletion is scoped to the task, and planning-draft confirmations only move visible tasks.
@@ -189,6 +189,21 @@ When changing `server/src/db/schema.ts`:
 - The refresh token is an **HttpOnly cookie** (not in `localStorage`), making it inaccessible to JavaScript and resistant to XSS.
 - The web app uses an Axios interceptor (`web/src/api/client.ts`) to auto-refresh on 401 responses.
 - The interceptor queues concurrent requests during a refresh to avoid multiple simultaneous refresh calls.
+- `authGuard` prüft Nutzer und aktuelle Admin-Rolle bei jedem Request gegen die DB; Demotion und Löschung greifen sofort. Refresh-Tokens werden als Bearer-Token abgelehnt.
+- Access- und Refresh-Tokens tragen `users.token_version`; Passwortwechsel und Logout erhöhen die Revision, sodass alte Tokens sofort ungültig werden. Der Refresh-Endpunkt prüft die Revision und löscht das Cookie bei Widerruf.
+- Login ist pro E-Mail (5 Fehlversuche) und IP (30 Fehlversuche) in einem 15-Minuten-Fenster begrenzt (`lib/loginThrottle.ts`); bei Sperre gibt es `429` mit `Retry-After`.
+
+### Admin-Ausschluss (Phase 1)
+
+- Admins können fremde Konten **nicht per Passwortreset übernehmen**: `PUT /api/users/:id` lehnt `password` ab (strict schema). Das eigene Passwort ändert man über `/api/auth/me/password`; Admin-Änderungen an Stammdaten, Rolle und Kapazität bleiben erlaubt.
+- `scope=all` ist für Aufgaben-, Meditations- und Audio-Statistik sowie für `GET /api/transcription/overview` und `POST /api/transcription/requeue` für **alle** Aufrufer `403`. Admins sehen dort nur eigene Daten.
+- `POST /api/transcription/jobs/:id/retry` ist für alle eigentümergebunden; fremde IDs liefern `404`. Die alten Admin-Bypässe (`resetJobById`, globales Requeue) wurden entfernt.
+- `GET /api/transcription/server` bleibt Admin-Betriebsstatus, liefert aber nur aggregierte Zähler, Zeitplan, Modellstatus und Lauf-Historie – **keine** Job-/Aufnahme-IDs, Fehlertexte oder fremden Aufnahmen.
+- Die eigene Audio-Übersicht redigiert fremde laufende Aufnahmen (`run.current = null`), auch wenn deren Wartezeit in die ETA einfließt.
+- Abspiel-URLs signieren mit `config.playbackTokenSecret` (eigenes `PLAYBACK_TOKEN_SECRET` oder domänengetrennte Ableitung aus `JWT_SECRET`), nicht mit dem JWT-Secret.
+- API-Antworten tragen standardmäßig `Cache-Control: no-store`; Avatare setzen ihr öffentliches Cache-Control explizit. Audio-Streams sind `no-store`.
+- Das Löschen eines Tagebucheintrags entfernt jetzt auch Aufnahmen, Jobs, Segmente und Dateien. Fehler beim Datei-Löschen werden nicht mehr verschluckt.
+- **Schutzgrenze:** Host-Root, Docker-Volume, DB-Kopien und Backups sind weiterhin im Klartext und außerhalb des App-Schutzmodells. Details: `docs/adr/0004-sicherheitsgrenze-und-admin-ausschluss.md`.
 
 ### RRULE recurrence is computed at runtime
 
@@ -309,8 +324,8 @@ When changing `server/src/db/schema.ts`:
   - `SettingsPage` — general/KI/behavior settings (default-private, encrypted AI key, habit confirmation, transcription language, auto-transcribe, pomodoro lengths + sound).
   - `AdminPage` — user management (admin only).
   - `ProfilePage` — avatar, master data, capacity (daily pomodoro budget with focus hours from `pomodoroSettings.workMinutes`), password.
-  - `AudioPage` — audio processing overview: queue, live progress + ETA, recent/failed jobs, retry, stats block.
-  - `StatsPage` — three sections (tasks, meditation, audio) with a shared range selector, per-section comparisons and admin per-user tables.
+  - `AudioPage` — own audio processing overview: queue, live progress + ETA, recent/failed jobs, retry, stats block; no all-users view.
+  - `StatsPage` — own three sections (tasks, meditation, audio) with a shared range selector and per-section comparisons; no admin per-user tables.
   - `MigrationPage` — shown in maintenance mode.
 - Sidebar navigation has two tiers: the working pages (`AppShell.tsx` `navItems`: Aufgaben, Tagesansicht, Notizen, Meditation, Kalender, Planung, Matrix, Kategorien, Kontexte, Brainstorming, GTD), a pomodoro widget and a capture button in the header, and a **"Verwaltung"** group inside the avatar menu (Profil, Einstellungen, Audio, Statistik, Admin). Admin-only entries are filtered by `user?.isAdmin`.
 
@@ -325,7 +340,8 @@ All environment variables are live-validated by **zod** at import time. Invalid 
 | `PORT` | `8080` | HTTP port inside the container |
 | `HOST` | `0.0.0.0` | Bind address |
 | `DB_PATH` | `./data/taskmaster.db` | Path to SQLite file; overridden to `:memory:` in test mode |
-| `JWT_SECRET` | `change-me-in-production-123456` | Min 16 chars. **Must be set in production**. |
+| `JWT_SECRET` | `change-me-in-production-123456` | **Must be set in production**, min 32 random chars; placeholders/defaults are rejected by `lib/startupGuards.ts`. |
+| `PLAYBACK_TOKEN_SECRET` | derived from `JWT_SECRET` | Optional separate signing key for audio playback URLs; if set, min 32 random chars. |
 | `JWT_ACCESS_TTL` | `15m` | ms-format duration string |
 | `JWT_REFRESH_TTL` | `7d` | ms-format duration string |
 | `NODE_ENV` | `development` | `development` / `production` / `test` |
@@ -333,6 +349,7 @@ All environment variables are live-validated by **zod** at import time. Invalid 
 | `BACKUP_DIR` | `<DB_PATH>/backups` | Directory for pre-migration backups |
 | `BACKUP_KEEP` | `5` | Max number of backup files to retain |
 | `AUDIO_DIR` | `<DB_PATH>/audio` | Audio recording storage |
+| `VAULT_DIR` | `<DB_PATH>/vault` | Per-user Private Vault directory (used from Phase 3; in container `/app/data/vault`) |
 | `TRANSCRIBE_SERVER` | `false` | Nightly server-side transcription on/off |
 | `TRANSCRIBE_AT` | `03:00` | Run time `HH:MM` in `TRANSCRIPTION_TZ` |
 | `TRANSCRIPTION_TZ` | `Europe/Berlin` | Time zone for `TRANSCRIBE_AT` (Docker runs in UTC by default) |
@@ -340,11 +357,11 @@ All environment variables are live-validated by **zod** at import time. Invalid 
 | `TRANSCRIBE_JOB_MINUTES` | `120` | Compute limit per recording |
 | `MODEL_DIR` | `<DB_PATH>/models` | Speech model location |
 | `ADMIN_EMAIL` | `admin@taskmaster.local` | Email for initial admin (read directly from `process.env` in `index.ts`, not via config) |
-| `ADMIN_PASSWORD` | `admin123` | Password for initial admin (read directly from `process.env`) |
+| `ADMIN_PASSWORD` | `admin123` | Password for initial admin (read directly from `process.env`). On first production seed, min 12 chars; `admin123`/placeholders are rejected. |
 
 Key behaviors by `NODE_ENV`:
 - `development`: CORS allows `http://localhost:5173`, verbose Fastify logging, refresh cookie NOT `secure`, `AUTO_MIGRATE` defaults to `true`, `ADMIN_EMAIL`/`ADMIN_PASSWORD` defaults are used.
-- `production`: CORS allows configured origin, reduced logging, refresh cookie `secure`, `AUTO_MIGRATE` defaults to `false`.
+- `production`: CORS allows configured origin, reduced logging, refresh cookie `secure`, `AUTO_MIGRATE` defaults to `false`; startup fails with weak `JWT_SECRET` or weak initial `ADMIN_PASSWORD`.
 - `test`: DB is `:memory:`, avatarsDir/backupDir are empty strings (no file I/O).
 
 The `.env` file is git-ignored; use `.env.example` as a template.
@@ -356,8 +373,8 @@ The `.env` file is git-ignored; use `.env.example` as a template.
 - **Framework**: Vitest (`server/package.json` → `"test": "vitest run"`, `"test:watch": "vitest"`).
 - **Database**: In-memory SQLite (`DB_PATH` is `:memory:` when `NODE_ENV=test`).
 - **HTTP**: Tests use Fastify's `inject()` method to call routes without a running server. Each test file builds a fresh app instance via `buildApp()` and seeds the necessary data.
-- **Current coverage**: 249 tests across 19 test files.
-- New modules have their own files: `notes.test.ts` (11), `journal.test.ts` (5), `meditation.test.ts` (3), `stats.test.ts` (13), `transcription-server.test.ts` (20), `audio-overview.test.ts` (24).
+- **Current coverage**: 274 tests across 21 test files.
+- New modules have their own files: `notes.test.ts` (11), `journal.test.ts` (5), `meditation.test.ts` (3), `stats.test.ts` (15), `transcription-server.test.ts` (20), `audio-overview.test.ts` (30), `security.test.ts` (10), `startup-guards.test.ts` (6).
 
 ### Test files
 
@@ -366,7 +383,7 @@ The `.env` file is git-ignored; use `.env.example` as a template.
 | `test/tasks.test.ts` | 53 | Task CRUD, filtering, pagination, visibility, subtasks, links, occurrences, urgency |
 | `test/privacy.test.ts` | 12 | Default-private, subtask inheritance/cascade, link/subtask/sibling filtering, creator-only writes, occurrence scoping, `parentId` validation, no admin bypass, habit invisibility |
 | `test/organization.test.ts` | 19 | Per-user categories + name grouping, contexts CRUD/seeding, status/duration/energy filters, inbox (own/assigned only, projects/subtasks excluded), project derivation, computed urgent filter, weekly review, next-step automation, encrypted AI key |
-| `test/migration.test.ts` | 25 | Migration from old schema versions, 0020/0021 (mindmaps, pomodoro settings, goals/time blocks removed), 0019 data conversion (contexts, title prefixes, energy tags, GTD categories, privacy normalization), backup/restore |
+| `test/migration.test.ts` | 26 | Migration from old schema versions, 0020/0021 (mindmaps, pomodoro settings, goals/time blocks removed), 0023 (user token version), 0019 data conversion (contexts, title prefixes, energy tags, GTD categories, privacy normalization), backup/restore |
 | `test/habits.test.ts` | 15 | Habit creation, completion, occurrence tracking, streaks |
 | `test/planning.test.ts` | 12 | Planning grid, draft/confirm, capacity |
 | `test/capacity.test.ts` | 9 | User capacity CRUD, validation |
@@ -376,9 +393,11 @@ The `.env` file is git-ignored; use `.env.example` as a template.
 | `test/auth.test.ts` | 4 | Registration, login, token refresh, logout |
 | `test/profile-update.test.ts` | 3 | Profile field updates, password changes |
 | `test/daily.test.ts` | 4 | Daily view: habits, due tasks, overdue |
-| `test/stats.test.ts` | 13 | Range presets/custom validation/timezone/DST, task lenses, punctuality, habits, meditation, admin scoping |
-| `test/transcription-server.test.ts` | 20 | Job revision/revocation, nightly queue selection, stale sweep, run budgets, schedule/DST math, segmentation parity, admin status routes |
-| `test/audio-overview.test.ts` | 24 | Migration 0018 columns, job timings/engine, overview scoping + owner labels, bulk requeue, audio stats, engine split, device failures, restart-after-migration callback |
+| `test/stats.test.ts` | 15 | Range presets/custom validation/timezone/DST, task lenses, punctuality, habits, meditation, admin scope denial + own-scope isolation |
+| `test/transcription-server.test.ts` | 20 | Job revision/revocation, nightly queue selection, stale sweep, run budgets, schedule/DST math, segmentation parity, admin status routes (no per-job payload) |
+| `test/audio-overview.test.ts` | 30 | Migration 0018 columns, job timings/engine, overview scoping + owner labels, foreign-run redaction, requeue/retry ownership, audio stats, engine split, device failures, restart-after-migration callback |
+| `test/security.test.ts` | 10 | Admin password-reset rejection, live role/deletion checks, refresh token misuse, token revocation on password change/logout, content isolation, `no-store`, login throttling, playback key separation, journal audio cleanup |
+| `test/startup-guards.test.ts` | 6 | Strong/weak JWT/playback secrets, production guard, initial admin password policy, domain-separated playback key derivation |
 
 ### Running tests
 

@@ -68,9 +68,15 @@ export async function buildApp(opts?: { migrationMode?: boolean; onMigrationDone
   // Cross-Origin-Isolation: Voraussetzung für SharedArrayBuffer und damit für
   // WASM-Threads in der Transkription. Alle Ressourcen der App sind same-origin;
   // das Modell kommt per CORS-Fetch von Hugging Face (dort erlaubt).
-  app.addHook("onSend", async (_request, reply, payload) => {
+  app.addHook("onSend", async (request, reply, payload) => {
     reply.header("Cross-Origin-Opener-Policy", "same-origin");
     reply.header("Cross-Origin-Embedder-Policy", "require-corp");
+    // API-Antworten enthalten private Inhalte, Tokens oder Metadaten und dürfen
+    // nicht im Browser-/Proxy-Cache liegen bleiben. Avatare setzen ihr
+    // öffentliches Cache-Control vorher selbst.
+    if (request.url.startsWith("/api/") && !reply.hasHeader("cache-control")) {
+      reply.header("Cache-Control", "no-store");
+    }
     return payload;
   });
 

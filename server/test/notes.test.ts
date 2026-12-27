@@ -273,15 +273,18 @@ describe("Aufnahme – Chunks, Range, Segmente", () => {
       headers: headers(ownerToken),
     });
     expect(tokenRes.statusCode).toBe(200);
+    expect(tokenRes.headers["cache-control"]).toBe("no-store");
     const url = tokenRes.json().url as string;
 
     const full = await app.inject({ method: "GET", url });
     expect(full.statusCode).toBe(200);
     expect(full.headers["accept-ranges"]).toBe("bytes");
+    expect(full.headers["cache-control"]).toBe("no-store");
     expect(full.rawPayload.toString()).toBe("0123456789");
 
     const partial = await app.inject({ method: "GET", url, headers: { range: "bytes=2-5" } });
     expect(partial.statusCode).toBe(206);
+    expect(partial.headers["cache-control"]).toBe("no-store");
     expect(partial.headers["content-range"]).toBe("bytes 2-5/10");
     expect(partial.rawPayload.toString()).toBe("2345");
 

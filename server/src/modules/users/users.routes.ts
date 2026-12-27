@@ -8,14 +8,15 @@ import { getDb } from "../../db/client.js";
 import { users } from "../../db/schema.js";
 import { capacitySchema } from "../../lib/capacity.js";
 
-const updateUserSchema = z.object({
-  username: z.string().min(3).max(50).optional(),
-  email: z.string().email().max(255).optional(),
-  displayName: z.string().min(1).max(100).optional(),
-  isAdmin: z.boolean().optional(),
-  password: z.string().min(8).max(128).optional(),
-  capacity: capacitySchema.nullable().optional(),
-});
+const updateUserSchema = z
+  .object({
+    username: z.string().min(3).max(50).optional(),
+    email: z.string().email().max(255).optional(),
+    displayName: z.string().min(1).max(100).optional(),
+    isAdmin: z.boolean().optional(),
+    capacity: capacitySchema.nullable().optional(),
+  })
+  .strict();
 
 export async function usersRoutes(app: FastifyInstance) {
   app.addHook("preHandler", authGuard);

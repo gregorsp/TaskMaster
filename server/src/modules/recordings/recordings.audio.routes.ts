@@ -42,7 +42,7 @@ export async function recordingAudioRoutes(app: FastifyInstance) {
     const size = statSync(filePath).size;
     reply.header("Accept-Ranges", "bytes");
     reply.header("Content-Type", recording.mimeType);
-    reply.header("Cache-Control", "private, max-age=3600");
+    reply.header("Cache-Control", "no-store");
 
     const range = request.headers.range;
     if (!range) {

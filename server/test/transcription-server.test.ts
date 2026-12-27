@@ -435,8 +435,11 @@ describe("Admin-Status", () => {
     expect(simple.statusCode).toBe(403);
   });
 
-  it("liefert Zeitplan, Warteschlange, Modellstatus und Verlauf", async () => {
-    seedAudioJob(ownerId);
+  it("liefert nur aggregierten Status ohne Auftragsdetails", async () => {
+    const recordingId = seedAudioJob(ownerId);
+    const jobId = jobIdFor(recordingId);
+    getRawDb().run("UPDATE transcription_jobs SET status = 'failed', error = 'geheimer Fehler' WHERE id = ?", [jobId]);
+
     const res = await app.inject({
       method: "GET",
       url: "/api/transcription/server",
@@ -447,10 +450,15 @@ describe("Admin-Status", () => {
     expect(body.enabled).toBe(false);
     expect(body.schedule.at).toBe("03:00");
     expect(body.schedule.timeZone).toBe("Europe/Berlin");
-    expect(body.queue.pending).toBe(1);
+    expect(body.queue.pending).toBe(0);
+    expect(body.queue.failed).toBe(1);
     expect(body.model.totalBytes).toBeGreaterThan(600_000_000);
-    expect(body.jobs).toHaveLength(1);
-    expect(body.jobs[0]).toHaveProperty("attempts");
+    expect(body).not.toHaveProperty("jobs");
+    const raw = JSON.stringify(body);
+    expect(raw).not.toContain("recordingId");
+    expect(raw).not.toContain(recordingId);
+    expect(raw).not.toContain(jobId);
+    expect(raw).not.toContain("geheimer Fehler");
   });
 
   it("startet ohne TRANSCRIBE_SERVER keinen Lauf", async () => {

@@ -27,7 +27,6 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=8080
 ENV DB_PATH=/app/data/taskmaster.db
-ENV JWT_SECRET=changeme
 ENV ONNXRUNTIME_NODE_INSTALL=skip
 COPY server/package.json server/package-lock.json ./
 RUN npm ci --omit=dev

@@ -315,9 +315,11 @@ describe("Statistik: Aufgaben", () => {
     expect(res.json().error.code).toBe("FORBIDDEN");
   });
 
-  it("gruppiert für Admins pro Nutzer – ohne fremde private Aufgaben", async () => {
+  it("verweigert die Gesamtansicht auch für Admins und gibt keine fremden Daten preis", async () => {
     const privateTask = insertTask({ isPrivate: true, createdById: otherId });
     insertEvent(privateTask, otherId, new Date());
+    const foreignTask = insertTask({ title: "Fremde Aufgabe", createdById: otherId });
+    insertEvent(foreignTask, otherId, new Date());
     const ownTask = insertTask();
     insertEvent(ownTask, userId, new Date());
 
@@ -326,15 +328,35 @@ describe("Statistik: Aufgaben", () => {
       url: "/api/stats/tasks?scope=all&lens=completed&range=7d&tz=UTC",
       headers: headers(adminToken),
     });
+    expect(res.statusCode).toBe(403);
     const body = res.json();
-    // Gesamtsumme zählt private Aufgaben anonym mit …
-    expect(body.totals.completed).toBe(2);
-    // … die Personen-Aufschlüsselung zeigt sie aber nicht.
-    expect(body.perUser).toHaveLength(1);
-    expect(body.perUser[0].displayName).toBe("stats_user");
-    // Habits bleiben für Admins komplett unsichtbar.
-    expect(body.habits.available).toBe(false);
-    expect(body.habits.perUser).toBeNull();
+    expect(body.error.code).toBe("FORBIDDEN");
+    expect(Object.keys(body)).toEqual(["error"]);
+    const raw = JSON.stringify(body);
+    expect(raw).not.toContain("stats_user");
+    expect(raw).not.toContain("stats_other");
+    expect(raw).not.toContain("Fremde Aufgabe");
+    expect(raw).not.toContain("perUser");
+    expect(raw).not.toContain("totals");
+  });
+
+  it("liefert Admins unter scope=mine nur die eigenen Aufgaben-Zahlen", async () => {
+    const adminTask = insertTask({ createdById: adminId });
+    insertEvent(adminTask, adminId, new Date());
+    const foreignTask = insertTask({ title: "Fremde Aufgabe", createdById: otherId });
+    insertEvent(foreignTask, otherId, new Date());
+
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/stats/tasks?scope=mine&lens=completed&range=7d&tz=UTC",
+      headers: headers(adminToken),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.scope).toBe("mine");
+    expect(body.totals.completed).toBe(1);
+    expect(body.perUser).toBeNull();
+    expect(body.habits.items).toHaveLength(0);
   });
 });
 
@@ -367,9 +389,10 @@ describe("Statistik: Meditation", () => {
       headers: headers(otherToken),
     });
     expect(res.statusCode).toBe(403);
+    expect(res.json().error.code).toBe("FORBIDDEN");
   });
 
-  it("gruppiert für Admins pro Nutzer", async () => {
+  it("verweigert die Gesamtansicht auch für Admins und gibt keine fremden Daten preis", async () => {
     insertSession(userId, utcMidnight(0), 600);
     insertSession(otherId, utcMidnight(0), 300);
 
@@ -378,9 +401,32 @@ describe("Statistik: Meditation", () => {
       url: "/api/stats/meditation?scope=all&range=7d&tz=UTC",
       headers: headers(adminToken),
     });
+    expect(res.statusCode).toBe(403);
     const body = res.json();
-    expect(body.totals.sessions).toBe(2);
-    expect(body.perUser).toHaveLength(2);
-    expect(body.perUser[0].minutes).toBe(10);
+    expect(body.error.code).toBe("FORBIDDEN");
+    expect(Object.keys(body)).toEqual(["error"]);
+    const raw = JSON.stringify(body);
+    expect(raw).not.toContain("stats_user");
+    expect(raw).not.toContain("stats_other");
+    expect(raw).not.toContain("perUser");
+    expect(raw).not.toContain("minutes");
+    expect(raw).not.toContain("totals");
+  });
+
+  it("liefert Admins unter scope=mine nur die eigenen Meditationszahlen", async () => {
+    insertSession(adminId, utcMidnight(0), 600);
+    insertSession(otherId, utcMidnight(0), 300);
+
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/stats/meditation?scope=mine&range=7d&tz=UTC",
+      headers: headers(adminToken),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.scope).toBe("mine");
+    expect(body.totals.sessions).toBe(1);
+    expect(body.totals.minutes).toBe(10);
+    expect(body.perUser).toBeNull();
   });
 });

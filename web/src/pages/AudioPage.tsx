@@ -10,8 +10,6 @@ import {
   LinearProgress,
   Paper,
   Stack,
-  ToggleButton,
-  ToggleButtonGroup,
   Tooltip,
   Typography,
 } from "@mui/material";
@@ -66,14 +64,12 @@ function jobTitle(job: AudioJob): string {
 function JobRow({
   job,
   isOwn,
-  showUser,
   onOpen,
   onRetry,
   retrying,
 }: {
   job: AudioJob;
   isOwn: boolean;
-  showUser: boolean;
   onOpen: (path: string) => void;
   onRetry: (job: AudioJob) => void;
   retrying: boolean;
@@ -83,7 +79,6 @@ function JobRow({
     formatDuration(job.durationMs),
     formatBytes(job.byteSize),
     job.language ? job.language.toUpperCase() : null,
-    showUser ? job.displayName : null,
     finished ? `fertig ${formatDateTime(finished)}` : null,
     job.status === "failed" ? `zuletzt ${formatDateTime(job.updatedAt)}` : null,
   ].filter(Boolean);
@@ -229,7 +224,6 @@ export function AudioPage() {
   const notify = useNotify();
   const navigate = useNavigate();
 
-  const [scope, setScope] = useState<AudioScope>("mine");
   const [limit, setLimit] = useState(50);
   const [data, setData] = useState<AudioOverview | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -239,14 +233,14 @@ export function AudioPage() {
 
   const load = useCallback(async () => {
     try {
-      setData(await getAudioOverview({ scope, limit }));
+      setData(await getAudioOverview({ scope: "mine", limit }));
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Übersicht konnte nicht geladen werden");
     } finally {
       setLoading(false);
     }
-  }, [scope, limit]);
+  }, [limit]);
 
   const active = Boolean(data?.run) || (data?.deviceJobs ?? 0) > 0;
 
@@ -270,11 +264,10 @@ export function AudioPage() {
   };
 
   const handleRequeueAll = async () => {
-    const label = scope === "all" ? "alle fehlgeschlagenen Aufträge aller Nutzer" : "alle deine fehlgeschlagenen Aufträge";
-    if (!window.confirm(`${label} erneut in die Warteschlange stellen?`)) return;
+    if (!window.confirm("Alle deine fehlgeschlagenen Aufträge erneut in die Warteschlange stellen?")) return;
     setRequeueing(true);
     try {
-      const count = await requeueFailedJobs(scope);
+      const count = await requeueFailedJobs("mine");
       notify(
         count === 0 ? "Keine fehlgeschlagenen Aufträge" : `${count} Auftrag${count === 1 ? "" : "e"} wieder eingeplant`,
         count === 0 ? "info" : "success"
@@ -287,29 +280,13 @@ export function AudioPage() {
     }
   };
 
-  const showUser = scope === "all";
   const jobs = data?.jobs;
 
   return (
     <Box>
-      <Stack direction="row" alignItems="center" justifyContent="space-between" flexWrap="wrap" gap={1} mb={2}>
-        <Typography variant="h4">Audio-Verarbeitung</Typography>
-        {user?.isAdmin && (
-          <ToggleButtonGroup
-            size="small"
-            exclusive
-            value={scope}
-            onChange={(_event, value) => {
-              if (value === null) return;
-              setScope(value);
-              setLimit(50);
-            }}
-          >
-            <ToggleButton value="mine">Nur ich</ToggleButton>
-            <ToggleButton value="all">Alle Nutzer</ToggleButton>
-          </ToggleButtonGroup>
-        )}
-      </Stack>
+      <Typography variant="h4" sx={{ mb: 2 }}>
+        Audio-Verarbeitung
+      </Typography>
 
       {error && (
         <Alert severity="error" sx={{ mb: 2 }}>
@@ -325,7 +302,7 @@ export function AudioPage() {
 
       {data && (
         <>
-          <ProgressPanel data={data} scope={scope} />
+          <ProgressPanel data={data} scope="mine" />
 
           <Stack direction="row" spacing={1.5} flexWrap="wrap" useFlexGap mb={2}>
             <Paper variant="outlined" sx={{ p: 1.5, flex: "1 1 130px" }}>
@@ -355,7 +332,7 @@ export function AudioPage() {
           </Stack>
 
           <Box sx={{ mb: 3 }}>
-            <AudioStatsPanel scope={scope} />
+            <AudioStatsPanel scope="mine" />
           </Box>
 
           {jobs && jobs.active.length > 0 && (
@@ -368,7 +345,6 @@ export function AudioPage() {
                   key={job.id}
                   job={job}
                   isOwn={job.userId === user?.id}
-                  showUser={showUser}
                   onOpen={navigate}
                   onRetry={handleRetry}
                   retrying={retryingId === job.id}
@@ -396,7 +372,6 @@ export function AudioPage() {
                     key={job.id}
                     job={job}
                     isOwn={job.userId === user?.id}
-                    showUser={showUser}
                     onOpen={navigate}
                     onRetry={handleRetry}
                     retrying={retryingId === job.id}
@@ -436,7 +411,6 @@ export function AudioPage() {
                     key={job.id}
                     job={job}
                     isOwn={job.userId === user?.id}
-                    showUser={showUser}
                     onOpen={navigate}
                     onRetry={handleRetry}
                     retrying={retryingId === job.id}

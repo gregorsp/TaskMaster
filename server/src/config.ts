@@ -1,6 +1,7 @@
 import { z } from "zod";
 import path from "node:path";
 import os from "node:os";
+import { assertRuntimeSecrets, derivePlaybackTokenSecret } from "./lib/startupGuards.js";
 
 /**
  * TaskMaster – Server-Konfiguration.
@@ -50,6 +51,13 @@ const envSchema = z.object({
   JWT_REFRESH_TTL: z.string().default("7d"),
 
   /**
+   * Optionaler, eigener Schlüssel für Abspiel-URLs. Fehlt er, wird ein
+   * domänengetrennter Schlüssel aus JWT_SECRET abgeleitet. In Produktion muss
+   * ein gesetzter Wert mindestens 32 Zeichen lang und zufällig sein.
+   */
+  PLAYBACK_TOKEN_SECRET: z.string().optional(),
+
+  /**
    * Laufzeit-Umgebung. Beeinflusst unter anderem:
    * - development: ausführlicher Fastify-Logger, CORS erlaubt localhost:5173,
    *   Refresh-Cookie ohne "Secure"-Flag (läuft über HTTP lokal)
@@ -82,6 +90,12 @@ const envSchema = z.object({
    * Verzeichnis für Audioaufnahmen. Default: <DB_PATH-Verzeichnis>/audio
    */
   AUDIO_DIR: z.string().optional(),
+
+  /**
+   * Verzeichnis für den pro Nutzer isolierten Private Vault. Wird ab Phase 3
+   * verwendet; liegt standardmäßig im Daten-Volume neben der DB.
+   */
+  VAULT_DIR: z.string().optional(),
 
   /**
    * Nächtliche Server-Transkription einschalten ("true"/"false").
@@ -124,6 +138,12 @@ const envSchema = z.object({
 });
 
 const parsed = envSchema.parse(process.env);
+const playbackTokenSecret = parsed.PLAYBACK_TOKEN_SECRET?.trim() || undefined;
+assertRuntimeSecrets({
+  nodeEnv: parsed.NODE_ENV,
+  jwtSecret: parsed.JWT_SECRET,
+  playbackTokenSecret,
+});
 
 const dbPath = parsed.NODE_ENV === "test" ? ":memory:" : parsed.DB_PATH;
 
@@ -136,6 +156,8 @@ export const config = {
   dbPath,
   /** JWT-Signatur-Secret */
   jwtSecret: parsed.JWT_SECRET,
+  /** Eigener Schlüssel für signierte Abspiel-URLs (abgeleitet, falls nicht gesetzt). */
+  playbackTokenSecret: playbackTokenSecret || derivePlaybackTokenSecret(parsed.JWT_SECRET),
   /** Lebensdauer des Access-Tokens (z. B. "15m") */
   accessTtl: parsed.JWT_ACCESS_TTL,
   /** Lebensdauer des Refresh-Tokens (z. B. "7d") */
@@ -158,6 +180,12 @@ export const config = {
     (parsed.NODE_ENV === "test"
       ? path.join(os.tmpdir(), `taskmaster-audio-${process.pid}`)
       : path.join(path.dirname(dbPath), "audio")),
+  /** Verzeichnis für den Private Vault (ab Phase 3 genutzt). */
+  vaultDir:
+    parsed.VAULT_DIR ||
+    (parsed.NODE_ENV === "test"
+      ? path.join(os.tmpdir(), `taskmaster-vault-${process.pid}`)
+      : path.join(path.dirname(dbPath), "vault")),
   /** Nächtliche Server-Transkription aktiv? Default aus, siehe .env.example */
   transcribeServer: parsed.TRANSCRIBE_SERVER === "true",
   /** Uhrzeit des nächtlichen Laufs, "HH:MM" in `transcriptionTz` */

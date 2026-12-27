@@ -556,14 +556,6 @@ export function resetJob(userId: string, jobId: string) {
   return requeueJobRow(job);
 }
 
-/** Wie `resetJob`, aber ohne Eigentümerprüfung – für Admins in der Übersicht. */
-export function resetJobById(jobId: string) {
-  const db = getDb();
-  const job = db.select().from(transcriptionJobs).where(eq(transcriptionJobs.id, jobId)).get();
-  if (!job) return null;
-  return requeueJobRow(job);
-}
-
 function requeueJobRow(job: typeof transcriptionJobs.$inferSelect) {
   const db = getDb();
   const now = new Date();
@@ -594,9 +586,10 @@ function requeueJobRow(job: typeof transcriptionJobs.$inferSelect) {
  * solche Aufnahmen bleiben sonst für immer liegen.
  *
  * Nur Aufnahmen mit abgeschlossenem Upload – an einer halben Datei hat der
- * Decoder nichts zu tun. Ohne `userId` (Admin) gilt es für alle Nutzer.
+ * Decoder nichts zu tun. Es werden ausschließlich die eigenen Jobs des
+ * aufrufenden Nutzers wieder eingereiht.
  */
-export function requeueFailedJobs(userId?: string): number {
+export function requeueFailedJobs(userId: string): number {
   const db = getDb();
   const failed = db
     .select({ id: transcriptionJobs.id, epoch: transcriptionJobs.epoch })
@@ -606,7 +599,7 @@ export function requeueFailedJobs(userId?: string): number {
       and(
         eq(transcriptionJobs.status, "failed"),
         eq(recordings.status, "ready"),
-        userId ? eq(transcriptionJobs.userId, userId) : undefined
+        eq(transcriptionJobs.userId, userId)
       )
     )
     .all();

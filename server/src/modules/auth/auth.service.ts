@@ -109,7 +109,7 @@ export async function authenticateUser(email: string, password: string) {
     throw Object.assign(new Error("Invalid email or password"), { statusCode: 401, code: "INVALID_CREDENTIALS" });
   }
 
-  return userToResponse(user);
+  return { user: userToResponse(user), tokenVersion: user.tokenVersion };
 }
 
 export async function getUserById(id: string) {
@@ -117,6 +117,16 @@ export async function getUserById(id: string) {
   const user = db.select().from(users).where(eq(users.id, id)).get();
   if (!user) return null;
   return userToResponse(user);
+}
+
+/** Interne Auth-Daten für Token-Prüfung und -Ausstellung (nicht an den Client geben). */
+export function getUserAuthState(id: string): { id: string; isAdmin: boolean; tokenVersion: number } | null {
+  const row = getDb()
+    .select({ id: users.id, isAdmin: users.isAdmin, tokenVersion: users.tokenVersion })
+    .from(users)
+    .where(eq(users.id, id))
+    .get();
+  return row ?? null;
 }
 
 export async function updateCurrentUser(id: string, input: { displayName?: string; email?: string }) {
@@ -160,7 +170,18 @@ export async function changePassword(userId: string, currentPassword: string, ne
   const salt = randomBytes(16).toString("hex");
   const passwordHash = await hashPassword(newPassword, salt);
 
-  db.update(users).set({ passwordHash }).where(eq(users.id, userId)).run();
+  db.update(users)
+    .set({ passwordHash, tokenVersion: user.tokenVersion + 1 })
+    .where(eq(users.id, userId))
+    .run();
+}
+
+/** Erhöht die Token-Revision: alle bestehenden Access- und Refresh-Tokens werden ungültig. */
+export function revokeSessions(userId: string): void {
+  const db = getDb();
+  const user = db.select({ tokenVersion: users.tokenVersion }).from(users).where(eq(users.id, userId)).get();
+  if (!user) return;
+  db.update(users).set({ tokenVersion: user.tokenVersion + 1 }).where(eq(users.id, userId)).run();
 }
 
 export function getCurrentUserCapacity(id: string): Capacity | null {

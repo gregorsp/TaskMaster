@@ -316,6 +316,10 @@ export function getOverview(options: {
   // ---------------------------------------------------------------------------
   const runStatus = getRunStatus();
   const current = runStatus?.current ?? null;
+  // In der eigenen Ansicht dürfen fremde laufende Aufnahmen nicht über
+  // recordingId/userId identifizierbar sein. Die Restzeit darf den fremden Job
+  // als Wartezeit berücksichtigen, aber keine fremden Kennungen ausliefern.
+  const visibleCurrent = options.scope === "all" || current?.userId === options.userId ? current : null;
   const currentRemainingMs = current ? Math.max(0, current.durationMs - current.progressMs) : 0;
 
   // listServerQueue liefert die verbleibende Schlange; der laufende Job fällt
@@ -355,7 +359,7 @@ export function getOverview(options: {
     rate,
     rateSource,
     etaQueueMs: rate && rate > 0 && myRemainingMs > 0 ? Math.round(myRemainingMs / rate) : null,
-    etaCurrentMs: rate && rate > 0 && current ? Math.round(currentRemainingMs / rate) : null,
+    etaCurrentMs: rate && rate > 0 && visibleCurrent ? Math.round(currentRemainingMs / rate) : null,
     mediaAheadMs,
     openMediaMs,
   };
@@ -380,13 +384,16 @@ export function getOverview(options: {
       remainingJobs,
       totalMediaMs,
       percent: totalMediaMs > 0 ? Math.min(1, Math.max(0, doneMediaMs / totalMediaMs)) : 0,
-      current: current
+      current: visibleCurrent
         ? {
-            recordingId: current.recordingId,
-            userId: current.userId,
-            durationMs: current.durationMs,
-            progressMs: current.progressMs,
-            percent: current.durationMs > 0 ? Math.min(1, current.progressMs / current.durationMs) : 0,
+            recordingId: visibleCurrent.recordingId,
+            userId: visibleCurrent.userId,
+            durationMs: visibleCurrent.durationMs,
+            progressMs: visibleCurrent.progressMs,
+            percent:
+              visibleCurrent.durationMs > 0
+                ? Math.min(1, visibleCurrent.progressMs / visibleCurrent.durationMs)
+                : 0,
           }
         : null,
       rate: measuredRate,

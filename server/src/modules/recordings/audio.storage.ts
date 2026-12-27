@@ -43,10 +43,14 @@ export function audioFileSize(filename: string): number {
 }
 
 export function deleteAudioFile(filename: string): void {
+  const filePath = audioFilePath(filename);
   try {
-    const filePath = audioFilePath(filename);
-    if (existsSync(filePath)) unlinkSync(filePath);
-  } catch {
-    // Aufräumfehler dürfen das Löschen der Notiz nicht blockieren.
+    unlinkSync(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw Object.assign(new Error("Audiodatei konnte nicht gelöscht werden"), {
+      statusCode: 500,
+      code: "AUDIO_DELETE_FAILED",
+    });
   }
 }

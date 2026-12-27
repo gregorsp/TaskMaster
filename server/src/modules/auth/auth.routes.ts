@@ -1,7 +1,7 @@
 import { FastifyInstance } from "fastify";
 import { registerSchema, loginSchema } from "./auth.schema.js";
 import {
-  registerUser, authenticateUser, getUserById, updateCurrentUser, changePassword,
+  registerUser, authenticateUser, getUserById, getUserAuthState, revokeSessions, updateCurrentUser, changePassword,
   getCurrentUserCapacity, updateCurrentUserCapacity, updateCurrentUserHabitConfirm,
   updateCurrentUserTranscriptionLanguage, updateCurrentUserDefaultPrivate, updateCurrentUserPomodoroSettings,
   updateCurrentUserAiKey, clearCurrentUserAiKey,
@@ -16,6 +16,7 @@ import { users } from "../../db/schema.js";
 import { eq } from "drizzle-orm";
 import { capacitySchema } from "../../lib/capacity.js";
 import { pomodoroSettingsSchema } from "../../lib/pomodoro.js";
+import { checkLoginAllowed, recordLoginFailure, recordLoginSuccess } from "../../lib/loginThrottle.js";
 
 const updateProfileSchema = z.object({
   displayName: z.string().min(1).max(100).optional(),
@@ -57,10 +58,37 @@ export async function authRoutes(app: FastifyInstance) {
 
   app.post("/login", async (request, reply) => {
     const input = loginSchema.parse(request.body);
-    const user = await authenticateUser(input.email, input.password);
+    const throttle = checkLoginAllowed(input.email, request.ip);
+    if (!throttle.allowed) {
+      reply.header("Retry-After", String(throttle.retryAfterSec));
+      return reply.status(429).send({
+        error: {
+          code: "RATE_LIMITED",
+          message: "Zu viele fehlgeschlagene Anmeldeversuche. Bitte später erneut versuchen.",
+        },
+      });
+    }
 
-    const accessToken = app.jwt.sign({ id: user.id, isAdmin: user.isAdmin }, { expiresIn: config.accessTtl });
-    const refreshToken = app.jwt.sign({ id: user.id, type: "refresh" }, { expiresIn: config.refreshTtl });
+    let auth: Awaited<ReturnType<typeof authenticateUser>>;
+    try {
+      auth = await authenticateUser(input.email, input.password);
+    } catch (err) {
+      if ((err as { statusCode?: number }).statusCode === 401) {
+        recordLoginFailure(input.email, request.ip);
+      }
+      throw err;
+    }
+    recordLoginSuccess(input.email);
+    const { user, tokenVersion } = auth;
+
+    const accessToken = app.jwt.sign(
+      { id: user.id, isAdmin: user.isAdmin, tv: tokenVersion },
+      { expiresIn: config.accessTtl },
+    );
+    const refreshToken = app.jwt.sign(
+      { id: user.id, type: "refresh", tv: tokenVersion },
+      { expiresIn: config.refreshTtl },
+    );
 
     reply.setCookie("refreshToken", refreshToken, {
       httpOnly: true,
@@ -80,17 +108,26 @@ export async function authRoutes(app: FastifyInstance) {
     }
 
     try {
-      const payload = await app.jwt.verify<{ id: string; type: string }>(token);
+      const payload = await app.jwt.verify<{ id: string; type: string; tv?: number }>(token);
       if (payload.type !== "refresh") {
         return reply.status(401).send({ error: { code: "INVALID_REFRESH_TOKEN", message: "Invalid refresh token" } });
       }
 
       const user = await getUserById(payload.id);
-      if (!user) {
+      const auth = getUserAuthState(payload.id);
+      if (!user || !auth) {
+        reply.clearCookie("refreshToken", { path: "/api/auth/refresh" });
         return reply.status(401).send({ error: { code: "USER_NOT_FOUND", message: "User not found" } });
       }
+      if ((payload.tv ?? 0) !== auth.tokenVersion) {
+        reply.clearCookie("refreshToken", { path: "/api/auth/refresh" });
+        return reply.status(401).send({ error: { code: "INVALID_REFRESH_TOKEN", message: "Refresh token revoked" } });
+      }
 
-      const accessToken = app.jwt.sign({ id: user.id, isAdmin: user.isAdmin }, { expiresIn: config.accessTtl });
+      const accessToken = app.jwt.sign(
+        { id: user.id, isAdmin: user.isAdmin, tv: auth.tokenVersion },
+        { expiresIn: config.accessTtl },
+      );
 
       return reply.send({ accessToken, user });
     } catch {
@@ -98,7 +135,9 @@ export async function authRoutes(app: FastifyInstance) {
     }
   });
 
-  app.post("/logout", { preHandler: authGuard }, async (_request, reply) => {
+  app.post("/logout", { preHandler: authGuard }, async (request, reply) => {
+    const authUser = request.user as { id: string; isAdmin: boolean };
+    revokeSessions(authUser.id);
     reply.clearCookie("refreshToken", { path: "/api/auth/refresh" });
     return reply.send({ ok: true });
   });

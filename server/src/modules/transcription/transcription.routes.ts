@@ -10,7 +10,6 @@ import {
   listServerQueue,
   requeueFailedJobs,
   resetJob,
-  resetJobById,
   updateJob,
 } from "../recordings/recordings.service.js";
 import { MODEL_TOTAL_BYTES, modelStatus } from "./server/modelStore.js";
@@ -61,10 +60,10 @@ export async function transcriptionRoutes(app: FastifyInstance) {
   });
 
   app.post("/jobs/:id/retry", async (request, reply) => {
-    const user = request.user as { id: string; isAdmin: boolean };
+    const user = request.user as { id: string };
     const { id } = request.params as { id: string };
-    // In der Gesamtansicht darf ein Admin auch fremde Jobs wieder einreihen.
-    const job = user.isAdmin ? resetJobById(id) : resetJob(user.id, id);
+    // Auch Admins dürfen nur eigene Aufträge wieder einreihen.
+    const job = resetJob(user.id, id);
     if (!job) {
       return reply.status(404).send({ error: { code: "NOT_FOUND", message: "Job nicht gefunden" } });
     }
@@ -87,16 +86,16 @@ export async function transcriptionRoutes(app: FastifyInstance) {
   // -------------------------------------------------------------------------
 
   app.get("/overview", async (request, reply) => {
-    const user = request.user as { id: string; isAdmin: boolean };
+    const user = request.user as { id: string };
     const input = overviewQuerySchema.parse(request.query ?? {});
-    if (input.scope === "all" && !user.isAdmin) {
+    if (input.scope === "all") {
       return reply
         .status(403)
-        .send({ error: { code: "FORBIDDEN", message: "Die Gesamtansicht ist Administratoren vorbehalten" } });
+        .send({ error: { code: "FORBIDDEN", message: "Die Gesamtansicht ist deaktiviert" } });
     }
 
     return getOverview({
-      scope: input.scope,
+      scope: "mine",
       userId: user.id,
       doneSince: new Date(Date.now() - input.hours * 3_600_000),
       limit: input.limit,
@@ -105,15 +104,15 @@ export async function transcriptionRoutes(app: FastifyInstance) {
   });
 
   app.post("/requeue", async (request, reply) => {
-    const user = request.user as { id: string; isAdmin: boolean };
+    const user = request.user as { id: string };
     const input = requeueSchema.parse(request.body ?? {});
-    if (input.scope === "all" && !user.isAdmin) {
+    if (input.scope === "all") {
       return reply
         .status(403)
-        .send({ error: { code: "FORBIDDEN", message: "Die Gesamtansicht ist Administratoren vorbehalten" } });
+        .send({ error: { code: "FORBIDDEN", message: "Die Gesamtansicht ist deaktiviert" } });
     }
 
-    const requeued = requeueFailedJobs(input.scope === "all" ? undefined : user.id);
+    const requeued = requeueFailedJobs(user.id);
     return { requeued };
   });
 
@@ -148,17 +147,6 @@ export async function transcriptionRoutes(app: FastifyInstance) {
       },
       lastRun: readLastRun(),
       runs: readRunHistory(),
-      jobs: queue.slice(0, 50).map((entry) => ({
-        id: entry.job.id,
-        recordingId: entry.recording.id,
-        status: entry.job.status,
-        attempts: entry.job.attempts,
-        progressMs: entry.job.progressMs,
-        error: entry.job.error,
-        updatedAt: entry.job.updatedAt,
-        durationMs: entry.recording.durationMs,
-        mimeType: entry.recording.mimeType,
-      })),
     };
   });
 

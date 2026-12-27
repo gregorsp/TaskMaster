@@ -31,7 +31,7 @@
 
 ## Funktionen (implementiert)
 
-- **Nutzer & Rollen** – Registrierung, Login und Admin-Rollen; Admins verwalten Nutzer (Rolle ändern, löschen)
+- **Nutzer & Rollen** – Registrierung, Login und Admin-Rollen; Admins verwalten Nutzer (Rolle, Kapazität, Stammdaten) und können **keine fremden Passwörter zurücksetzen**
 - **Aufgaben** – Titel, Beschreibung, Fälligkeit (Datum + optionale Uhrzeit), mehrere Verantwortliche, Kategorien (Tags)
 - **Aufgaben-Hierarchie** – Subtasks (Parent/Child) mit Baumansicht und Blockierung des Abschlusses bei offenen Kind-Aufgaben
 - **Aufgaben-Verknüpfungen** – bidirektionale Links zwischen Aufgaben mit interaktivem Graph (DAG, via @xyflow/react)
@@ -41,7 +41,7 @@
   - *Bei Erledigung*: Nach dem Abschließen gibst du an, wann die Aufgabe das nächste Mal ansteht
   - *Gewohnheiten (Habits)*: tägliche/wöchentliche Ziele mit Bestätigung bei Abschluss und Fortschrittsanzeige
 - **Vorkommnisse (Task Occurrences)** – einzelne Wiederholungstermine können übersprungen oder manuell geplant werden
-- **Sichtbarkeit** – Private Aufgaben sehen nur Ersteller, zugewiesene Nutzer und Admins (serverseitig gefiltert)
+- **Sichtbarkeit** – Private Aufgaben sehen nur Ersteller und zugewiesene Nutzer (serverseitig gefiltert, kein Admin-Bypass)
 - **Kalender** – Monats- und Wochenansicht inkl. berechneter Wiederholungstermine
 - **Eisenhower-Matrix** – Aufgaben per Drag & Drop in 4 Quadranten sortieren (wichtig/dringend)
 - **Überfällige Aufgaben** – roter Badge in der Kopfzeile (Polling), eigene Seite und Toast nach dem Login
@@ -192,7 +192,7 @@ Beim allerersten Start legt der Server automatisch einen Admin an, sofern noch k
 Nutzer existieren:
 
 - E-Mail: `ADMIN_EMAIL` (Default: `admin@taskmaster.local`)
-- Passwort: `ADMIN_PASSWORD` (Default: `admin123` – **in Produktion ändern!**)
+- Passwort: `ADMIN_PASSWORD` (Default: `admin123` – **in Produktion ändern!**). In Produktion verweigert der Server den ersten Start mit `admin123` oder einem zu kurzen Passwort (mindestens 12 Zeichen nötig).
 
 ### Reverse Proxy / TLS (empfohlen)
 
@@ -208,6 +208,9 @@ taskmaster.<deine-domain> {
 Bei `NODE_ENV=production` wird das Refresh-Cookie mit `Secure` gesetzt – über HTTPS
 funktioniert der Login dann wie vorgesehen.
 
+In Produktion muss `JWT_SECRET` mindestens 32 Zeichen lang und zufällig sein. Bekannte
+Platzhalter wie `change-me-in-production` werden beim Start abgelehnt.
+
 ### Backup
 
 Die Daten liegen in der SQLite-Datei im Docker-Volume `taskmaster_data`. Backup:
@@ -219,6 +222,11 @@ docker run --rm \
   alpine tar czf /backup/taskmaster-backup-$(date +%F).tgz -C /app/data .
 ```
 
+Backups enthalten derzeit die SQLite-Datenbank, Audioaufnahmen und den Vault im Klartext.
+Die Admin-Entkopplung schützt die Anwendungsoberfläche, nicht das Host-Volume oder
+Backup-Archiv. Migration-Backups können bereits gelöschte Inhalte noch enthalten; sie
+müssen wie die Datenbank selbst geschützt und nach Aufbewahrungsbedarf gelöscht werden.
+
 ## Konfiguration
 
 Alle Einstellungen laufen über **Umgebungsvariablen**. Die kommentierte Vorlage liegt
@@ -227,11 +235,12 @@ Unter CasaOS setzt du dieselben Variablen in den App-Einstellungen des Container
 
 | Variable | Default | Beschreibung |
 |---|---|---|
-| `JWT_SECRET` | `change-me-in-production` | Signatur-Secret der Tokens. **Pflicht in Produktion** (mind. 16 Zeichen). Erzeugen: `openssl rand -hex 32` |
+| `JWT_SECRET` | `change-me-in-production-123456` | Signatur-Secret der Tokens. **Pflicht in Produktion**, mindestens 32 zufällige Zeichen; Platzhalter werden abgelehnt. Erzeugen: `openssl rand -hex 32` |
+| `PLAYBACK_TOKEN_SECRET` | abgeleitet aus `JWT_SECRET` | Optionales eigenes Secret für Audio-Abspiel-URLs (mind. 32 Zeichen). Ohne Wert wird ein domänengetrennter Schlüssel abgeleitet. |
 | `JWT_ACCESS_TTL` | `15m` | Lebensdauer des Access-Tokens (ms-Format, z. B. `15m`, `1h`) |
 | `JWT_REFRESH_TTL` | `7d` | Lebensdauer des Refresh-Tokens (z. B. `7d`, `30d`) |
 | `ADMIN_EMAIL` | `admin@taskmaster.local` | E-Mail des initialen Admin-Kontos (nur erster Start) |
-| `ADMIN_PASSWORD` | `admin123` | Passwort des initialen Admin-Kontos – **ändern!** |
+| `ADMIN_PASSWORD` | `admin123` | Passwort des initialen Admin-Kontos. In Produktion beim ersten Start mindestens 12 Zeichen; `admin123`/Platzhalter werden abgelehnt. |
 | `PORT` | `8080` | HTTP-Port (im Container) |
 | `HOST` | `0.0.0.0` | Bind-Adresse (Container-intern) |
 | `DB_PATH` | `./data/taskmaster.db` | Pfad zur SQLite-Datei; im Container: `/app/data/taskmaster.db` |
@@ -240,6 +249,7 @@ Unter CasaOS setzt du dieselben Variablen in den App-Einstellungen des Container
 | `BACKUP_DIR` | `<DB_PATH>/backups` | Verzeichnis für automatische Backups vor Migrationen |
 | `BACKUP_KEEP` | `5` | Maximale Anzahl aufzubewahrender Backups |
 | `AUDIO_DIR` | `<DB_PATH>/audio` | Ablage der Audioaufnahmen |
+| `VAULT_DIR` | `<DB_PATH>/vault` | Ablage des pro Nutzer isolierten Private Vault (ab Phase 3 genutzt; im Container `/app/data/vault`) |
 | `TRANSCRIBE_SERVER` | `false` | Nächtliche Transkription auf dem Server ein/aus |
 | `TRANSCRIBE_AT` | `03:00` | Uhrzeit des Laufs (`HH:MM` in `TRANSCRIPTION_TZ`) |
 | `TRANSCRIPTION_TZ` | `Europe/Berlin` | Zeitzone für `TRANSCRIBE_AT` (Docker läuft sonst in UTC) |
@@ -251,6 +261,19 @@ Erläuterungen:
 
 - **`JWT_SECRET`** ist die wichtigste Variable. Ein bekanntes Secret erlaubt das Fälschen
   von Tokens. Generieren mit `openssl rand -hex 32` und in `.env` eintragen.
+- **`PLAYBACK_TOKEN_SECRET`** trennt die Signatur kurzlebiger Audio-Abspiel-URLs vom
+  Login-Token. Ohne eigenen Wert wird ein domänengetrennter Schlüssel aus `JWT_SECRET`
+  abgeleitet; eine eigene Rotation ist damit unabhängig möglich.
+- **Admin-Grenze:** Admins können fremde Konten nicht per Passwortreset übernehmen und
+  sehen in Übersichten/Statistiken nur ihre eigenen Notizen, Aufnahmen, Meditationen und
+  Aufgabenstatistiken. Geteilte Aufgaben und Kalender bleiben wie beschrieben sichtbar.
+- **Login-Schutz:** Nach fünf fehlgeschlagenen Anmeldeversuchen für dieselbe E-Mail-Adresse
+  (oder 30 für dieselbe IP) ist der Login innerhalb eines 15-Minuten-Fensters gesperrt
+  (`429`, `Retry-After`). Erfolgreiche Logins setzen den E-Mail-Zähler zurück.
+- **Sitzungswiderruf:** Passwortwechsel und Logout erhöhen die Token-Revision des Kontos;
+  zuvor ausgestellte Access- und Refresh-Tokens werden sofort ungültig.
+- **Antwort-Cache:** API-Antworten und Audio-Streams tragen `Cache-Control: no-store`;
+  öffentliche Avatare behalten ihr eigenes Cache-Control.
 - **`docker-compose.yml`** ist vollständig kommentiert (Ports, Volume, Healthcheck,
   Neustart-Verhalten) und unterstützt beide Betriebsarten: Image-Pull und lokalen Build.
 - **`server/src/config.ts`** validiert die Variablen beim Start (zod): ungültige Werte
@@ -328,7 +351,7 @@ Fehlerantworten sind einheitlich: `{ "error": { "code", "message" } }`.
 | GET | `/api/users` | Alle Nutzer | Admin |
 | GET | `/api/users/picker` | Nutzerliste für Zuweisung | angemeldet |
 | GET | `/api/users/:id` | Einzelner Nutzer | Admin |
-| PUT | `/api/users/:id` | Nutzer bearbeiten (Rolle, Passwort …) | Admin |
+| PUT | `/api/users/:id` | Nutzer bearbeiten (Rolle, Kapazität, Stammdaten; **kein Passwort**) | Admin |
 | DELETE | `/api/users/:id` | Nutzer löschen | Admin |
 | GET | `/api/planning?from=&to=&userId?` | Planungsdaten (Wochenansicht) | angemeldet |
 | PUT | `/api/planning/draft` | Planungs-Entwurf speichern | angemeldet |

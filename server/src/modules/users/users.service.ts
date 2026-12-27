@@ -1,20 +1,8 @@
-import { eq, and } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { getDb } from "../../db/client.js";
 import { users, taskAssignees } from "../../db/schema.js";
-import { scrypt, randomBytes } from "node:crypto";
 import { getProfilePictureUrl, deleteProfilePictureFiles } from "../auth/profile.service.js";
 import { parseCapacity, serializeCapacity, type Capacity } from "../../lib/capacity.js";
-
-const KEYLEN = 64;
-
-function hashPassword(password: string, salt: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    scrypt(password, salt, KEYLEN, (err, derivedKey) => {
-      if (err) return reject(err);
-      resolve(salt + ":" + derivedKey.toString("hex"));
-    });
-  });
-}
 
 function userToResponse(user: typeof users.$inferSelect) {
   return {
@@ -102,7 +90,7 @@ export function getUser(id: string) {
   };
 }
 
-export async function updateUser(id: string, input: { username?: string; email?: string; displayName?: string; isAdmin?: boolean; password?: string; capacity?: Capacity | null }) {
+export async function updateUser(id: string, input: { username?: string; email?: string; displayName?: string; isAdmin?: boolean; capacity?: Capacity | null }) {
   const db = getDb();
   const existing = db.select().from(users).where(eq(users.id, id)).get();
   if (!existing) return null;
@@ -117,11 +105,6 @@ export async function updateUser(id: string, input: { username?: string; email?:
   if (input.displayName !== undefined) updates.displayName = input.displayName;
   if (input.isAdmin !== undefined) updates.isAdmin = input.isAdmin;
   if (input.capacity !== undefined) updates.capacity = serializeCapacity(input.capacity);
-
-  if (input.password !== undefined && input.password.length > 0) {
-    const salt = randomBytes(16).toString("hex");
-    updates.passwordHash = await hashPassword(input.password, salt);
-  }
 
   if (Object.keys(updates).length > 0) {
     db.update(users).set(updates).where(eq(users.id, id)).run();

@@ -18,12 +18,12 @@ const tasksQuerySchema = baseQuerySchema.extend({
   lens: z.enum(["created", "assigned", "completed"]).default("completed"),
 });
 
-type RequestUser = { id: string; isAdmin: boolean };
+type RequestUser = { id: string };
 
 function forbidAllScope(reply: FastifyReply) {
   return reply
     .status(403)
-    .send({ error: { code: "FORBIDDEN", message: "Die Gesamtansicht ist Administratoren vorbehalten" } });
+    .send({ error: { code: "FORBIDDEN", message: "Die Gesamtansicht ist deaktiviert" } });
 }
 
 export async function statsRoutes(app: FastifyInstance) {
@@ -32,10 +32,10 @@ export async function statsRoutes(app: FastifyInstance) {
   app.get("/tasks", async (request, reply) => {
     const user = request.user as RequestUser;
     const input = tasksQuerySchema.parse(request.query ?? {});
-    if (input.scope === "all" && !user.isAdmin) return forbidAllScope(reply);
+    if (input.scope === "all") return forbidAllScope(reply);
 
     return getTaskStats({
-      scope: input.scope,
+      scope: "mine",
       userId: user.id,
       lens: input.lens,
       range: resolveRange(input),
@@ -45,10 +45,10 @@ export async function statsRoutes(app: FastifyInstance) {
   app.get("/meditation", async (request, reply) => {
     const user = request.user as RequestUser;
     const input = baseQuerySchema.parse(request.query ?? {});
-    if (input.scope === "all" && !user.isAdmin) return forbidAllScope(reply);
+    if (input.scope === "all") return forbidAllScope(reply);
 
     return getMeditationStats({
-      scope: input.scope,
+      scope: "mine",
       userId: user.id,
       range: resolveRange(input),
     });
@@ -57,10 +57,10 @@ export async function statsRoutes(app: FastifyInstance) {
   app.get("/audio", async (request, reply) => {
     const user = request.user as RequestUser;
     const input = baseQuerySchema.parse(request.query ?? {});
-    if (input.scope === "all" && !user.isAdmin) return forbidAllScope(reply);
+    if (input.scope === "all") return forbidAllScope(reply);
 
     return getAudioStats({
-      scope: input.scope,
+      scope: "mine",
       userId: user.id,
       range: resolveRange(input),
     });

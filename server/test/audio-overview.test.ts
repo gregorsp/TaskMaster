@@ -18,6 +18,8 @@ import {
   touchJobProgress,
   updateJob,
 } from "../src/modules/recordings/recordings.service.js";
+import { runTranscriptionBatch } from "../src/modules/transcription/server/runner.js";
+import type { TranscriptionEngine } from "../src/modules/transcription/server/engine.js";
 
 const KEYLEN = 64;
 
@@ -189,9 +191,10 @@ describe("Audio-Übersicht", () => {
       headers: headers(ownerToken),
     });
     expect(res.statusCode).toBe(403);
+    expect(res.json().error.code).toBe("FORBIDDEN");
   });
 
-  it("zeigt Admins in der Gesamtansicht alle Nutzer mit Quelle", async () => {
+  it("verweigert Admins die Gesamtansicht und gibt keine fremden Daten preis", async () => {
     finishJob(seedAudioJob(ownerId, "Meine Notiz"), "a");
     finishJob(seedAudioJob(otherId, "Fremde Notiz"), "b");
 
@@ -200,12 +203,78 @@ describe("Audio-Übersicht", () => {
       url: "/api/transcription/overview?scope=all",
       headers: headers(adminToken),
     });
+    expect(res.statusCode).toBe(403);
+    const body = res.json();
+    expect(body.error.code).toBe("FORBIDDEN");
+    expect(Object.keys(body)).toEqual(["error"]);
+    const raw = JSON.stringify(body);
+    expect(raw).not.toContain("Meine Notiz");
+    expect(raw).not.toContain("Fremde Notiz");
+    expect(raw).not.toContain("aud_owner");
+    expect(raw).not.toContain("aud_other");
+    expect(raw).not.toContain("jobs");
+  });
+
+  it("zeigt Admins unter scope=mine nur die eigenen Aufträge", async () => {
+    finishJob(seedAudioJob(adminId, "Admin Notiz"), "a");
+    finishJob(seedAudioJob(otherId, "Fremde Notiz"), "b");
+
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/transcription/overview?scope=mine",
+      headers: headers(adminToken),
+    });
     expect(res.statusCode).toBe(200);
     const body = res.json();
+    expect(body.scope).toBe("mine");
+    expect(body.jobs.recent).toHaveLength(1);
+    expect(body.jobs.recent[0].ownerTitle).toBe("Admin Notiz");
+    expect(body.recentTotal).toBe(1);
+  });
 
-    const titles = body.jobs.recent.map((job: { ownerTitle: string }) => job.ownerTitle);
-    expect(titles).toEqual(expect.arrayContaining(["Meine Notiz", "Fremde Notiz"]));
-    expect(body.jobs.recent.every((job: { displayName?: string }) => typeof job.displayName === "string")).toBe(true);
+  it("verbirgt fremde laufende Aufnahmen in der eigenen Übersicht", async () => {
+    const recordingId = seedAudioJob(otherId, "Fremde laufende Aufnahme", 12_000);
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const engine: TranscriptionEngine = {
+      loaded: true,
+      async transcribe() {
+        markStarted();
+        await gate;
+        return [{ startMs: 0, endMs: 1_000, text: "Fertig." }];
+      },
+      async dispose() {
+        /* nichts */
+      },
+    };
+
+    // "admin" umgeht das harte 08:00-Limit, damit der Test unabhängig von der Tageszeit läuft.
+    const run = runTranscriptionBatch({ triggeredBy: "admin", engine, log: () => {} });
+    try {
+      await started;
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/transcription/overview?scope=mine",
+        headers: headers(ownerToken),
+      });
+      expect(res.statusCode).toBe(200);
+      const body = res.json();
+      expect(body.run).not.toBeNull();
+      expect(body.run.current).toBeNull();
+      const raw = JSON.stringify(body);
+      expect(raw).not.toContain(recordingId);
+      expect(raw).not.toContain(otherId);
+      expect(raw).not.toContain("Fremde laufende Aufnahme");
+    } finally {
+      release();
+      await run;
+    }
   });
 
   it("liefert den Notiztitel als Quelle und einen Einstiegspunkt", async () => {
@@ -293,7 +362,7 @@ describe("Wieder einreihen", () => {
     expect(failed.values).toHaveLength(1);
   });
 
-  it("lässt Admins alle Nutzer neu einreihen", async () => {
+  it("verweigert Admins das globale Einreihen und lässt fremde Aufträge in Ruhe", async () => {
     markJobFailed(jobIdFor(seedAudioJob(ownerId)), "a");
     markJobFailed(jobIdFor(seedAudioJob(otherId)), "b");
 
@@ -303,10 +372,36 @@ describe("Wieder einreihen", () => {
       headers: headers(adminToken),
       payload: { scope: "all" },
     });
-    expect(res.json().requeued).toBe(2);
+    expect(res.statusCode).toBe(403);
+    expect(res.json().error.code).toBe("FORBIDDEN");
+    expect(Object.keys(res.json())).toEqual(["error"]);
+
+    const failed = getRawDb().exec("SELECT id FROM transcription_jobs WHERE status = 'failed'")[0];
+    expect(failed.values).toHaveLength(2);
+  });
+
+  it("lässt Admins unter scope=mine nur eigene Aufträge neu einreihen", async () => {
+    const adminRecording = seedAudioJob(adminId);
+    const foreignRecording = seedAudioJob(otherId);
+    markJobFailed(jobIdFor(adminRecording), "admin Fehler");
+    markJobFailed(jobIdFor(foreignRecording), "fremder Fehler");
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/transcription/requeue",
+      headers: headers(adminToken),
+      payload: { scope: "mine" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().requeued).toBe(1);
+    expect(getJobById(jobIdFor(adminRecording))?.status).toBe("pending");
+    expect(getJobById(jobIdFor(foreignRecording))?.status).toBe("failed");
   });
 
   it("verweigert das globale Einreihen ohne Adminrechte", async () => {
+    const recordingId = seedAudioJob(ownerId);
+    markJobFailed(jobIdFor(recordingId), "mein Fehler");
+
     const res = await app.inject({
       method: "POST",
       url: "/api/transcription/requeue",
@@ -314,6 +409,8 @@ describe("Wieder einreihen", () => {
       payload: { scope: "all" },
     });
     expect(res.statusCode).toBe(403);
+    expect(res.json().error.code).toBe("FORBIDDEN");
+    expect(getJobById(jobIdFor(recordingId))?.status).toBe("failed");
   });
 
   it("erhöht die Revision, damit ein alter Tab nicht mehr schreiben darf", async () => {
@@ -330,6 +427,56 @@ describe("Wieder einreihen", () => {
     });
 
     expect(getJobById(jobId)?.epoch).toBe(before + 1);
+  });
+});
+
+describe("Einzelnen Auftrag wieder einreihen", () => {
+  it("reiht eigene Aufträge wieder ein – für Nutzer und Admins", async () => {
+    const ownerJobId = jobIdFor(seedAudioJob(ownerId));
+    const adminJobId = jobIdFor(seedAudioJob(adminId));
+    markJobFailed(ownerJobId, "kaputt");
+    markJobFailed(adminJobId, "kaputt");
+
+    const ownerRes = await app.inject({
+      method: "POST",
+      url: `/api/transcription/jobs/${ownerJobId}/retry`,
+      headers: headers(ownerToken),
+    });
+    expect(ownerRes.statusCode).toBe(200);
+    expect(ownerRes.json().status).toBe("pending");
+    expect(ownerRes.json().epoch).toBe(1);
+    expect(getJobById(ownerJobId)?.status).toBe("pending");
+
+    const adminRes = await app.inject({
+      method: "POST",
+      url: `/api/transcription/jobs/${adminJobId}/retry`,
+      headers: headers(adminToken),
+    });
+    expect(adminRes.statusCode).toBe(200);
+    expect(adminRes.json().status).toBe("pending");
+    expect(getJobById(adminJobId)?.status).toBe("pending");
+  });
+
+  it("verweigert Admins und Dritten fremde Aufträge mit 404", async () => {
+    const recordingId = seedAudioJob(ownerId);
+    const jobId = jobIdFor(recordingId);
+    markJobFailed(jobId, "kaputt");
+    const before = getJobById(jobId)!;
+
+    for (const token of [adminToken, otherToken]) {
+      const res = await app.inject({
+        method: "POST",
+        url: `/api/transcription/jobs/${jobId}/retry`,
+        headers: headers(token),
+      });
+      expect(res.statusCode).toBe(404);
+      expect(res.json().error.code).toBe("NOT_FOUND");
+    }
+
+    const after = getJobById(jobId)!;
+    expect(after.status).toBe("failed");
+    expect(after.epoch).toBe(before.epoch);
+    expect(after.error).toBe("kaputt");
   });
 });
 
@@ -418,9 +565,10 @@ describe("Statistik", () => {
       headers: headers(ownerToken),
     });
     expect(res.statusCode).toBe(403);
+    expect(res.json().error.code).toBe("FORBIDDEN");
   });
 
-  it("gruppiert für Admins pro Nutzer", async () => {
+  it("verweigert die Gesamtstatistik auch für Admins und gibt keine fremden Daten preis", async () => {
     finishJob(seedAudioJob(ownerId, "A", 10_000));
     finishJob(seedAudioJob(otherId, "B", 20_000));
 
@@ -429,10 +577,33 @@ describe("Statistik", () => {
       url: "/api/stats/audio?scope=all&range=7d",
       headers: headers(adminToken),
     });
+    expect(res.statusCode).toBe(403);
     const body = res.json();
-    expect(body.totals.done).toBe(2);
-    expect(body.perUser).toHaveLength(2);
-    expect(body.perUser[0].mediaMs).toBe(20_000);
+    expect(body.error.code).toBe("FORBIDDEN");
+    expect(Object.keys(body)).toEqual(["error"]);
+    const raw = JSON.stringify(body);
+    expect(raw).not.toContain("aud_owner");
+    expect(raw).not.toContain("aud_other");
+    expect(raw).not.toContain("perUser");
+    expect(raw).not.toContain("mediaMs");
+    expect(raw).not.toContain("totals");
+  });
+
+  it("liefert Admins unter scope=mine nur die eigenen Audio-Zahlen", async () => {
+    finishJob(seedAudioJob(adminId, "Admin", 10_000));
+    finishJob(seedAudioJob(otherId, "Fremd", 20_000));
+
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/stats/audio?scope=mine&range=7d",
+      headers: headers(adminToken),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.scope).toBe("mine");
+    expect(body.totals.done).toBe(1);
+    expect(body.totals.mediaMs).toBe(10_000);
+    expect(body.perUser).toBeNull();
   });
 
   it("weist ungültige Zeiträume ab", async () => {

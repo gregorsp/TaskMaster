@@ -10,18 +10,6 @@ export interface ServerRunSummary {
   triggeredBy: "schedule" | "catchup" | "admin";
 }
 
-export interface ServerTranscriptionJob {
-  id: string;
-  recordingId: string;
-  status: string;
-  attempts: number;
-  progressMs: number;
-  error: string | null;
-  updatedAt: string;
-  durationMs: number;
-  mimeType: string;
-}
-
 export interface ServerTranscriptionStatus {
   enabled: boolean;
   running: boolean;
@@ -42,7 +30,6 @@ export interface ServerTranscriptionStatus {
   };
   lastRun: ServerRunSummary | null;
   runs: ServerRunSummary[];
-  jobs: ServerTranscriptionJob[];
 }
 
 export async function getServerTranscriptionStatus(): Promise<ServerTranscriptionStatus> {

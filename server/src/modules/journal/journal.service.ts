@@ -205,6 +205,7 @@ export function deleteEntry(userId: string, entryId: string): boolean {
     .where(and(eq(journalEntries.id, entryId), eq(journalEntries.userId, userId)))
     .get();
   if (!existing) return false;
+  deleteRecordingsForOwner(userId, "journal_entry", existing.id);
   db.delete(journalEntries).where(eq(journalEntries.id, entryId)).run();
   return true;
 }

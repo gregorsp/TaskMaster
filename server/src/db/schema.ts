@@ -25,6 +25,11 @@ export const users = sqliteTable("users", {
    * abgeleitet). Wird nie im Klartext an den Client zurückgegeben.
    */
   aiKeyEncrypted: text("ai_key_encrypted"),
+  /**
+   * Wird bei Passwortwechsel und Logout erhöht. Access- und Refresh-Tokens
+   * tragen diese Revision; ältere Tokens werden sofort ungültig.
+   */
+  tokenVersion: integer("token_version").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
 });
 

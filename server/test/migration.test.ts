@@ -81,6 +81,16 @@ describe("Migration – Version State Machine", () => {
     closeDb();
   });
 
+  it("0023: users.token_version existiert mit Default 0 für bestehende Konten", async () => {
+    await initDb();
+    migrate(getDb(), { migrationsFolder: "./src/db/migrations" });
+    const userCols = getRawDb().exec("PRAGMA table_info(users)")[0].values;
+    const tokenVersion = userCols.find((col) => col[1] === "token_version");
+    expect(tokenVersion).toBeDefined();
+    expect(tokenVersion?.[4]).toBe("0");
+    closeDb();
+  });
+
   it("UP_TO_DATE: after applying all migrations", async () => {
     await initDb();
     migrate(getDb(), { migrationsFolder: "./src/db/migrations" });
@@ -215,6 +225,7 @@ describe("Migration – runMigration", () => {
     // 0020/0021 (Mindmaps, Pomodoro-Einstellungen) ebenso.
     getRawDb().run("DROP TABLE IF EXISTS mindmap_boards");
     getRawDb().run("ALTER TABLE users DROP COLUMN pomodoro_settings");
+    getRawDb().run("ALTER TABLE users DROP COLUMN token_version");
     getRawDb().run("ALTER TABLE tasks DROP COLUMN pomodoro_minutes");
     let state = getDbState(db, getRawDb());
     expect(state.state).toBe("MIGRATION_NEEDED");
@@ -303,9 +314,10 @@ describe("Migration – 0019 Nutzer-Organisation", () => {
     // 0020/0021 bauen auf 0019 auf und werden mit zurückgebaut.
     getRawDb().run("DROP TABLE IF EXISTS mindmap_boards");
     getRawDb().run("ALTER TABLE users DROP COLUMN pomodoro_settings");
+    getRawDb().run("ALTER TABLE users DROP COLUMN token_version");
     getRawDb().run("ALTER TABLE tasks DROP COLUMN pomodoro_minutes");
     getRawDb().run("UPDATE app_meta SET value = '16' WHERE key = 'schema_version'");
-    for (const when of [1794000000000, 1794100000000, 1794200000000, 1794300000000]) {
+    for (const when of [1794000000000, 1794100000000, 1794200000000, 1794300000000, 1794400000000]) {
       getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [when]);
     }
 

@@ -10,6 +10,7 @@ import { runMigration } from "./db/migrations.js";
 import { startTranscriptionScheduler, stopTranscriptionScheduler } from "./modules/transcription/server/scheduler.js";
 import { seedDefaultContexts } from "./modules/contexts/contexts.service.js";
 import { reconcileNextSteps } from "./modules/tasks/tasks.service.js";
+import { assertInitialAdminPassword } from "./lib/startupGuards.js";
 
 const KEYLEN = 64;
 
@@ -58,6 +59,10 @@ async function main() {
   }
 
   if (state.state === "FRESH") {
+    // Vor der Migration prüfen: Scheitert die Seed-Validierung erst danach,
+    // bleibt eine leere, bereits migrierte DB zurück, die beim nächsten Start
+    // nicht mehr als FRESH gilt.
+    assertInitialAdminPassword(config.isProd ? "production" : "development", process.env.ADMIN_PASSWORD || "admin123");
     console.log("Fresh database, applying all migrations...");
     runMigration();
     await seedAdmin();
