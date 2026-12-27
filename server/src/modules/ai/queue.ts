@@ -1,12 +1,21 @@
-import { and, asc, eq, inArray, lt } from "drizzle-orm";
+import { and, asc, eq, inArray, lt, sql } from "drizzle-orm";
 import { v7 as uuid } from "uuid";
 import { config } from "../../config.js";
 import { getDb } from "../../db/client.js";
 import { aiDailyUsage, aiJobs } from "../../db/schema.js";
 import { decryptSecret, encryptSecret } from "../../lib/secrets.js";
-import { callProviderChat, clearGwdgCatalogCache, fetchGwdgCatalog } from "./gateway.js";
+import {
+  callProviderChat,
+  clearModelCatalogCache,
+  fetchGwdgCatalog,
+} from "./gateway.js";
 import { getDecryptedAiKey } from "./keyStore.js";
-import { DEEPSEEK_DEFAULT_MODEL, GEMINI_DEFAULT_MODEL, selectGwdgModel } from "./policy.js";
+import {
+  DEEPSEEK_DEFAULT_MODEL,
+  GEMINI_DEFAULT_MODEL,
+  resolveExplicitGwdgModel,
+  selectGwdgModel,
+} from "./policy.js";
 import { TokenBucket } from "./tokenBucket.js";
 import {
   AiFailure,
@@ -222,10 +231,16 @@ async function processJob(job: typeof aiJobs.$inferSelect): Promise<void> {
     const apiKey = getDecryptedAiKey(job.userId, provider);
     const acquire = () => acquireProviderRequest(job.userId, provider);
 
+    const hasTools = Boolean(request.tools?.length);
+    const explicitModel = typeof request.model === "string" && request.model.trim() ? request.model.trim() : null;
     let model: string;
     if (provider === "gwdg") {
       const rows = await fetchGwdgCatalog(apiKey, acquire);
-      model = selectGwdgModel(rows, request.purpose, Boolean(request.tools?.length));
+      model = explicitModel
+        ? resolveExplicitGwdgModel(rows, explicitModel, { purpose: request.purpose, hasTools })
+        : selectGwdgModel(rows, request.purpose, hasTools);
+    } else if (explicitModel) {
+      model = explicitModel;
     } else if (provider === "gemini") {
       model = GEMINI_DEFAULT_MODEL;
     } else {
@@ -235,7 +250,36 @@ async function processJob(job: typeof aiJobs.$inferSelect): Promise<void> {
     const result = await callProviderChat({ provider, apiKey, model, request, acquire });
     markDone(job.id, result);
   } catch (error) {
-    const failure = asFailure(error);
+    let failure = asFailure(error);
+    // Bei ausdrücklich gewähltem Modell gibt es keinen stillen Wechsel und
+    // keinen langen Retry auf ein mutmaßlich ungültiges Modell: sofort sichtbar
+    // scheitern, damit Chat bzw. Analyse den Nutzer zur Auswahl auffordern.
+    let explicitModelRequested = false;
+    try {
+      const decoded = decryptSecret(job.requestEncrypted);
+      if (decoded) {
+        const parsed = JSON.parse(decoded) as Partial<AiChatRequest>;
+        explicitModelRequested = typeof parsed.model === "string" && parsed.model.trim().length > 0;
+      }
+    } catch {
+      explicitModelRequested = false;
+    }
+    if (
+      explicitModelRequested &&
+      (failure.code === "AI_MODEL_UNAVAILABLE" ||
+        failure.code === "AI_MODEL_NOT_ALLOWED" ||
+        failure.code === "AI_MODEL_UNSUPPORTED_TOOLS" ||
+        failure.code === "AI_BAD_REQUEST" ||
+        failure.code === "AI_NO_ALLOWED_MODEL")
+    ) {
+      failure = new AiFailure({
+        code: failure.code,
+        httpStatus: failure.httpStatus === 502 ? 409 : failure.httpStatus,
+        retryable: false,
+        provider: failure.provider,
+        message: failure.message,
+      });
+    }
     const retryAfterMs = (failure.retryAfterSec ?? 0) * 1000;
     const tooLongToWait = retryAfterMs > runtime.maxRetryAfterSec * 1000;
     const canRetry =
@@ -258,7 +302,12 @@ async function drainLoop(): Promise<void> {
       .select()
       .from(aiJobs)
       .where(eq(aiJobs.status, "pending"))
-      .orderBy(asc(aiJobs.nextAttemptAt), asc(aiJobs.createdAt))
+      .orderBy(
+        // Interaktive Aufträge haben Vorrang vor der Hintergrund-Analyse.
+        sql`CASE WHEN ${aiJobs.purpose} = 'entity_extraction' THEN 1 ELSE 0 END`,
+        asc(aiJobs.nextAttemptAt),
+        asc(aiJobs.createdAt)
+      )
       .limit(1)
       .get();
     if (!job) return;
@@ -301,7 +350,7 @@ export function configureAiQueueForTests(overrides: {
 export function resetAiQueueForTests(): void {
   runtime = defaultRuntime();
   stopRequested = false;
-  clearGwdgCatalogCache();
+  clearModelCatalogCache();
 }
 
 export function enqueueAiJob(userId: string, provider: AiProvider, request: AiChatRequest): string {
@@ -412,7 +461,7 @@ export function startAiQueue(): void {
     .where(eq(aiJobs.status, "running"))
     .run();
   pruneOldAiJobs();
-  clearGwdgCatalogCache();
+  clearModelCatalogCache();
   if (!backgroundTimer) {
     backgroundTimer = setInterval(() => {
       void ensureAiQueueDraining().catch(() => {});

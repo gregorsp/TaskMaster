@@ -16,6 +16,7 @@ import { capacitySchema } from "../../lib/capacity.js";
 import { pomodoroSettingsSchema } from "../../lib/pomodoro.js";
 import { checkLoginAllowed, recordLoginFailure, recordLoginSuccess } from "../../lib/loginThrottle.js";
 import { clearUserAiKey, saveUserAiKey, setDefaultAiProvider } from "../ai/keyStore.js";
+import { listProviderModels, saveModelPreferences } from "../ai/models.js";
 
 const updateProfileSchema = z.object({
   displayName: z.string().min(1).max(100).optional(),
@@ -53,6 +54,21 @@ const updateAiKeySchema = z.object({
 const updateAiProviderSchema = z.object({
   provider: aiProviderSchema,
 });
+
+const aiModelsQuerySchema = z.object({
+  provider: aiProviderSchema,
+  refresh: z.enum(["1", "true", "0", "false"]).optional(),
+});
+
+const updateAiModelsSchema = z
+  .object({
+    provider: aiProviderSchema,
+    model: z.string().trim().min(1).max(200).nullable().optional(),
+    toolModel: z.string().trim().min(1).max(200).nullable().optional(),
+  })
+  .refine((value) => value.model !== undefined || value.toolModel !== undefined, {
+    message: "Mindestens eines der Felder model oder toolModel angeben.",
+  });
 
 export async function authRoutes(app: FastifyInstance) {
   app.post("/register", async (request, reply) => {
@@ -284,6 +300,41 @@ export async function authRoutes(app: FastifyInstance) {
     } catch (err) {
       const e = err as { statusCode?: number; code?: string; message?: string };
       return reply.status(e.statusCode || 500).send({ error: { code: e.code || "UPDATE_FAILED", message: e.message } });
+    }
+  });
+
+  // -- Phase 8: dynamische Modelllisten und globale Modellwahl ----------------
+
+  app.get("/me/ai-models", { preHandler: authGuard }, async (request, reply) => {
+    const { user: authUser } = request as { user: { id: string; isAdmin: boolean } };
+    const query = aiModelsQuerySchema.parse(request.query ?? {});
+    try {
+      const result = await listProviderModels(authUser.id, query.provider, {
+        refresh: query.refresh === "1" || query.refresh === "true",
+      });
+      return reply.send(result);
+    } catch (err) {
+      const e = err as { statusCode?: number; code?: string; message?: string };
+      return reply
+        .status(e.statusCode || 500)
+        .send({ error: { code: e.code || "AI_MODELS_FAILED", message: e.message } });
+    }
+  });
+
+  app.put("/me/ai-models", { preHandler: authGuard }, async (request, reply) => {
+    const { user: authUser } = request as { user: { id: string; isAdmin: boolean } };
+    const input = updateAiModelsSchema.parse(request.body ?? {});
+    try {
+      const result = await saveModelPreferences(authUser.id, input.provider, {
+        ...(input.model !== undefined ? { model: input.model } : {}),
+        ...(input.toolModel !== undefined ? { toolModel: input.toolModel } : {}),
+      });
+      return reply.send(result);
+    } catch (err) {
+      const e = err as { statusCode?: number; code?: string; message?: string };
+      return reply
+        .status(e.statusCode || 500)
+        .send({ error: { code: e.code || "AI_MODELS_UPDATE_FAILED", message: e.message } });
     }
   });
 

@@ -68,6 +68,8 @@ export function ensureVaultDirs(userId: string): void {
     "raw/reflections",
     "raw/documents",
     "wiki/people",
+    "wiki/places",
+    "wiki/organizations",
     "wiki/events",
     "wiki/themes",
     "wiki/patterns",

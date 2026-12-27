@@ -9,6 +9,7 @@ import { parseCapacity, serializeCapacity, type Capacity } from "../../lib/capac
 import { parsePomodoroSettings, type PomodoroSettings } from "../../lib/pomodoro.js";
 import { seedDefaultContexts } from "../contexts/contexts.service.js";
 import { getAiKeyFlags, isAiKeyStoreAvailable } from "../ai/keyStore.js";
+import { getModelPreferences } from "../ai/models.js";
 import { isAiProvider } from "../ai/types.js";
 
 const KEYLEN = 64;
@@ -54,6 +55,8 @@ function userToResponse(user: typeof users.$inferSelect) {
     defaultPrivate: user.defaultPrivate,
     aiProvider: isAiProvider(user.aiProvider) ? user.aiProvider : null,
     aiKeys,
+    /** Gespeicherte globale Modellwahl je Anbieter (null = Empfehlung/Zweck-Routing). */
+    aiModels: getModelPreferences(user.id),
     /** Der Schlüssel selbst verlässt den Server nie. */
     hasAiKey: Object.values(aiKeys).some(Boolean),
   };

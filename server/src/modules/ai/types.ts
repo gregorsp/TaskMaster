@@ -1,7 +1,14 @@
 export const AI_PROVIDERS = ["gwdg", "gemini", "deepseek"] as const;
 export type AiProvider = (typeof AI_PROVIDERS)[number];
 
-export const AI_PURPOSES = ["task_ai", "tool_calling", "synthesis", "reflection", "audio_test"] as const;
+export const AI_PURPOSES = [
+  "task_ai",
+  "tool_calling",
+  "synthesis",
+  "reflection",
+  "audio_test",
+  "entity_extraction",
+] as const;
 export type AiPurpose = (typeof AI_PURPOSES)[number];
 
 export type AiReasoning = "off" | "low" | "medium" | "high";
@@ -45,6 +52,12 @@ export interface AiChatRequest {
   reasoning?: AiReasoning;
   /** Optionaler Anbieter-Override; sonst gilt der in den Einstellungen gewählte Standard. */
   provider?: AiProvider;
+  /**
+   * Vom Server aufgelöstes Modell (globale Modellwahl bzw. Tool-Modell).
+   * Im Queue-Job gespeichert, damit ein Retry niemals still ein anderes Modell
+   * verwendet. Fehlt das Feld, gelten die bisherigen Zweck-Routing-Regeln.
+   */
+  model?: string;
 }
 
 export interface AiUsage {

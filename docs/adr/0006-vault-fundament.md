@@ -19,7 +19,12 @@ privaten Vault fest:
   zweiter Schritt.
 - Der Suchindex liegt getrennt von der Haupt-DB, ist owner-skopiert, aus den Dateien
   reproduzierbar und nutzt FTS5 sowie optional `sqlite-vec` mit lokalen Embeddings.
-  Vault-Inhalte dürfen niemals über GWDG/Arcana/Embedding-APIs das Homelab verlassen.
+  Für Index, Wiki-Compiler und Embeddings gilt weiterhin: Vault-Inhalte verlassen das
+  Homelab nicht. Seit Phase 8 gibt es eine bewusste, ausdrückliche Ausnahme: die
+  optionale KI-Entitätserkennung sendet ausgewählte Vault-Auszüge erst nach Opt-in an
+  den gewählten Anbieter (GWDG, Gemini oder DeepSeek); Details in
+  [ADR 0011](0011-ki-entitaetserkennung-und-modellwahl.md) und im Abschnitt
+  „Opt-in-Freigabe für die KI-Entitätserkennung (Phase 8)“.
 
 Vor Phase 3 existierten weder Vault, Raw-Store, Markdown/Frontmatter, Git-Client noch ein
 Suchindex. `sql.js` kann weder FTS5 noch SQLite-Erweiterungen laden; Node 24 bringt
@@ -33,8 +38,10 @@ Suchindex. `sql.js` kann weder FTS5 noch SQLite-Erweiterungen laden; Node 24 bri
   - `raw/notes/YYYY/…`, `raw/journal/YYYY/…`, `raw/journal/answers/YYYY/…`,
     `raw/meditation/YYYY/…`, reserviert `raw/reflections/` (Phase 6), `raw/audio/`
     (Phase 4), `raw/documents/` (Phase 6)
-  - `wiki/` (`index.md`, `purpose.md`, `log.md`, `people/`, `events/`, `themes/`,
-    `patterns/`, `timeline/`) und `reviews/pending-cards.md` als Git-versioniertes Gerüst
+  - `wiki/` (`index.md`, `purpose.md`, `log.md`, `people/`, `places/`,
+    `organizations/`, `events/`, `themes/`, `patterns/`, `timeline/`, dazu
+    `wiki/.entity-registry.json` der Entitäts-KI) und `reviews/pending-cards.md` als
+    Git-versioniertes Gerüst
   - `index/vault-index.sqlite` (gitignored) und `.manifest.jsonl` (gitignored)
 - Nutzer-IDs müssen `^[A-Za-z0-9_-]{1,64}$` erfüllen; vault-relative Pfade werden strikt
   validiert (keine `..`, keine absoluten Pfade, keine Backslashes, nur sichere Segmente)
@@ -45,11 +52,41 @@ Suchindex. `sql.js` kann weder FTS5 noch SQLite-Erweiterungen laden; Node 24 bri
   wird ignoriert. Tests decken Cross-User- und Admin-Zugriffe auf Liste, Detail, Suche,
   Verify, Status, Git-Log und Migration ab.
 - Wird ein Konto gelöscht, entfernt `deleteUser` nach erfolgreicher DB-Löschung auch das
-  Vault-Verzeichnis des Kontos. Fremde Vaults bleiben unberührt.
+  Vault-Verzeichnis des Kontos (einschließlich der Entitäts-Registry). Fremde Vaults
+  bleiben unberührt.
 - **Schutzgrenze:** Der Vault ist nicht at-rest-verschlüsselt. Host-Root, Docker-Volume,
   Dateisystem-Backups und der Index sind außerhalb des App-Schutzmodells. DB-Migrationsbackups
   enthalten den Vault nicht (er liegt außerhalb der SQLite-Datei); ein Backup des gesamten
-  Daten-Volumes enthält ihn im Klartext. Details: [ADR 0004](0004-sicherheitsgrenze-und-admin-ausschluss.md).
+  Daten-Volumes enthält ihn im Klartext; das gilt auch für die Entitäts-Registry.
+  Details: [ADR 0004](0004-sicherheitsgrenze-und-admin-ausschluss.md).
+
+### Opt-in-Freigabe für die KI-Entitätserkennung (Phase 8)
+
+- Die Entitätserkennung ist standardmäßig **aus**. Sie wird pro Konto in den
+  Einstellungen eingeschaltet (`user_entity_ai_settings`) und nutzt ausschließlich
+  Vault-Quellen (Raw-Markdown ohne `reflection`/`audio`). Der Analyse-Anbieter ist
+  standardmäßig GWDG; Gemini oder DeepSeek sind nur nach ausdrücklicher Freischaltung
+  in `externalProviders` wählbar (UI-Warnung). Ohne Key lässt sich die Erkennung nicht
+  einschalten.
+- `local_only`-Transkripte werden nur mit einem **zusätzlichen** Opt-in
+  (`includeLocalOnly`) an die KI gegeben; die Erkennung liest die Privacy-Markierung
+  über `recordings.privacy` + `recording_id`. Reflexionen und Audio sind als Quellen
+  ausgeschlossen. Nicht in den Vault migrierte Alt-Daten werden nicht analysiert; der
+  Snapshot weist auf offene Migrationsreste hin.
+- Die Freigabe gilt nur für die Entitätsanalyse und nur für den gewählten Anbieter.
+  Sie ist widerrufbar: Beim Ausschalten werden KI-Entitäten und KI-Aliase ausgeblendet,
+  die Registry bleibt erhalten; explizite Marker und manuell angelegte Entitäten
+  bleiben sichtbar. Ein Modellwechsel löst keine automatische Neu-Analyse aus.
+- Die Registry (`wiki/.entity-registry.json`, Version 1) liegt im Vault und wird von
+  Git versioniert. Sie ist **Klartext innerhalb des Vaults** und damit derselben
+  Schutzgrenze unterworfen wie der übrige Vault (Host-Root, Volume, Backups). Sie ist
+  owner-only, wird nie über Admin-/`scope=all`-Wege ausgeliefert und bei der
+  Kontolöschung mit dem Vault-Verzeichnis entfernt.
+- Die historische Aussage aus Phase 3 („Vault-Inhalte verlassen niemals das Homelab“)
+  bleibt für Index, Wiki-Compiler und Embeddings richtig. Für die Entitätsanalyse
+  gilt sie nicht pauschal: Nach Opt-in plus Anbieterfreigabe gehen die ausgewählten
+  Vault-Auszüge an GWDG bzw. an den ausdrücklich freigegebenen externen Anbieter.
+  Details: [ADR 0011](0011-ki-entitaetserkennung-und-modellwahl.md).
 
 ### Write-once-Rohdaten und Manifest
 
@@ -132,8 +169,8 @@ Suchindex. `sql.js` kann weder FTS5 noch SQLite-Erweiterungen laden; Node 24 bri
   Die Dimension wird im Index festgehalten; ein Wechsel erfordert einen Rebuild.
 - Der Rebuild löscht die Indexdatei und erzeugt sie deterministisch aus den Dateien
   (FTS5). Vektoren sind aus Markdown nicht ableitbar und werden beim Rebuild verworfen;
-  Phase 6 erzeugt sie mit einem lokalen Embedding-Modell neu. In Phase 3 gibt es keinen
-  Embedding-Aufruf an GWDG oder andere Anbieter.
+  lokale Embeddings sind bis heute nicht umgesetzt (die `sqlite-vec`-Helfer bleiben
+  ungenutzt). Es gibt keinen Embedding-Aufruf an GWDG oder andere Anbieter.
 - Die Suche auf einem nie initialisierten Vault liefert `[]`, ohne ein Gerüst anzulegen.
 - Der Index ist eine sensible Kopie: Er liegt im Nutzer-Namespace, wird nie über die
   statischen Dateien ausgeliefert und ist aus keinem Admin-/Global-Endpunkt erreichbar.
@@ -158,10 +195,12 @@ Suchindex. `sql.js` kann weder FTS5 noch SQLite-Erweiterungen laden; Node 24 bri
 
 ## Konsequenzen
 
-- **Positiv:** Der Vault ist owner-isoliert, raw-daten sind unveränderlich und
+- **Positiv:** Der Vault ist owner-isoliert, Rohdaten sind unveränderlich und
   hash-verifizierbar, Wiki/Reviews sind versioniert, der Index ist jederzeit aus Dateien
   reproduzierbar und ohne Cloud-Embeddings nutzbar. Bestandsdaten können kontrolliert,
   abbrechbar und idempotent übernommen werden; Fehler und Manipulationen bleiben sichtbar.
+  Die optionale Entitäts-KI (Phase 8) hält ihre Registry im selben owner-isolierten
+  Vault; eine Datenfreigabe an Anbieter erfolgt nur nach ausdrücklichem Opt-in.
 - **Kosten/Risiken:** `node:sqlite` ist in Node 24 noch als experimentell markiert
   (Startwarnung); die Laufzeit ist auf Node 24 festgelegt. Der Index ist eine zusätzliche
   sensible Kopie im Daten-Volume. Vektoren müssen nach einem Rebuild neu erzeugt werden.
@@ -169,8 +208,10 @@ Suchindex. `sql.js` kann weder FTS5 noch SQLite-Erweiterungen laden; Node 24 bri
   bewusste Entscheidung (Datei entfernen/reparieren) statt stiller Änderung.
 - **Nicht at-rest-verschlüsselt:** Der Vault schützt gegen andere App-Nutzer und Admins,
   nicht gegen Host-Root, Volume-Zugriff oder Dateisystem-Backups. Backups des gesamten
-  Daten-Volumes enthalten Vault und Index im Klartext.
-- **Offene Punkte für Folgphasen:** Audio-/Transkript-Migration und -Pipeline (Phase 4),
-  Task-Agent ohne Vault-Zugriff (Phase 5), Wiki-Kompilierung, lokale Embeddings und
-  Reflexions-Chat (Phase 6), Backup-/Restore-/Purge-Konzept für Vault und Index (Phase 7),
-  UI-Cutover der Bestandsansichten auf vault-native Bearbeitung.
+  Daten-Volumes enthalten Vault, Index und Entitäts-Registry im Klartext. Die Registry
+  kann Anbieter-/Modellnamen und Entitätslabels enthalten.
+- **Offene Punkte:** lokale Embeddings (Phase 6 nicht umgesetzt, `sqlite-vec` bleibt
+  ungenutzt), UI-Cutover der Bestandsansichten auf vault-native Bearbeitung. Umgesetzt
+  sind Audio-/Transkript-Pipeline (Phase 4), Task-Agent ohne Vault-Zugriff (Phase 5),
+  Wiki-Kompilierung und Reflexions-Chat (Phase 6), Backup-/Restore-/Purge (Phase 7) sowie
+  die opt-in Entitätserkennung mit Modellwahl (Phase 8).

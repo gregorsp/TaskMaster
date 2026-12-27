@@ -24,6 +24,7 @@ import { recordingAudioRoutes } from "./modules/recordings/recordings.audio.rout
 import { transcriptionRoutes } from "./modules/transcription/transcription.routes.js";
 import { statsRoutes } from "./modules/stats/stats.routes.js";
 import { vaultRoutes } from "./modules/vault/vault.routes.js";
+import { entityRoutes } from "./modules/entities/entity.routes.js";
 import { migrationRoutes } from "./modules/migration/migration.routes.js";
 import { SCHEMA_VERSION } from "./db/version.js";
 import path from "node:path";
@@ -133,6 +134,7 @@ export async function buildApp(opts?: { migrationMode?: boolean; onMigrationDone
     await app.register(transcriptionRoutes, { prefix: "/api/transcription" });
     await app.register(statsRoutes, { prefix: "/api/stats" });
     await app.register(vaultRoutes, { prefix: "/api/vault" });
+    await app.register(entityRoutes, { prefix: "/api/vault/entities" });
   }
 
   const publicDir = path.join(process.cwd(), "public");

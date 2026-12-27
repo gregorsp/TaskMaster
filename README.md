@@ -32,10 +32,11 @@
 ## Funktionen (implementiert)
 
 - **Nutzer & Rollen** – Registrierung, Login und Admin-Rollen; Admins verwalten Nutzer (Rolle, Kapazität, Stammdaten) und können **keine fremden Passwörter zurücksetzen**
-- **KI-Anbieter** – freie Wahl zwischen GWDG Academic Cloud (SAIA), Google Gemini und DeepSeek; eigene, serverseitig verschlüsselte Keys pro Nutzer; persistente Queue mit 1 Req/s, Tagesbudget und 429-/Retry-After-Handling
+- **KI-Anbieter & Modellwahl** – freie Wahl zwischen GWDG Academic Cloud (SAIA), Google Gemini und DeepSeek; eigene, serverseitig verschlüsselte Keys pro Nutzer; dynamische Modelllisten der Anbieter mit globaler Textmodell-Wahl und separatem Tool-Modell je Anbieter (Empfehlungen statt harter Allowlist); persistente Queue mit 1 Req/s, Tagesbudget und 429-/Retry-After-Handling
 - **Task-Agent** – Chat mit Werkzeugen (Aufgabenliste, Tages-Slots/Arbeitslast in Pomodoros, Serienvorschau) auf eigenen/zugewiesenen Aufgaben; Änderungen nur als persistente Vorschläge mit serverseitigem Diff, Fingerprint, Ablauf und Bestätigungskarte; kein Vault-Zugriff, kein Löschen, kein `force`/`cascade`
-- **Wiki & Reflexion** – deterministischer Wiki-Compiler ohne KI aus den eigenen Raw-Quellen (Themen, Personen, Ereignisse, Zeitachsen, Muster, Übersicht, Protokoll) mit Prüfkarten statt stillem Überschreiben; Reflexions-/Mentoring-Chat ausschließlich aus dem eigenen Vault mit FTS5-Quellen, geprüften Zitatbezügen `[n]` und write-once gespeicherten Rohreflexionen; Provider-/Modellwahl sichtbar und gespeichert
-- **Betrieb & Löschung** – Admin-Kontolöschung entfernt alle Daten des Kontos (Aufgaben, Notizen, Journal, Meditation, Aufnahmen, Vault, Audio-Staging) transaktional und erhält fremde Daten; Backup-/Restore-/Löschkonzept im Betriebs-Runbook; Multi-Arch-Build und Container-Smoke in CI
+- **KI-Entitätserkennung (opt-in)** – ergänzt das Wiki um Personen, Themen, Orte und Organisationen aus Freitext; standardmäßig aus, nur auf dem eigenen Vault und nur mit freigegebenem Anbieter (GWDG oder ausdrücklich Gemini/DeepSeek); `local_only`-Transkripte nur mit separatem Opt-in; Schwellen 80/40, Rückfragen, Ignorierliste und manuelle Korrekturen; KI-Erwähnungen sind mit Anbieter, Modell, Prozentwert und Quelle gekennzeichnet, explizite Marker bleiben autoritativ
+- **Wiki & Reflexion** – deterministischer Wiki-Compiler (keine KI-Aufrufe zur Kompilierzeit) aus den eigenen Raw-Quellen (Themen, Personen, Orte, Organisationen, Ereignisse, Zeitachsen, Muster, Übersicht, Protokoll), optional ergänzt um gespeicherte, gekennzeichnete KI-Entitätsdaten; Prüfkarten statt stillem Überschreiben; Reflexions-/Mentoring-Chat ausschließlich aus dem eigenen Vault mit FTS5-Quellen, geprüften Zitatbezügen `[n]` und write-once gespeicherten Rohreflexionen; Provider-/Modellwahl sichtbar und gespeichert
+- **Betrieb & Löschung** – Admin-Kontolöschung entfernt alle Daten des Kontos (Aufgaben, Notizen, Journal, Meditation, Aufnahmen, Vault inkl. Entitäts-Registry, Audio-Staging, Modellwahl- und Entitäts-Einstellungen) transaktional und erhält fremde Daten; Backup-/Restore-/Löschkonzept im Betriebs-Runbook; Multi-Arch-Build und Container-Smoke in CI
 - **Privater Vault** – pro Nutzer getrennter, nur über das eigene Konto erreichbarer Bereich unter `VAULT_DIR`: unveränderliche Rohdaten (Write-once, SHA-256-Manifest), Git-versionierte Wiki-/Review-Gerüste, lokaler FTS5-Suchindex (optional `sqlite-vec`) und ein Migrationszentrum in den Einstellungen für Notizen, Tagebuch und Meditationen
 - **Vault-Audio** – Aufnahmen werden beim Upload-Abschluss write-once unter `raw/audio/YYYY/…` abgelegt (SHA-256, Dedupe/Referenzzählung pro Nutzer), aus dem Vault abgespielt und samt Transkript migriert. Transkription wahlweise über **GWDG SAIA Whisper** (eigener Key, Default mit GWDG-Key), einen **lokalen OpenAI-kompatiblen Sidecar** oder **Parakeet** (lokal, Ogg/WebM); ffmpeg normalisiert auf 16 kHz Mono und entfernt Stille; „Nur lokal“ ist ein harter serverseitiger Deckel; Rohtranskripte bleiben als unveränderliche Vault-Revisionen erhalten. Der Browser nimmt mit MIME-Kaskade (WebM/Opus → WebM → MP4) auf, puffert Aufnahmen zuerst in IndexedDB und lädt sie fortsetzbar hoch; Audiodateien können in den Notizen hochgeladen werden
 - **Aufgaben** – Titel, Beschreibung, Fälligkeit (Datum + optionale Uhrzeit), mehrere Verantwortliche, Kategorien (Tags)
@@ -138,10 +139,10 @@ npm run dev                 # http://localhost:5173 (proxied /api zu 8080)
 
 ```bash
 cd server
-npm test        # Vitest mit In-Memory-Datenbank (390 Tests in 35 Test-Dateien)
+npm test        # Vitest mit In-Memory-Datenbank (408 Tests in 36 Test-Dateien)
 ```
 
-Abgedeckt werden u. a. Auth-Flow (Login/Refresh), Aufgaben-CRUD, Sichtbarkeit privater Aufgaben, Wiederholungslogik, Kategorien, Habits, Planung, Kapazität, Profil-Updates, Migrationen, KI-Provider/-Queue, Vault-Isolation, Write-once, Index-Rebuild, Git, Migrationszentrum, Task-Agent, Wiki/Reflexion sowie die vollständige Kontolöschung.
+Abgedeckt werden u. a. Auth-Flow (Login/Refresh), Aufgaben-CRUD, Sichtbarkeit privater Aufgaben, Wiederholungslogik, Kategorien, Habits, Planung, Kapazität, Profil-Updates, Migrationen, KI-Provider/-Queue, dynamische Modelllisten/Modellwahl, Vault-Isolation, Write-once, Index-Rebuild, Git, Migrationszentrum, Task-Agent, Wiki/Reflexion, KI-Entitätserkennung (`entity-ai.test.ts`, 17 Tests) sowie die vollständige Kontolöschung.
 
 ## Deployment (CasaOS / Raspberry Pi)
 
@@ -230,7 +231,8 @@ Platzhalter wie `change-me-in-production` werden beim Start abgelehnt.
 (Datenorte, konsistentes Backup, Restore-Checkliste, Aufbewahrung, Löschung).
 
 Ein konsistentes Backup umfasst das **gesamte** Daten-Volume `taskmaster_data`:
-SQLite-DB, Vault (Rohdaten inkl. Reflexionen, Wiki/Reviews, Index), Audio, Avatare.
+SQLite-DB, Vault (Rohdaten inkl. Reflexionen, Wiki/Reviews, Index und
+Entitäts-Registry), Audio, Avatare.
 Die DB wird erst beim Auto-Save (alle 5 s) bzw. beim Graceful Shutdown geschrieben –
 deshalb den Container für das Backup kurz stoppen:
 
@@ -250,7 +252,8 @@ Wartungsoberfläche auslösen; danach `/api/health`, Login, Vault-`verify`, Wiki
 und Suche prüfen. Der Suchindex ist rebuildbar, das ASR-Modell wird bei Bedarf neu
 geladen.
 
-**Schutzgrenze:** DB, Vault, Audio, Avatare und Backups liegen **im Klartext**.
+**Schutzgrenze:** DB, Vault, Audio, Avatare und Backups liegen **im Klartext** – die
+Entitäts-Registry als Teil des Vaults eingeschlossen.
 Backups müssen wie die Produktivdaten geschützt (am besten verschlüsselt) und nach
 Aufbewahrungsbedarf gelöscht werden. Automatische Migrationsbackups (`BACKUP_DIR`,
 `BACKUP_KEEP`) enthalten nur die SQLite-Datei, nicht den Vault, und sind kein
@@ -259,8 +262,9 @@ noch enthalten.
 
 **Löschen:** Die Admin-Kontolöschung (`DELETE /api/users/:id`, letzter Admin
 geschützt) entfernt alle Daten des Kontos transaktional aus der DB (eigene Aufgaben,
-Notizen, Journal, Meditation, Aufnahmen, Vorschläge, KI-/Vault-Metadaten) und danach
-Profilbild, Vault-Verzeichnis und Audio-Staging. Fremde Aufgaben bleiben bestehen
+Notizen, Journal, Meditation, Aufnahmen, Vorschläge, KI-/Vault-Metadaten inklusive
+Modellwahl und Entitäts-Einstellungen) und danach Profilbild, Vault-Verzeichnis (inkl.
+Entitäts-Registry) und Audio-Staging. Fremde Aufgaben bleiben bestehen
 (Assignees/Kommentare des Kontos entfernt, `completedById` → NULL, fremde
 Unteraufgaben gelöster Projekte werden eigenständig). Backups werden dadurch nicht
 bereinigt – Aufbewahrung/Verschlüsselung sind Betriebsaufgaben.
@@ -328,26 +332,47 @@ Erläuterungen:
 - **Antwort-Cache:** API-Antworten und Audio-Streams tragen `Cache-Control: no-store`;
   öffentliche Avatare behalten ihr eigenes Cache-Control.
 
-### KI-Anbieter und Warteschlange
+### KI-Anbieter, Modellwahl und Warteschlange
 
-In den Einstellungen wählt jeder Nutzer seinen Standardanbieter und hinterlegt eigene
-API-Schlüssel:
+In den Einstellungen wählt jeder Nutzer seinen Standardanbieter, hinterlegt eigene
+API-Schlüssel und legt je Anbieter ein globales Textmodell sowie optional ein
+Tool-Modell fest:
 
-- **GWDG Academic Cloud (SAIA)** – ausschließlich die statisch freigegebene Liste interner
-  Modelle; `GET /v1/models` wird dynamisch auf `status: "ready"` geprüft, `(External)`-Modelle,
-  Service-IDs und nicht gelistete Modelle werden technisch abgelehnt. Arcana/`saia-rag` wird
-  nicht verwendet. Für Reflexion/Mentoring sind EuroLLM und DeepSeek V4 Flash gesperrt.
-- **Google Gemini** und **DeepSeek** – ausdrücklich wählbare externe Anbieter. Prompt-Inhalte
-  verlassen dann das Homelab; die Einstellungsseite weist darauf hin. Es gibt keinen
-  automatischen Anbieter-Fallback.
+- **Dynamische Modelllisten** – GWDG `GET /v1/models`, Gemini `GET /v1beta/models`
+  (paginiert) und DeepSeek `GET /models` werden mit dem eigenen Key abgefragt und 5 min
+  gecacht (`refresh=1` erzwingt einen Abruf). Es gibt keine kuratierte Ersatzliste.
+- **GWDG Academic Cloud (SAIA)** – angeboten werden die Chat-/Textmodelle aus dem
+  Live-Katalog. Extern markierte Modelle, `bridge/…`, Service-IDs, nicht bereite
+  Modelle und doppelte IDs bleiben gesperrt; Arcana/`saia-rag` wird nicht verwendet.
+  Empfohlen für die Entitätserkennung sind `qwen3.6-35b-a3b` (Default), `glm-5.3-flash`,
+  `qwen3.8-27b` und `qwen3.5-397b-a17b`; EuroLLM 22B und DeepSeek V4 Flash sind nur
+  ausdrücklich wählbar und mit einer Warnung versehen (die automatische
+  Zweck-Zuordnung für Reflexion/Synthese meidet sie weiterhin). Tool-fähig sind bei
+  GWDG nur `qwen3.6-35b-a3b` und `qwen3.8-27b`.
+- **Google Gemini** und **DeepSeek** – ausdrücklich wählbare externe Anbieter mit
+  dynamischer Chat-Modellliste. Prompt-Inhalte verlassen dann das Homelab; die
+  Einstellungsseite weist darauf hin. Es gibt keinen automatischen Anbieter-Fallback.
+  Tool-Modelle sind wählbar; ob das gewählte Modell Werkzeuge unterstützt, entscheidet
+  der Anbieter zur Laufzeit.
+- **Globale Modellwahl und Tool-Modell** – `GET/PUT /api/auth/me/ai-models` liefern
+  bzw. speichern `{ provider, model?, toolModel? }`; ohne Key liefert der GET-Endpunkt
+  `200` mit `hasKey: false`. Das globale Modell gilt für die Entitätserkennung und –
+  sofern gesetzt – für Aufgaben-KI, Synthese und Reflexion; das Tool-Modell nur für
+  den Task-Agenten. Ohne Auswahl gelten die bisherige Zweck-Zuordnung bzw. die
+  Anbieter-Empfehlung. Ein ausdrücklich gewähltes, nicht verfügbares Modell wird nicht
+  still durch ein anderes ersetzt.
 
 Alle KI-Aufrufe laufen über eine persistente SQLite-Warteschlange (`ai_jobs`): Prompt und
-Ergebnis sind verschlüsselt gespeichert, der Prompt wird nach Abschluss gelöscht, Ergebnisse
-werden nach 24 h aufgeräumt. Ein globales Token-Bucket drosselt auf standardmäßig 1 Anfrage/s;
-zusätzlich gilt ein lokales Tagesbudget pro Nutzer und Anbieter (Default 800). 429-Antworten
-mit `Retry-After`, `x-ratelimit-scope` und `x-should-retry` werden ausgewertet; 5xx/Netzwerkfehler
-werden begrenzt wiederholt, 4xx-Fehler nicht. Die bestehenden Endpunkte `/api/tasks/ai-describe`
-und `/api/tasks/ai-mindmap` nutzen diesen Pfad.
+Ergebnis sind verschlüsselt gespeichert (inkl. des aufgelösten Modells), der Prompt wird
+nach Abschluss gelöscht, Ergebnisse werden nach 24 h aufgeräumt. Ein globales Token-Bucket
+drosselt auf standardmäßig 1 Anfrage/s; zusätzlich gilt ein lokales Tagesbudget pro Nutzer
+und Anbieter (Default 800). 429-Antworten mit `Retry-After`, `x-ratelimit-scope` und
+`x-should-retry` werden ausgewertet; 5xx/Netzwerkfehler werden begrenzt wiederholt,
+4xx-Fehler nicht. Interaktive Aufträge werden vor Entitätsanalyse-Aufträgen verarbeitet.
+Die bestehenden Endpunkte `/api/tasks/ai-describe` und `/api/tasks/ai-mindmap` nutzen
+diesen Pfad. Für die Entitätserkennung gibt es **keinen JSON-Modus** der Anbieter: Sie
+nutzt einen strengen Prompt plus serverseitige Validierung. Details:
+[ADR 0011](docs/adr/0011-ki-entitaetserkennung-und-modellwahl.md).
 - **`docker-compose.yml`** ist vollständig kommentiert (Ports, Volume, Healthcheck,
   Neustart-Verhalten) und unterstützt beide Betriebsarten: Image-Pull und lokalen Build.
 - **`server/src/config.ts`** validiert die Variablen beim Start (zod): ungültige Werte
@@ -430,12 +455,14 @@ und `/api/tasks/ai-mindmap` nutzen diesen Pfad.
 ### Wiki und Reflexions-Chat (Phase 6)
 
 - **Wiki-Compiler:** `/wiki` (Navigation „Wiki“) kompiliert den eigenen Vault
-  deterministisch und ohne KI: Themen aus `tags`/`#hashtags`, Personen aus `people` und
-  `[[Name]]`, Ereignisse nach Monat (plus `undatiert`), Zeitachse nach Jahr, Muster bei
-  Wiederkehr (≥ 3 Quellen und ≥ 2 Monate oder ≥ 5 Quellen), dazu `purpose.md`, `index.md`
-  und ein Änderungsprotokoll. Gleiche Quellen ergeben byte-identische Seiten; ein Lauf
-  ohne Änderungen ändert nichts. `raw/` wird nur gelesen; Reflexionen und Audio zählen
-  nicht als Wiki-Quellen.
+  deterministisch und ruft selbst keine KI auf: Themen aus `tags`/`#hashtags`, Personen
+  aus `people` und `[[Name]]`, Ereignisse nach Monat (plus `undatiert`), Zeitachse nach
+  Jahr, Muster bei Wiederkehr (≥ 3 Quellen und ≥ 2 Monate oder ≥ 5 Quellen), dazu
+  `purpose.md`, `index.md` und ein Änderungsprotokoll. Seit Phase 8 kommen optional Orte
+  und Organisationen (Frontmatter `places`/`organizations`, manuelle Entitäten sowie
+  gespeicherte, gekennzeichnete KI-Erwähnungen) hinzu. Gleiche Quellen + gleiche
+  Registry ergeben byte-identische Seiten; ein Lauf ohne Änderungen ändert nichts.
+  `raw/` wird nur gelesen; Reflexionen und Audio zählen nicht als Wiki-Quellen.
 - **Prüfkarten statt Überschreiben:** Manuell geänderte oder nicht mehr benötigte
   generierte Seiten werden nicht still überschrieben bzw. gelöscht. Sie erscheinen in
   `reviews/pending-cards.md` als Konflikt; unsichere Zusammenführungen verschiedener
@@ -455,11 +482,64 @@ und `/api/tasks/ai-mindmap` nutzen diesen Pfad.
   das Speichern, wird die Antwort mit `saveError` ausgeliefert. Die Historie bleibt im
   Browser; gespeicherte Reflexionen sind in der Seite und über die Entry-APIs lesbar.
 - **KI und Grenzen:** Es gilt der gewählte Anbieter (GWDG/Gemini/DeepSeek; extern mit
-  Warnhinweis), feste Reflexionsmodelle bei GWDG (EuroLLM/DeepSeek V4 Flash gesperrt),
-  keine automatische Provider-Fallback-Logik. Kein Streaming, keine Embedding-/Vektorsuche,
+  Warnhinweis). Ohne globale Modellwahl gelten bei GWDG die Reflexionsmodelle
+  (`glm-5.3-flash`, `qwen3.5-397b-a17b`); EuroLLM und DeepSeek V4 Flash meidet die
+  automatische Zuordnung und sind seit Phase 8 nur ausdrücklich (mit Warnung) wählbar.
+  Keine automatische Provider-Fallback-Logik. Kein Streaming, keine Embedding-/Vektorsuche,
   keine automatische Hintergrund-Kompilierung, kein MCP. Details:
   [Phase-6-Bericht](docs/plans/phase-6-wiki-und-reflexion.md),
   [ADR 0009](docs/adr/0009-wiki-und-reflexion.md).
+
+### KI-Entitätserkennung und Modellwahl (Phase 8)
+
+- **Opt-in und Datenraum:** Die Entitätserkennung ist standardmäßig aus und wird in den
+  Einstellungen eingeschaltet. Sie arbeitet ausschließlich auf dem eigenen Vault
+  (Raw-Markdown ohne Reflexionen/Audio) und nutzt den gewählten Analyse-Anbieter
+  (Default GWDG; Gemini/DeepSeek nur nach ausdrücklicher Freischaltung mit Warnung).
+  `local_only`-Transkripte werden nur mit separatem Opt-in einbezogen; nicht migrierte
+  Alt-Daten erst nach der Migration. Die Registry liegt unter
+  `wiki/.entity-registry.json` im Vault (Git-versioniert, Klartext innerhalb der
+  Vault-Schutzgrenze); nur die Einstellungen stehen in der Haupt-DB.
+- **Erkennung und Entscheidung:** Personen, Themen, Orte und Organisationen; die
+  Konfidenz ist Modell-Selbsteinschätzung (nicht kalibriert). Standard-Schwellen 80/40:
+  ab 80 automatisch anlegen/verknüpfen, 40–<80 Rückfrage (Merge/Typ/vage), darunter
+  verworfen. Zwei unterschiedliche explizite Marker werden nie automatisch
+  zusammengeführt; explizite Marker bleiben typfest und autoritativ. „Ja“ führt
+  zusammen, „Nein, getrennt“ merkt die Trennung dauerhaft, „Später“ lässt offen.
+  Manuelles Anlegen, Umbenennen, Typwechsel, Trennen, Ignorieren (umkehrbar) und
+  Entfernen sind möglich; KI-Entitäten werden bei einer Neu-Analyse nicht still
+  gelöscht. Offene KI-Fragen stehen im Wiki-Untermenü **Entitäten**, nicht in den
+  Prüfkarten.
+- **Hintergrund, Budget, Pausen:** Der Scheduler prüft alle 10 s und verarbeitet je
+  Nutzer sequenziell eine Quelle pro Queue-Job (`purpose: entity_extraction`). Es gelten
+  Token-Bucket und Tagesbudget; bei Budget/Rate-Limit, fehlendem Key, nicht verfügbarem
+  Modell oder gesperrtem Anbieter pausiert der Lauf sichtbar und setzt automatisch
+  wieder an, sobald die Bedingung erfüllt ist. Abbrechen wirkt nach der aktuellen
+  Quelle; „Weiter“, „Fehlgeschlagene erneut“ und „Alles neu analysieren“ sind explizit.
+  Ein Modellwechsel löst keine automatische Neu-Analyse aus; „Alles neu analysieren“
+  erhält Entitäten, Aliase, Ignorierungen, Merges und Trennungen.
+- **Wiki und Modellwahl:** Vier Typen mit `wiki/{themes,people,places,organizations}/`
+  und Mustern `thema-`/`person-`/`ort-`/`organisation-`; optional explizite
+  Frontmatter-Felder `places`/`organizations`. Der Compiler bleibt deterministisch und
+  ruft keine KI auf; er liest nur gespeicherte, gekennzeichnete Registry-Daten, wenn
+  das Opt-in aktiv ist. KI-Erwähnungen tragen „KI-erkannt“, Prozentwert, Anbieter,
+  Modell und Quelllink; explizite Marker bleiben unmarkiert. Die Modellwahl in den
+  KI-Einstellungen (globales Textmodell + Tool-Modell je Anbieter) ist im Abschnitt
+  „KI-Anbieter, Modellwahl und Warteschlange“ beschrieben.
+- **Oberfläche:** Modellwahl (globales Textmodell + Tool-Modell je Anbieter) und
+  Abschnitt **KI-Erkennung** in den Einstellungen; im Wiki-Untermenü **Entitäten**
+  Filterchips, offene Fragen, Merge/Umbenennen/Typ/Trennen/Ignorieren/Entfernen,
+  manuelles Anlegen und Ignorierliste. KI-Fragen erscheinen nicht in den Prüfkarten.
+- **Grenzen:** kein Chunking (Quellen werden bei 60.000 Zeichen abgeschnitten), keine
+  kalibrierten Konfidenzen, kein synthetischer Extraktions-Benchmark, kein JSON-Modus
+  der Anbieter. Ein funktionaler Live-Smoke gegen GWDG mit rein synthetischen Daten
+  war erfolgreich (Katalog mit 14 Modellen, Extraktion „Cornelia Meyer“/„Conny“, 90 %
+  → Auto-Link, Alias, Wiki-Seite mit KI-Kennzeichnung); der Merge-Fragen-Pfad ist nur
+  mit gemockten Provider-Antworten (74 %) getestet. GWDG-Tool-Fähigkeit nur für
+  Qwen3.6-35B-A3B und Qwen3.8-27B verifiziert, externe Tool-Modelle sind
+  laufzeitabhängig. Details:
+  [Phase-8-Bericht](docs/plans/phase-8-ki-entitaetserkennung.md),
+  [ADR 0011](docs/adr/0011-ki-entitaetserkennung-und-modellwahl.md).
 
 ### Nächtliche Transkription auf dem Server
 
@@ -504,6 +584,8 @@ Fehlerantworten sind einheitlich: `{ "error": { "code", "message" } }`.
 | PUT | `/api/auth/me/habit-confirm` | Habit-Bestätigung ein/aus | angemeldet |
 | POST | `/api/auth/me/profile-picture` | Profilbild hochladen | angemeldet |
 | DELETE | `/api/auth/me/profile-picture` | Profilbild löschen | angemeldet |
+| GET | `/api/auth/me/ai-models?provider=&refresh=1` | Dynamische Modellliste, Empfehlungen und aktuelle Auswahl je Anbieter | angemeldet |
+| PUT | `/api/auth/me/ai-models` | Globale Modellwahl/Tool-Modell speichern (`provider`, `model?`, `toolModel?`) | angemeldet |
 | GET | `/api/health` | Lebend-Check (Status, Version, Schema-Version) | öffentlich |
 | GET | `/api/avatars/:filename` | Profilbild ausliefern | öffentlich |
 | GET | `/api/tasks` | Aufgabenliste (Filter, Pagination, Suche) | angemeldet |
@@ -565,6 +647,21 @@ Fehlerantworten sind einheitlich: `{ "error": { "code", "message" } }`.
 | GET | `/api/vault/wiki/pages` | Generierte Wiki-/Review-Seiten | angemeldet (eigener Vault) |
 | GET | `/api/vault/wiki/page?path=` | Einzelne Wiki-/Review-Seite inkl. Frontmatter/Body | angemeldet (eigener Vault) |
 | POST | `/api/vault/reflections/chat` | Reflexions-Chat (Quellen aus eigenem Vault, Zitate, Rohreflexion) | angemeldet (eigener Vault) |
+| GET | `/api/vault/entities` | Entitäts-Snapshot (Einstellungen, Analyse, Entitäten, Fragen, Ignorierliste) | angemeldet (eigener Vault) |
+| PUT | `/api/vault/entities/settings` | KI-Entitätserkennung konfigurieren (Opt-in, Anbieter, Schwellen, `local_only`, externe Freigabe) | angemeldet (eigener Vault) |
+| POST | `/api/vault/entities/analysis/continue` | Analyse nach Pause/Abbruch fortsetzen | angemeldet (eigener Vault) |
+| POST | `/api/vault/entities/analysis/cancel` | Analyse nach der aktuellen Quelle abbrechen | angemeldet (eigener Vault) |
+| POST | `/api/vault/entities/analysis/retry-failed` | Fehlgeschlagene Quellen erneut analysieren | angemeldet (eigener Vault) |
+| POST | `/api/vault/entities/analysis/reanalyze` | „Alles neu analysieren“ mit aktuellem Modell (Nutzerentscheidungen bleiben) | angemeldet (eigener Vault) |
+| POST | `/api/vault/entities/manual` | Manuelle Entität anlegen (`name`, `type`, `aliases?`) | angemeldet (eigener Vault) |
+| POST | `/api/vault/entities/questions/:id/answer` | Frage beantworten (`merge`/`separate`/`type`/`accept`/`ignore`/`later`) | angemeldet (eigener Vault) |
+| POST | `/api/vault/entities/:id/rename` | Entität umbenennen | angemeldet (eigener Vault) |
+| POST | `/api/vault/entities/:id/type` | Typ ändern (nicht bei expliziten Entitäten) | angemeldet (eigener Vault) |
+| POST | `/api/vault/entities/:id/merge` | Entitäten zusammenführen (`sourceIds`, optional `name`) | angemeldet (eigener Vault) |
+| POST | `/api/vault/entities/:id/split` | Alias oder Quelle abtrennen (`label` oder `rawPath`) | angemeldet (eigener Vault) |
+| POST | `/api/vault/entities/:id/ignore` | Entität ignorieren (umkehrbar) | angemeldet (eigener Vault) |
+| DELETE | `/api/vault/entities/:id` | Nicht-explizite Entität entfernen | angemeldet (eigener Vault) |
+| DELETE | `/api/vault/entities/ignored/:id` | Ignorierung aufheben | angemeldet (eigener Vault) |
 
 ## Projektstruktur
 
@@ -581,17 +678,17 @@ TaskMaster/
 ├── server/                # Fastify + TypeScript Backend
 │   ├── src/
 │   │   ├── config.ts      # Env-Konfiguration (zod, kommentiert)
-│   │   ├── db/            # Schema, Migrationen (29 Stück, SCHEMA_VERSION=26), Client, Seed
-│   │   ├── modules/       # Auth, Tasks, Task-Agent, KI, Vault, Wiki, Reflexion, Notizen, Tagebuch, Meditation, Audio, Statistik, Migration …
+│   │   ├── db/            # Schema, Migrationen (30 Stück, SCHEMA_VERSION=27), Client, Seed
+│   │   ├── modules/       # Auth, Tasks, Task-Agent, KI/Modellwahl, Entitätserkennung, Vault, Wiki, Reflexion, Notizen, Tagebuch, Meditation, Audio, Statistik, Migration …
 │   │   └── middleware/    # JWT-Guards (auth.hooks.ts), Sichtbarkeitsfilter, Error-Handler
-│   └── test/              # Vitest (390 Tests in 35 Dateien, In-Memory-DB)
+│   └── test/              # Vitest (408 Tests in 36 Dateien, In-Memory-DB)
 └── web/                   # React 19 + Vite + MUI PWA
     └── src/
         ├── api/           # Axios-Clients (401-Refresh-Interceptor)
-        ├── components/    # Layout, Auth, Tasks (inkl. TaskTree, TaskGraph, TaskForm, Modals), Agent-Vorschlagskarten, Wiki-/Reflexions-Ansichten, Vault-Migrationszentrum
+        ├── components/    # Layout, Auth, Tasks (inkl. TaskTree, TaskGraph, TaskForm, Modals), Agent-Vorschlagskarten, Wiki-/Reflexions-/Entitäten-Ansichten, Modellwahl, Vault-Migrationszentrum
         ├── context/       # Auth, Theme, Notify
         ├── hooks/         # u. a. useOverdueCount (Polling 60 s)
-        └── pages/         # Dashboard, Kalender, Matrix, Tagesansicht, Planung, Kategorien, Task-Agent, Wiki, Reflexion, Admin, Profil, Migration
+        └── pages/         # Dashboard, Kalender, Matrix, Tagesansicht, Planung, Kategorien, Task-Agent, Wiki (mit Entitäten-Untermenü), Reflexion, Admin, Profil, Migration
 ```
 
 ## Mitmachen

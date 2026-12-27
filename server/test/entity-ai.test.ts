@@ -1,0 +1,993 @@
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
+import type { FastifyInstance } from "fastify";
+import { scrypt, randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { v7 as uuid } from "uuid";
+import { migrate } from "drizzle-orm/sql-js/migrator";
+import { buildApp } from "../src/app.js";
+import { getDb, initDb } from "../src/db/client.js";
+import { recordings, users } from "../src/db/schema.js";
+import { resetLoginThrottle } from "../src/lib/loginThrottle.js";
+import { configureVaultRootForTests, userVaultDir } from "../src/modules/vault/vault.paths.js";
+import { ensureVaultInitialized } from "../src/modules/vault/vault.git.js";
+import { serializeVaultMarkdown, parseVaultMarkdown } from "../src/modules/vault/vault.markdown.js";
+import { readDerivedFile, writeDerivedFile, writeRaw } from "../src/modules/vault/vault.store.js";
+import type { VaultKind } from "../src/modules/vault/vault.types.js";
+import { configureAiQueueForTests, resetAiQueueForTests } from "../src/modules/ai/queue.js";
+import { clearModelCatalogCache } from "../src/modules/ai/gateway.js";
+import {
+  runEntityAiTick,
+  waitForEntityAnalysisIdle,
+  stopEntityAnalysisScheduler,
+} from "../src/modules/entities/entity.analysis.js";
+import { ENTITY_REGISTRY_PATH } from "../src/modules/entities/entity.registry.js";
+
+const PASSWORD = "entityai123456";
+
+let app: FastifyInstance;
+let vaultRoot: string;
+let ownerId: string;
+let ownerToken: string;
+
+function hashPassword(password: string, salt: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    scrypt(password, salt, 64, (err, key) => (err ? reject(err) : resolve(`${salt}:${key.toString("hex")}`)));
+  });
+}
+
+function headers(token = ownerToken) {
+  return { authorization: `Bearer ${token}` };
+}
+
+async function seedUser(username: string): Promise<string> {
+  const id = uuid();
+  const salt = randomBytes(16).toString("hex");
+  getDb()
+    .insert(users)
+    .values({
+      id,
+      username,
+      email: `${username}@entityai.test`,
+      passwordHash: await hashPassword(PASSWORD, salt),
+      displayName: username,
+      createdAt: new Date(),
+    })
+    .run();
+  return id;
+}
+
+async function login(email: string): Promise<string> {
+  const res = await app.inject({ method: "POST", url: "/api/auth/login", payload: { email, password: PASSWORD } });
+  expect(res.statusCode, res.body).toBe(200);
+  return res.json().accessToken as string;
+}
+
+async function saveKey(provider: "gwdg" | "gemini" | "deepseek", key: string): Promise<void> {
+  const res = await app.inject({
+    method: "PUT",
+    url: "/api/auth/me/ai-key",
+    headers: headers(),
+    payload: { provider, key },
+  });
+  expect(res.statusCode, res.body).toBe(200);
+}
+
+function jsonResponse(payload: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { "content-type": "application/json", ...extraHeaders },
+  });
+}
+
+function textResponse(content: string, model: string): Response {
+  return jsonResponse({
+    id: "chatcmpl-entity-test",
+    object: "chat.completion",
+    created: 1_800_000_000,
+    model,
+    choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+    usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+  });
+}
+
+const GWDG_CATALOG = [
+  { id: "qwen3.6-35b-a3b", name: "Qwen 3.6 35B A3B", status: "ready", input: ["text"], output: ["text"] },
+  { id: "qwen3.8-27b", name: "Qwen 3.8 27B", status: "ready", input: ["text"], output: ["text"] },
+  { id: "glm-5.3-flash", name: "GLM-5.3-Flash", status: "ready", input: ["text"], output: ["text"] },
+  { id: "qwen3.5-397b-a17b", name: "Qwen 3.5 397B", status: "ready", input: ["text"], output: ["text"] },
+  { id: "glm-5.3", name: "GLM-5.3", status: "ready", input: ["text"], output: ["text"] },
+  { id: "gemma-4-31b-it", name: "Gemma 4 31B IT", status: "ready", input: ["text"], output: ["text"] },
+  { id: "eurollm-22b-instruct-2512", name: "EuroLLM 22B", status: "ready", input: ["text"], output: ["text"] },
+  { id: "deepseek-v4-flash-0731", name: "DeepSeek V4 Flash", status: "ready", input: ["text"], output: ["text"] },
+  { id: "qwen3-omni-30b-a3b-instruct", name: "Qwen3 Omni", status: "ready", input: ["text"], output: ["text"] },
+  { id: "bridge/secret", name: "Secret (External)", status: "ready", input: ["text"], output: ["text"], external: true },
+  { id: "slow-model", name: "Slow Model", status: "loading", input: ["text"], output: ["text"] },
+  { id: "text-embedding-3", name: "Embedding", status: "ready", input: ["text"], output: ["embedding"] },
+];
+
+interface ChatCall {
+  url: string;
+  body: {
+    model?: string;
+    messages?: Array<{ role: string; content?: string | null }>;
+  };
+}
+
+const net = {
+  catalog: [...GWDG_CATALOG] as Array<Record<string, unknown>>,
+  geminiModels: [
+    { name: "models/gemini-2.5-flash", displayName: "Gemini 2.5 Flash", supportedGenerationMethods: ["generateContent"] },
+    { name: "models/gemini-2.5-pro", displayName: "Gemini 2.5 Pro", supportedGenerationMethods: ["generateContent"] },
+    { name: "models/text-embedding-004", displayName: "Embedding", supportedGenerationMethods: ["embedContent"] },
+    { name: "models/veo-3", displayName: "Veo", supportedGenerationMethods: ["predictLongRunning"] },
+  ],
+  deepseekModels: [
+    { id: "deepseek-chat", object: "model" },
+    { id: "deepseek-reasoner", object: "model" },
+    { id: "deepseek-embedding", object: "model" },
+  ],
+  extractions: new Map<string, unknown>(),
+  chatCalls: [] as ChatCall[],
+  chatGates: new Map<string, Promise<void>>(),
+  budget429: false,
+};
+
+function installFetch(): void {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : String((input as { url?: string }).url ?? "");
+      let body: unknown = init?.body;
+      if (typeof body === "string") {
+        try {
+          body = JSON.parse(body);
+        } catch {
+          // Text
+        }
+      }
+      if (url.includes("chat-ai.academiccloud.de/v1/models")) {
+        return jsonResponse({ object: "list", data: net.catalog });
+      }
+      if (url.includes("chat-ai.academiccloud.de/v1/chat/completions")) {
+        const parsed = body as ChatCall["body"];
+        net.chatCalls.push({ url, body: parsed });
+        if (net.budget429) {
+          return jsonResponse({ error: { message: "budget" } }, 429, { "retry-after": "3600" });
+        }
+        const userText =
+          parsed.messages?.filter((message) => message.role === "user").map((message) => message.content ?? "").join("\n") ??
+          "";
+        const match = /Quelle: (raw\/[^\n]+)/.exec(userText);
+        if (match) {
+          const gate = net.chatGates.get(match[1]);
+          if (gate) await gate;
+          const extraction = net.extractions.get(match[1]) ?? { mentions: [] };
+          return textResponse(JSON.stringify(extraction), parsed.model ?? "unknown");
+        }
+        return textResponse("Alles klar.", parsed.model ?? "unknown");
+      }
+      if (url.includes("generativelanguage.googleapis.com")) {
+        if (url.includes("/models?")) {
+          return jsonResponse({ models: net.geminiModels });
+        }
+        if (url.includes(":generateContent")) {
+          net.chatCalls.push({ url, body: (body ?? {}) as ChatCall["body"] });
+          const serialized = JSON.stringify(body ?? {});
+          const match = /Quelle: (raw\/[A-Za-z0-9_\/.\-]+)/.exec(serialized);
+          const extraction = match ? net.extractions.get(match[1]) ?? { mentions: [] } : { mentions: [] };
+          return jsonResponse({
+            candidates: [{ content: { parts: [{ text: JSON.stringify(extraction) }] } }],
+          });
+        }
+      }
+      if (url.includes("api.deepseek.com")) {
+        if (url.endsWith("/models")) return jsonResponse({ object: "list", data: net.deepseekModels });
+        if (url.endsWith("/chat/completions")) {
+          const parsed = body as ChatCall["body"];
+          net.chatCalls.push({ url, body: parsed });
+          return textResponse("OK", parsed.model ?? "deepseek-chat");
+        }
+      }
+      return jsonResponse({ error: { message: `unexpected request ${url}` } }, 404);
+    })
+  );
+}
+
+interface RawSpec {
+  kind?: VaultKind;
+  title: string;
+  body: string;
+  date?: string | null;
+  recordingId?: string;
+  tags?: string[];
+  people?: string[];
+  places?: string[];
+  organizations?: string[];
+}
+
+async function writeEntry(userId: string, spec: RawSpec): Promise<{ id: string; path: string }> {
+  await ensureVaultInitialized(userId);
+  const id = uuid();
+  const kind = spec.kind ?? "note";
+  const date = spec.date === undefined ? "2026-12-01" : spec.date;
+  let rawPath: string;
+  if (kind === "transcript") {
+    rawPath = `raw/transcripts/2026/2026-12-01_120000_${id}.md`;
+  } else if (date === null) {
+    rawPath = `raw/notes/ohne/notiz_${id}.md`;
+  } else {
+    rawPath = `raw/notes/${date.slice(0, 4)}/${date}_120000_${id}.md`;
+  }
+  const content = serializeVaultMarkdown(
+    {
+      kind,
+      title: spec.title,
+      source: "vault",
+      source_id: id,
+      date: date ?? undefined,
+      created_at: date ? `${date}T12:00:00.000Z` : undefined,
+      ...(spec.recordingId ? { recording_id: spec.recordingId } : {}),
+      ...(spec.tags ? { tags: spec.tags } : {}),
+      ...(spec.people ? { people: spec.people } : {}),
+      ...(spec.places ? { places: spec.places } : {}),
+      ...(spec.organizations ? { organizations: spec.organizations } : {}),
+    },
+    spec.body
+  );
+  writeRaw(userId, {
+    path: rawPath,
+    content,
+    kind,
+    sourceId: id,
+    source: "vault",
+    createdAt: date ? `${date}T12:00:00.000Z` : undefined,
+  });
+  return { id, path: rawPath };
+}
+
+function typeScores(overrides: Partial<Record<"person" | "theme" | "place" | "organization", number>>): Record<string, number> {
+  return { person: 0, theme: 0, place: 0, organization: 0, ...overrides };
+}
+
+function mention(
+  surface: string,
+  type: "person" | "theme" | "place" | "organization",
+  confidence: number,
+  scores?: Record<string, number>,
+  match?: { entityId: string; confidence: number } | null
+) {
+  return {
+    surface,
+    type,
+    typeConfidence: confidence,
+    typeScores: scores ?? typeScores({ [type]: confidence }),
+    match: match ?? null,
+  };
+}
+
+async function request(
+  method: "GET" | "POST" | "PUT" | "DELETE",
+  url: string,
+  payload?: unknown
+): Promise<{ statusCode: number; body: any }> {
+  const res = await app.inject({ method, url, headers: headers(), ...(payload !== undefined ? { payload } : {}) });
+  return { statusCode: res.statusCode, body: res.body ? res.json() : null };
+}
+
+async function snapshot() {
+  const res = await request("GET", "/api/vault/entities");
+  expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
+  return res.body;
+}
+
+async function updateSettings(patch: Record<string, unknown>, wait = true) {
+  const res = await request("PUT", "/api/vault/entities/settings", patch);
+  if (res.statusCode !== 200) return res;
+  if (wait) await waitForEntityAnalysisIdle(ownerId, 8000);
+  return res;
+}
+
+async function enableAi(): Promise<any> {
+  const res = await updateSettings({ enabled: true });
+  expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
+  return snapshot();
+}
+
+function registryFile(userId = ownerId): any {
+  const raw = readDerivedFile(userId, ENTITY_REGISTRY_PATH);
+  return raw ? JSON.parse(raw) : null;
+}
+
+beforeAll(async () => {
+  vaultRoot = mkdtempSync(path.join(os.tmpdir(), "taskmaster-entities-"));
+  configureVaultRootForTests(vaultRoot);
+  app = await buildApp();
+  await app.ready();
+});
+
+afterAll(async () => {
+  stopEntityAnalysisScheduler();
+  await app.close();
+  configureVaultRootForTests(null);
+  try {
+    rmSync(vaultRoot, { recursive: true, force: true });
+  } catch {
+    // Windows kann Dateien kurz halten.
+  }
+});
+
+beforeEach(async () => {
+  await initDb();
+  migrate(getDb(), { migrationsFolder: "./src/db/migrations" });
+  resetLoginThrottle();
+  configureAiQueueForTests({ requestsPerSecond: 1000, maxAttempts: 2, dailyLimit: 1000, maxRetryAfterSec: 60, retryBaseMs: 5 });
+  net.catalog = [...GWDG_CATALOG];
+  net.extractions = new Map();
+  net.chatCalls = [];
+  net.chatGates = new Map();
+  net.budget429 = false;
+  installFetch();
+  ownerId = await seedUser("entity_owner");
+  ownerToken = await login("entity_owner@entityai.test");
+  await saveKey("gwdg", "gwdg-entity-test-key-123456");
+});
+
+afterEach(async () => {
+  if (ownerId) await waitForEntityAnalysisIdle(ownerId, 5000);
+  stopEntityAnalysisScheduler();
+  resetAiQueueForTests();
+  vi.unstubAllGlobals();
+});
+
+describe("KI-Entitätserkennung – Modelle", () => {
+  it("lädt Modelllisten dynamisch: Allowlist nur Empfehlung, externe/Nicht-Chat-Modelle gesperrt", async () => {
+    const gwdg = await request("GET", "/api/auth/me/ai-models?provider=gwdg");
+    expect(gwdg.statusCode, JSON.stringify(gwdg.body)).toBe(200);
+    expect(gwdg.body.hasKey).toBe(true);
+    const ids = gwdg.body.models.map((model: any) => model.id);
+    expect(ids).toEqual(expect.arrayContaining(["qwen3.6-35b-a3b", "glm-5.3", "gemma-4-31b-it", "slow-model", "bridge/secret"]));
+    expect(ids).not.toContain("text-embedding-3");
+    expect(gwdg.body.models.find((model: any) => model.id === "qwen3.6-35b-a3b")).toMatchObject({
+      recommended: true,
+      recommendation: "recommended",
+      selectable: true,
+      toolCapable: true,
+    });
+    expect(gwdg.body.models.find((model: any) => model.id === "glm-5.3")).toMatchObject({ selectable: true });
+    expect(gwdg.body.models.find((model: any) => model.id === "bridge/secret")).toMatchObject({ selectable: false });
+    expect(gwdg.body.models.find((model: any) => model.id === "slow-model")).toMatchObject({ selectable: false, status: "loading" });
+    expect(gwdg.body.selected.model).toBe("qwen3.6-35b-a3b");
+    expect(gwdg.body.selected.modelExplicit).toBe(false);
+
+    const chooseFree = await request("PUT", "/api/auth/me/ai-models", { provider: "gwdg", model: "glm-5.3" });
+    expect(chooseFree.statusCode, JSON.stringify(chooseFree.body)).toBe(200);
+    expect(chooseFree.body.selected.model).toBe("glm-5.3");
+    expect(chooseFree.body.preferences.model).toBe("glm-5.3");
+
+    const badTool = await request("PUT", "/api/auth/me/ai-models", { provider: "gwdg", toolModel: "glm-5.3" });
+    expect(badTool.statusCode).toBe(400);
+    expect(badTool.body.error.code).toBe("AI_MODEL_UNSUPPORTED_TOOLS");
+    const goodTool = await request("PUT", "/api/auth/me/ai-models", { provider: "gwdg", toolModel: "qwen3.8-27b" });
+    expect(goodTool.statusCode, JSON.stringify(goodTool.body)).toBe(200);
+    expect(goodTool.body.preferences.toolModel).toBe("qwen3.8-27b");
+
+    // Ohne Schlüssel: kein Fehler, sondern Hinweis-Status.
+    const geminiWithoutKey = await request("GET", "/api/auth/me/ai-models?provider=gemini");
+    expect(geminiWithoutKey.statusCode).toBe(200);
+    expect(geminiWithoutKey.body).toMatchObject({ hasKey: false, models: [] });
+
+    await saveKey("gemini", "gemini-test-key-123456");
+    const gemini = await request("GET", "/api/auth/me/ai-models?provider=gemini&refresh=1");
+    expect(gemini.statusCode, JSON.stringify(gemini.body)).toBe(200);
+    const geminiIds = gemini.body.models.map((model: any) => model.id);
+    expect(geminiIds).toEqual(["gemini-2.5-flash", "gemini-2.5-pro"]);
+    expect(gemini.body.models[0].recommended).toBe(true);
+
+    await saveKey("deepseek", "deepseek-test-key-123456");
+    const deepseek = await request("GET", "/api/auth/me/ai-models?provider=deepseek");
+    expect(deepseek.statusCode, JSON.stringify(deepseek.body)).toBe(200);
+    const deepseekIds = deepseek.body.models.map((model: any) => model.id);
+    expect(deepseekIds).toEqual(["deepseek-chat", "deepseek-reasoner"]);
+  });
+
+  it("wendet globale Modellwahl auf Entitätsanalyse und Tool-Modell auf den Task-Agenten an", async () => {
+    const model = await request("PUT", "/api/auth/me/ai-models", { provider: "gwdg", model: "glm-5.3", toolModel: "qwen3.8-27b" });
+    expect(model.statusCode, JSON.stringify(model.body)).toBe(200);
+    const note = await writeEntry(ownerId, { title: "Notiz", body: "Mira war da." });
+    net.extractions.set(note.path, {
+      mentions: [mention("Mira", "person", 90)],
+    });
+    const snap = await enableAi();
+    expect(snap.summary.sourcesTotal).toBe(1);
+    const analysisCall = net.chatCalls.find((call) => call.url.includes("chat-ai.academiccloud.de"));
+    expect(analysisCall?.body.model).toBe("glm-5.3");
+    expect(snap.entities.map((entity: any) => entity.name)).toContain("Mira");
+
+    net.chatCalls = [];
+    const agent = await request("POST", "/api/agent/chat", { message: "Hallo", timezone: "Europe/Berlin" });
+    expect(agent.statusCode, JSON.stringify(agent.body)).toBe(200);
+    expect(agent.body.model).toBe("qwen3.8-27b");
+    expect(net.chatCalls[0]?.body.model).toBe("qwen3.8-27b");
+    expect(agent.body.provider).toBe("gwdg");
+  });
+
+  it("pausiert bei nicht verfügbarem Modell sichtbar und fällt nicht still zurück", async () => {
+    const model = await request("PUT", "/api/auth/me/ai-models", { provider: "gwdg", model: "glm-5.3-flash" });
+    expect(model.statusCode, JSON.stringify(model.body)).toBe(200);
+    net.catalog = GWDG_CATALOG.filter((row) => row.id !== "glm-5.3-flash");
+    clearModelCatalogCache();
+    const note = await writeEntry(ownerId, { title: "Notiz", body: "Mira war da." });
+    net.extractions.set(note.path, { mentions: [mention("Mira", "person", 90)] });
+
+    const res = await updateSettings({ enabled: true });
+    expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
+    const snap = await snapshot();
+    expect(snap.analysis.state).toBe("paused");
+    expect(snap.analysis.pauseReason).toBe("model");
+    expect(snap.analysis.error).toContain("nicht verfügbar");
+    expect(snap.entities).toEqual([]);
+    expect(net.chatCalls.filter((call) => call.url.includes("/chat/completions"))).toHaveLength(0);
+
+    net.catalog = [...GWDG_CATALOG];
+    clearModelCatalogCache();
+    const cont = await request("POST", "/api/vault/entities/analysis/continue");
+    expect(cont.statusCode, JSON.stringify(cont.body)).toBe(200);
+    await waitForEntityAnalysisIdle(ownerId, 8000);
+    const after = await snapshot();
+    expect(after.analysis.state).toBe("completed");
+    expect(after.entities.map((entity: any) => entity.name)).toContain("Mira");
+    expect(net.chatCalls.find((call) => call.url.includes("/chat/completions"))?.body.model).toBe("glm-5.3-flash");
+  });
+
+  it("pausiert bei Budget-/Rate-Limit und läuft am nächsten Tag automatisch weiter", async () => {
+    const note = await writeEntry(ownerId, { title: "Notiz", body: "Mira war da." });
+    net.extractions.set(note.path, { mentions: [mention("Mira", "person", 90)] });
+    net.budget429 = true;
+    const res = await updateSettings({ enabled: true });
+    expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
+    const paused = await snapshot();
+    expect(paused.analysis.state).toBe("paused");
+    expect(paused.analysis.pauseReason).toBe("budget");
+    expect(paused.analysis.resumeAfter).toBeTruthy();
+    expect(paused.summary.analyzed).toBe(0);
+
+    // Simulierter Tageswechsel: der Scheduler setzt die Budgetpause automatisch fort.
+    const registry = registryFile();
+    registry.analysis.resumeAfter = new Date(Date.now() - 1000).toISOString();
+    writeDerivedFile(ownerId, ENTITY_REGISTRY_PATH, `${JSON.stringify(registry, null, 2)}\n`);
+    net.budget429 = false;
+    await runEntityAiTick();
+    await waitForEntityAnalysisIdle(ownerId, 8000);
+    const done = await snapshot();
+    expect(done.analysis.state).toBe("completed");
+    expect(done.summary.analyzed).toBe(1);
+    expect(done.entities.map((entity: any) => entity.name)).toContain("Mira");
+  });
+
+  it("zählt endgültig fehlgeschlagene Quellen und verarbeitet sie über „Fehlgeschlagene erneut versuchen“", async () => {
+    const note = await writeEntry(ownerId, { title: "Kaputt", body: "Mira war da." });
+    net.extractions.set(note.path, "kein-json");
+    let snap = await enableAi();
+    expect(snap.analysis.state).toBe("completed");
+    expect(snap.summary).toMatchObject({ analyzed: 0, failed: 1, pending: 0 });
+    expect(snap.entities).toEqual([]);
+    const registry = registryFile();
+    expect(registry.sources[note.path]).toMatchObject({ status: "failed" });
+    expect(registry.sources[note.path].error).toContain("mentions");
+    expect(registry.analysis.lastError).toContain("mentions");
+
+    net.extractions.set(note.path, { mentions: [mention("Mira", "person", 86)] });
+    const retry = await request("POST", "/api/vault/entities/analysis/retry-failed");
+    expect(retry.statusCode, JSON.stringify(retry.body)).toBe(200);
+    await waitForEntityAnalysisIdle(ownerId, 8000);
+    snap = await snapshot();
+    expect(snap.analysis.state).toBe("completed");
+    expect(snap.summary).toMatchObject({ analyzed: 1, failed: 0, pending: 0 });
+    expect(snap.entities.map((entity: any) => entity.name)).toEqual(["Mira"]);
+  });
+
+  it("bricht nach der aktuellen Quelle ab und setzt mit „Weiter“ fort", async () => {
+    const entries = [];
+    entries.push(await writeEntry(ownerId, { title: "Eins", body: "Person A." }));
+    entries.push(await writeEntry(ownerId, { title: "Zwei", body: "Person B." }));
+    entries.push(await writeEntry(ownerId, { title: "Drei", body: "Person C." }));
+    const sorted = [...entries].sort((a, b) => a.path.localeCompare(b.path));
+    const labels = ["Person A", "Person B", "Person C"];
+    for (const [index, entry] of sorted.entries()) {
+      net.extractions.set(entry.path, { mentions: [mention(labels[index], "person", 86)] });
+    }
+    let releaseGate: (() => void) | null = null;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    net.chatGates.set(sorted[1].path, gate);
+    const started = await updateSettings({ enabled: true }, false);
+    expect(started.statusCode, JSON.stringify(started.body)).toBe(200);
+    let currentPath: string | null = null;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const snap = await snapshot();
+      currentPath = snap.analysis.currentPath;
+      if (currentPath === sorted[1].path) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(currentPath).toBe(sorted[1].path);
+    const cancel = await request("POST", "/api/vault/entities/analysis/cancel");
+    expect(cancel.statusCode, JSON.stringify(cancel.body)).toBe(200);
+    expect(cancel.body.analysis.cancelRequested || cancel.body.analysis.pauseReason === "cancelled").toBe(true);
+    releaseGate!();
+    await waitForEntityAnalysisIdle(ownerId, 8000);
+    const paused = await snapshot();
+    expect(paused.analysis.state).toBe("paused");
+    expect(paused.analysis.pauseReason).toBe("cancelled");
+    expect(paused.analysis.queueRemaining).toBe(1);
+    expect(paused.summary).toMatchObject({ analyzed: 2, pending: 1, failed: 0 });
+    expect(paused.entities).toHaveLength(2);
+    expect(paused.entities.map((entity: any) => entity.name)).not.toContain(labels[2]);
+
+    const cont = await request("POST", "/api/vault/entities/analysis/continue");
+    expect(cont.statusCode, JSON.stringify(cont.body)).toBe(200);
+    await waitForEntityAnalysisIdle(ownerId, 8000);
+    const done = await snapshot();
+    expect(done.analysis.state).toBe("completed");
+    expect(done.summary).toMatchObject({ analyzed: 3, pending: 0 });
+    expect(done.entities.map((entity: any) => entity.name).sort()).toEqual([...labels].sort());
+  });
+});
+
+describe("KI-Entitätserkennung – Erkennung & Wiki", () => {
+  it("fragt bei „Conny“ vs. „Cornelia Meyer“ nach, führt nach „Ja“ zusammen und kennzeichnet KI-Quellen", async () => {
+    const note = await writeEntry(ownerId, { title: "Cornelia", body: "[[Cornelia Meyer]] ist meine Nachbarin." });
+    const meditation = await writeEntry(ownerId, {
+      kind: "meditation",
+      title: "Spaziergang",
+      body: "Ich war mit Conny spazieren.",
+    });
+    net.extractions.set(note.path, {
+      mentions: [mention("Cornelia Meyer", "person", 100, typeScores({ person: 100 }))],
+    });
+    net.extractions.set(meditation.path, {
+      mentions: [
+        mention("Conny", "person", 90, typeScores({ person: 90, theme: 5, place: 5 }), {
+          entityId: "explicit:person:cornelia-meyer",
+          confidence: 74,
+        }),
+      ],
+    });
+    const snap = await enableAi();
+    expect(snap.questions).toHaveLength(1);
+    const question = snap.questions[0];
+    expect(question).toMatchObject({
+      kind: "merge",
+      surface: "Conny",
+      targetName: "Cornelia Meyer",
+      matchConfidence: 74,
+      confidence: 74,
+    });
+    expect(question.targetEntityId).toBe("explicit:person:cornelia-meyer");
+    expect(question.occurrences[0]).toMatchObject({ rawPath: meditation.path, confidence: 74 });
+    expect(snap.entities.map((entity: any) => entity.name)).toEqual(["Cornelia Meyer"]);
+    expect(snap.entities[0]).toMatchObject({ explicit: true, ai: false, count: 1 });
+    expect(readDerivedFile(ownerId, "wiki/people/conny.md")).toBeNull();
+    expect(readDerivedFile(ownerId, "wiki/people/cornelia-meyer.md")).toContain("Keine KI");
+
+    const answer = await request("POST", `/api/vault/entities/questions/${question.id}/answer`, { action: "merge" });
+    expect(answer.statusCode, JSON.stringify(answer.body)).toBe(200);
+    const merged = answer.body;
+    expect(merged.questions).toHaveLength(0);
+    expect(merged.entities).toHaveLength(1);
+    expect(merged.entities[0]).toMatchObject({
+      type: "person",
+      name: "Cornelia Meyer",
+      explicit: true,
+      ai: true,
+      count: 2,
+      explicitCount: 1,
+      aiCount: 1,
+    });
+    expect(merged.entities[0].aliases).toContain("Conny");
+    expect(merged.entities[0].mentions[0]).toMatchObject({
+      rawPath: meditation.path,
+      surface: "Conny",
+      confidence: 74,
+      provider: "gwdg",
+      model: "qwen3.6-35b-a3b",
+    });
+
+    const pageRaw = readDerivedFile(ownerId, "wiki/people/cornelia-meyer.md") as string;
+    const page = parseVaultMarkdown(pageRaw);
+    expect(page.frontmatter).toMatchObject({
+      topic: "person",
+      source_count: 2,
+      explicit_source_count: 1,
+      ai_source_count: 1,
+      ai_recognized: true,
+    });
+    expect(page.body).toContain("KI-erkannt");
+    expect(page.body).toContain("GWDG");
+    expect(page.body).toContain("qwen3.6-35b-a3b");
+    expect(page.body).toContain("74 %");
+    expect(page.body).toContain("1 explizit, 1 KI");
+    expect(page.body).toContain(meditation.path);
+    expect(page.body).not.toContain("Keine KI");
+    expect(readDerivedFile(ownerId, "wiki/people/index.md")).toContain("(1 explizit, 1 KI)");
+    expect(readDerivedFile(ownerId, "wiki/people/conny.md")).toBeNull();
+  });
+
+  it("wendet Schwellen an: 62 % vager Kandidat, 86 % Auto-Anlage, 30 % verworfen", async () => {
+    const note = await writeEntry(ownerId, { title: "Namen", body: "Conny, Mira und Zitronenfalter." });
+    net.extractions.set(note.path, {
+      mentions: [
+        mention("Conny", "person", 62, typeScores({ person: 62, theme: 8, place: 5, organization: 4 })),
+        mention("Mira", "person", 86),
+        mention("Zitronenfalter", "person", 30),
+      ],
+    });
+    let snap = await enableAi();
+    expect(snap.entities.map((entity: any) => entity.name)).toEqual(["Mira"]);
+    expect(snap.entities[0]).toMatchObject({ type: "person", origin: "ai", ai: true, explicit: false });
+    expect(snap.questions).toHaveLength(1);
+    expect(snap.questions[0]).toMatchObject({ kind: "vague", surface: "Conny", type: "person", confidence: 62 });
+    expect(snap.questions.some((question: any) => question.surface === "Zitronenfalter")).toBe(false);
+    expect(snap.summary).toMatchObject({ vagueCandidates: 1, openQuestions: 1 });
+    expect(readDerivedFile(ownerId, "wiki/people/mira.md")).toContain("KI-erkannt");
+    expect(readDerivedFile(ownerId, "wiki/people/conny.md")).toBeNull();
+
+    const accepted = await request("POST", `/api/vault/entities/questions/${snap.questions[0].id}/answer`, { action: "accept" });
+    expect(accepted.statusCode, JSON.stringify(accepted.body)).toBe(200);
+    snap = accepted.body;
+    expect(snap.questions).toHaveLength(0);
+    expect(snap.entities.map((entity: any) => entity.name).sort()).toEqual(["Conny", "Mira"]);
+    expect(snap.entities.find((entity: any) => entity.name === "Conny")).toMatchObject({ type: "person", ai: true });
+    expect(readDerivedFile(ownerId, "wiki/people/conny.md")).toContain("KI-erkannt");
+  });
+
+  it("stellt Typfragen mit Verteilung und legt klare Organisationen automatisch an", async () => {
+    const note = await writeEntry(ownerId, { title: "Firmen", body: "Apple und SAP." });
+    net.extractions.set(note.path, {
+      mentions: [
+        mention("Apple", "organization", 61, typeScores({ organization: 61, theme: 22, place: 5, person: 12 })),
+        mention("SAP", "organization", 88, typeScores({ organization: 88, theme: 6, place: 3, person: 3 })),
+      ],
+    });
+    let snap = await enableAi();
+    expect(snap.questions).toHaveLength(1);
+    expect(snap.questions[0]).toMatchObject({ kind: "type", surface: "Apple", type: "organization", confidence: 61 });
+    expect(snap.questions[0].typeScores).toMatchObject({ organization: 61, theme: 22, place: 5, person: 12 });
+    expect(snap.entities.map((entity: any) => entity.name)).toEqual(["SAP"]);
+    expect(snap.entities[0]).toMatchObject({ type: "organization", origin: "ai" });
+    expect(readDerivedFile(ownerId, "wiki/organizations/sap.md")).toContain("KI-erkannt");
+    expect(readDerivedFile(ownerId, "wiki/themes/apple.md")).toBeNull();
+
+    const answered = await request("POST", `/api/vault/entities/questions/${snap.questions[0].id}/answer`, {
+      action: "type",
+      type: "organization",
+    });
+    expect(answered.statusCode, JSON.stringify(answered.body)).toBe(200);
+    snap = answered.body;
+    expect(snap.questions).toHaveLength(0);
+    expect(snap.entities.find((entity: any) => entity.name === "Apple")).toMatchObject({ type: "organization", origin: "ai" });
+    expect(readDerivedFile(ownerId, "wiki/organizations/apple.md")).toContain("KI-erkannt");
+    expect(readDerivedFile(ownerId, "wiki/organizations/index.md")).toContain("Apple");
+    expect(readDerivedFile(ownerId, "wiki/index.md")).toContain("Organisationen");
+  });
+
+  it("führt zwei unterschiedliche explizite Marker niemals automatisch zusammen – nur Rückfrage, Trennung wird gemerkt", async () => {
+    const note = await writeEntry(ownerId, {
+      title: "Zwei Marker",
+      body: "[[Conny]] und [[Cornelia]] waren da.",
+    });
+    net.extractions.set(note.path, {
+      mentions: [
+        mention("Conny", "person", 100, typeScores({ person: 100 }), {
+          entityId: "explicit:person:cornelia",
+          confidence: 92,
+        }),
+        mention("Cornelia", "person", 100, typeScores({ person: 100 })),
+      ],
+    });
+    let snap = await enableAi();
+    expect(snap.questions).toHaveLength(1);
+    expect(snap.questions[0]).toMatchObject({
+      kind: "merge",
+      surface: "Conny",
+      targetName: "Cornelia",
+      confidence: 92,
+    });
+    expect(snap.entities.map((entity: any) => entity.name).sort()).toEqual(["Conny", "Cornelia"]);
+    expect(snap.entities.every((entity: any) => entity.explicit && !entity.ai)).toBe(true);
+    expect(readDerivedFile(ownerId, "wiki/people/conny.md")).not.toBeNull();
+    expect(readDerivedFile(ownerId, "wiki/people/cornelia.md")).not.toBeNull();
+
+    const separated = await request("POST", `/api/vault/entities/questions/${snap.questions[0].id}/answer`, { action: "separate" });
+    expect(separated.statusCode, JSON.stringify(separated.body)).toBe(200);
+    snap = separated.body;
+    expect(snap.questions).toHaveLength(0);
+    expect(snap.entities.map((entity: any) => entity.name).sort()).toEqual(["Conny", "Cornelia"]);
+    const registry = registryFile();
+    expect(registry.separations.some((entry: any) => entry.surfaceNormalized === "conny" && entry.targetNormalized === "cornelia")).toBe(true);
+
+    // „Alles neu analysieren“ fragt nicht erneut; die Trennung bleibt wirksam.
+    const reanalyze = await request("POST", "/api/vault/entities/analysis/reanalyze");
+    expect(reanalyze.statusCode, JSON.stringify(reanalyze.body)).toBe(200);
+    await waitForEntityAnalysisIdle(ownerId, 8000);
+    const after = await snapshot();
+    expect(after.questions).toHaveLength(0);
+    expect(after.entities.map((entity: any) => entity.name).sort()).toEqual(["Conny", "Cornelia"]);
+  });
+
+  it("verknüpft ein freies Thema mit einem expliziten #Thema und weist die Quellenaufschlüsselung aus", async () => {
+    const explicit = await writeEntry(ownerId, { title: "Marker", body: "Wir arbeiten an #Teamarbeit." });
+    const free = await writeEntry(ownerId, { title: "Freitext", body: "Heute war Teamarbeit schwierig." });
+    net.extractions.set(explicit.path, {
+      mentions: [mention("Teamarbeit", "theme", 100, typeScores({ theme: 100 }))],
+    });
+    net.extractions.set(free.path, {
+      mentions: [mention("Teamarbeit", "theme", 86, typeScores({ theme: 86, person: 4, organization: 5, place: 5 }))],
+    });
+    const snap = await enableAi();
+    expect(snap.questions).toHaveLength(0);
+    expect(snap.entities).toHaveLength(1);
+    expect(snap.entities[0]).toMatchObject({
+      type: "theme",
+      name: "Teamarbeit",
+      explicit: true,
+      ai: true,
+      count: 2,
+      explicitCount: 1,
+      aiCount: 1,
+    });
+    const page = parseVaultMarkdown(readDerivedFile(ownerId, "wiki/themes/teamarbeit.md") as string);
+    expect(page.frontmatter).toMatchObject({ source_count: 2, explicit_source_count: 1, ai_source_count: 1, ai_recognized: true });
+    expect(page.body).toContain("1 explizit, 1 KI");
+    expect(page.body).toContain("KI-erkannt");
+    expect(page.body).toContain(free.path);
+    expect(page.body).toContain(explicit.path);
+  });
+
+  it("wendet geänderte Schwellen nur auf künftige Analysen an und lässt offene Karten unverändert", async () => {
+    const first = await writeEntry(ownerId, { title: "Erste", body: "Conny war da." });
+    net.extractions.set(first.path, {
+      mentions: [mention("Conny", "person", 62, typeScores({ person: 62, theme: 8, place: 5, organization: 4 }))],
+    });
+    let snap = await enableAi();
+    expect(snap.questions).toHaveLength(1);
+    expect(snap.questions[0]).toMatchObject({ surface: "Conny", confidence: 62, kind: "vague" });
+
+    const changed = await updateSettings({ autoThreshold: 70, questionThreshold: 50 });
+    expect(changed.statusCode, JSON.stringify(changed.body)).toBe(200);
+    snap = await snapshot();
+    expect(snap.questions).toHaveLength(1);
+    expect(snap.questions[0]).toMatchObject({ surface: "Conny", confidence: 62, kind: "vague" });
+
+    const second = await writeEntry(ownerId, { title: "Zweite", body: "Jana und Timo." });
+    net.extractions.set(second.path, {
+      mentions: [
+        mention("Jana", "person", 45, typeScores({ person: 45, theme: 5, place: 5, organization: 5 })),
+        mention("Timo", "person", 72, typeScores({ person: 72, theme: 8, place: 5, organization: 5 })),
+      ],
+    });
+    await runEntityAiTick();
+    await waitForEntityAnalysisIdle(ownerId, 8000);
+    snap = await snapshot();
+    expect(snap.entities.map((entity: any) => entity.name)).toEqual(["Timo"]);
+    expect(snap.questions.map((question: any) => question.surface)).toEqual(["Conny"]);
+    expect(snap.questions.some((question: any) => question.surface === "Jana")).toBe(false);
+
+    const invalid = await updateSettings({ autoThreshold: 40, questionThreshold: 40 }, false);
+    expect(invalid.statusCode).toBe(400);
+    expect(invalid.body.error.code).toBe("ENTITY_THRESHOLD_INVALID");
+  });
+
+  it("zeigt manuell angelegte Entitäten, unterstützt Merge/Umbenennen/Typ/Trennen/Ignorieren/Entfernen", async () => {
+    const conny = await request("POST", "/api/vault/entities/manual", { name: "Conny", type: "person", aliases: ["Con"] });
+    expect(conny.statusCode, JSON.stringify(conny.body)).toBe(201);
+    const cornelia = await request("POST", "/api/vault/entities/manual", {
+      name: "Cornelia",
+      type: "person",
+      aliases: ["Corni"],
+    });
+    expect(cornelia.statusCode, JSON.stringify(cornelia.body)).toBe(201);
+    const connyEntity = conny.body.entities.find((entity: any) => entity.name === "Conny");
+    const corneliaEntity = cornelia.body.entities.find((entity: any) => entity.name === "Cornelia");
+    expect(connyEntity).toMatchObject({ origin: "manual", ai: false, explicit: false });
+    expect(readDerivedFile(ownerId, "wiki/people/conny.md")).toContain("manuell");
+
+    const merged = await request("POST", `/api/vault/entities/${corneliaEntity.id}/merge`, {
+      sourceIds: [connyEntity.id],
+      name: "Cornelia Meyer",
+    });
+    expect(merged.statusCode, JSON.stringify(merged.body)).toBe(200);
+    expect(merged.body.entities).toHaveLength(1);
+    expect(merged.body.entities[0]).toMatchObject({ name: "Cornelia Meyer", origin: "manual" });
+    expect(merged.body.entities[0].aliases).toEqual(expect.arrayContaining(["Conny", "Corni", "Cornelia"]));
+    expect(readDerivedFile(ownerId, "wiki/people/cornelia-meyer.md")).toContain("manuell");
+    expect(readDerivedFile(ownerId, "wiki/people/conny.md")).toBeNull();
+
+    const canonicalId = merged.body.entities[0].id;
+    const split = await request("POST", `/api/vault/entities/${canonicalId}/split`, { label: "Conny" });
+    expect(split.statusCode, JSON.stringify(split.body)).toBe(200);
+    const splitEntity = split.body.entities.find((entity: any) => entity.name === "Conny");
+    expect(splitEntity).toBeTruthy();
+    expect(readDerivedFile(ownerId, "wiki/people/conny.md")).not.toBeNull();
+
+    const typeChange = await request("POST", `/api/vault/entities/${splitEntity.id}/type`, { type: "organization" });
+    expect(typeChange.statusCode, JSON.stringify(typeChange.body)).toBe(200);
+    expect(typeChange.body.entities.find((entity: any) => entity.name === "Conny")).toMatchObject({ type: "organization" });
+    const renamed = await request("POST", `/api/vault/entities/${splitEntity.id}/rename`, { name: "Conny B." });
+    expect(renamed.statusCode, JSON.stringify(renamed.body)).toBe(200);
+    expect(renamed.body.entities.find((entity: any) => entity.name === "Conny B.")).toBeTruthy();
+    expect(readDerivedFile(ownerId, "wiki/organizations/conny-b.md")).toContain("Conny");
+
+    const ignored = await request("POST", `/api/vault/entities/${splitEntity.id}/ignore`);
+    expect(ignored.statusCode, JSON.stringify(ignored.body)).toBe(200);
+    expect(ignored.body.entities.some((entity: any) => entity.name === "Conny B.")).toBe(false);
+    expect(ignored.body.ignored).toHaveLength(1);
+    expect(readDerivedFile(ownerId, "wiki/organizations/conny-b.md")).toBeNull();
+    const unignored = await request("DELETE", `/api/vault/entities/ignored/${ignored.body.ignored[0].id}`);
+    expect(unignored.statusCode, JSON.stringify(unignored.body)).toBe(200);
+    expect(unignored.body.entities.some((entity: any) => entity.name === "Conny B.")).toBe(true);
+
+    const removed = await request("DELETE", `/api/vault/entities/${splitEntity.id}`);
+    expect(removed.statusCode, JSON.stringify(removed.body)).toBe(200);
+    expect(removed.body.entities.some((entity: any) => entity.name === "Conny B.")).toBe(false);
+    expect(readDerivedFile(ownerId, "wiki/organizations/conny-b.md")).toBeNull();
+  });
+
+  it("schützt explizite Entitäten vor Entfernen/Typänderung und erlaubt Ignorieren mit Wiederherstellung", async () => {
+    const note = await writeEntry(ownerId, { title: "Marker", body: "[[Anna Meyer]] ist da." });
+    net.extractions.set(note.path, { mentions: [mention("Anna Meyer", "person", 100, typeScores({ person: 100 }))] });
+    await enableAi();
+    const snap = await snapshot();
+    const anna = snap.entities.find((entity: any) => entity.name === "Anna Meyer");
+    expect(anna).toBeTruthy();
+
+    const remove = await request("DELETE", `/api/vault/entities/${anna.id}`);
+    expect(remove.statusCode).toBe(409);
+    expect(remove.body.error.code).toBe("ENTITY_EXPLICIT_IMMUTABLE");
+    const type = await request("POST", `/api/vault/entities/${anna.id}/type`, { type: "organization" });
+    expect(type.statusCode).toBe(400);
+    expect(type.body.error.code).toBe("ENTITY_TYPE_FIXED");
+
+    const ignored = await request("POST", `/api/vault/entities/${anna.id}/ignore`);
+    expect(ignored.statusCode, JSON.stringify(ignored.body)).toBe(200);
+    expect(ignored.body.entities).toEqual([]);
+    expect(readDerivedFile(ownerId, "wiki/people/anna-meyer.md")).toBeNull();
+    const unignored = await request("DELETE", `/api/vault/entities/ignored/${ignored.body.ignored[0].id}`);
+    expect(unignored.statusCode, JSON.stringify(unignored.body)).toBe(200);
+    expect(unignored.body.entities.map((entity: any) => entity.name)).toContain("Anna Meyer");
+    expect(readDerivedFile(ownerId, "wiki/people/anna-meyer.md")).not.toBeNull();
+  });
+});
+
+describe("KI-Entitätserkennung – Datenschutz, Automatik & Neu-Analyse", () => {
+  it("analysiert local_only-Transkripte nur mit Opt-in und blendet KI-Daten danach wieder aus", async () => {
+    const note = await writeEntry(ownerId, { title: "Normal", body: "Mira war da." });
+    const recordingId = uuid();
+    getDb()
+      .insert(recordings)
+      .values({
+        id: recordingId,
+        userId: ownerId,
+        ownerType: "note",
+        ownerId: note.id,
+        ordinal: 0,
+        filename: `${recordingId}.ogg`,
+        mimeType: "audio/ogg;codecs=opus",
+        startedAt: new Date("2026-12-01T12:00:00.000Z"),
+        createdAt: new Date("2026-12-01T12:00:00.000Z"),
+        privacy: "local_only",
+      })
+      .run();
+    const transcript = await writeEntry(ownerId, {
+      kind: "transcript",
+      title: "Geheimes Gespräch",
+      body: "Ich habe mit Frau Geheim gesprochen.",
+      recordingId,
+    });
+    net.extractions.set(note.path, { mentions: [mention("Mira", "person", 86)] });
+    net.extractions.set(transcript.path, { mentions: [mention("Frau Geheim", "person", 88)] });
+
+    let snap = await enableAi();
+    expect(snap.summary).toMatchObject({ sourcesTotal: 1, analyzed: 1, localOnlyExcluded: 1 });
+    expect(snap.entities.map((entity: any) => entity.name)).toEqual(["Mira"]);
+    expect(snap.questions).toEqual([]);
+    expect(net.chatCalls.some((call) => JSON.stringify(call.body).includes(transcript.path))).toBe(false);
+
+    // Externer Anbieter ist ohne ausdrückliche Freischaltung gesperrt.
+    const locked = await updateSettings({ analysisProvider: "gemini" }, false);
+    expect(locked.statusCode).toBe(400);
+    expect(locked.body.error.code).toBe("ENTITY_PROVIDER_LOCKED");
+
+    const withLocal = await updateSettings({ includeLocalOnly: true });
+    expect(withLocal.statusCode, JSON.stringify(withLocal.body)).toBe(200);
+    snap = await snapshot();
+    expect(snap.summary).toMatchObject({ sourcesTotal: 2, analyzed: 2 });
+    expect(snap.entities.map((entity: any) => entity.name).sort()).toEqual(["Frau Geheim", "Mira"]);
+    expect(readDerivedFile(ownerId, "wiki/people/frau-geheim.md")).toContain("KI-erkannt");
+
+    const withoutLocal = await updateSettings({ includeLocalOnly: false });
+    expect(withoutLocal.statusCode, JSON.stringify(withoutLocal.body)).toBe(200);
+    snap = await snapshot();
+    expect(snap.summary).toMatchObject({ sourcesTotal: 1, localOnlyExcluded: 1 });
+    expect(snap.entities.map((entity: any) => entity.name)).toEqual(["Mira"]);
+    expect(snap.questions).toEqual([]);
+    expect(readDerivedFile(ownerId, "wiki/people/frau-geheim.md")).toBeNull();
+    // Registry bewahrt die Daten für eine spätere Wiederfreigabe.
+    const registry = registryFile();
+    expect(registry.entities.some((entity: any) => entity.name === "Frau Geheim")).toBe(true);
+  });
+
+  it("erkennt neue Quellen automatisch im Scheduler-Tick und respektiert externe Anbieter-Freigabe", async () => {
+    await enableAi();
+    await saveKey("gemini", "gemini-entity-test-key-123456");
+    const unlock = await updateSettings(
+      { externalProviders: ["gemini"], analysisProvider: "gemini", includeLocalOnly: false },
+      false
+    );
+    expect(unlock.statusCode, JSON.stringify(unlock.body)).toBe(200);
+    expect(unlock.body.settings).toMatchObject({ analysisProvider: "gemini", externalProviders: ["gemini"] });
+    await waitForEntityAnalysisIdle(ownerId, 8000);
+
+    // Neuer Raw-Eintrag nach Aktivierung: der Scheduler-Tick findet ihn.
+    const note = await writeEntry(ownerId, { title: "Neu", body: "Mira war da." });
+    net.extractions.set(note.path, { mentions: [mention("Mira", "person", 86)] });
+    await runEntityAiTick();
+    await waitForEntityAnalysisIdle(ownerId, 8000);
+    const snap = await snapshot();
+    expect(snap.analysis.state).toBe("completed");
+    expect(snap.entities.map((entity: any) => entity.name)).toContain("Mira");
+    expect(snap.entities[0].mentions[0]).toMatchObject({ provider: "gemini", model: "gemini-2.5-flash" });
+    expect(net.chatCalls.some((call) => call.url.includes("generativelanguage.googleapis.com"))).toBe(true);
+
+    // Wird der gewählte externe Anbieter wieder gesperrt, fällt die Auswahl
+    // sichtbar auf GWDG zurück und eine laufende Analyse pausiert.
+    const fallback = await updateSettings({ externalProviders: [] }, false);
+    expect(fallback.statusCode, JSON.stringify(fallback.body)).toBe(200);
+    expect(fallback.body.settings.analysisProvider).toBe("gwdg");
+    expect(fallback.body.effectiveProvider).toBe("gwdg");
+  });
+
+  it("bewahrt bei „Alles neu analysieren“ Umbenennungen, Ignorierungen und Entitäten und nutzt das neue Modell", async () => {
+    const note = await writeEntry(ownerId, { title: "Mira", body: "Mira war da." });
+    net.extractions.set(note.path, { mentions: [mention("Mira", "person", 86)] });
+    let snap = await enableAi();
+    const mira = snap.entities.find((entity: any) => entity.name === "Mira");
+    expect(mira).toBeTruthy();
+    const renamed = await request("POST", `/api/vault/entities/${mira.id}/rename`, { name: "Mira S." });
+    expect(renamed.statusCode, JSON.stringify(renamed.body)).toBe(200);
+    snap = renamed.body;
+    expect(snap.entities.map((entity: any) => entity.name)).toEqual(["Mira S."]);
+
+    const chosen = await request("PUT", "/api/auth/me/ai-models", { provider: "gwdg", model: "glm-5.3-flash" });
+    expect(chosen.statusCode, JSON.stringify(chosen.body)).toBe(200);
+    const callsBeforeSwitch = net.chatCalls.length;
+    await runEntityAiTick();
+    await waitForEntityAnalysisIdle(ownerId, 8000);
+    expect(net.chatCalls.length).toBe(callsBeforeSwitch);
+    expect(registryFile().sources[note.path]).toMatchObject({ model: "qwen3.6-35b-a3b" });
+    const reanalyze = await request("POST", "/api/vault/entities/analysis/reanalyze");
+    expect(reanalyze.statusCode, JSON.stringify(reanalyze.body)).toBe(200);
+    await waitForEntityAnalysisIdle(ownerId, 8000);
+    snap = await snapshot();
+    expect(snap.analysis.state).toBe("completed");
+    expect(snap.entities).toHaveLength(1);
+    expect(snap.entities[0]).toMatchObject({ name: "Mira S.", origin: "ai" });
+    expect(snap.entities[0].aliases).toContain("Mira");
+    expect(snap.entities[0].mentions[0]).toMatchObject({
+      surface: "Mira",
+      provider: "gwdg",
+      model: "glm-5.3-flash",
+      confidence: 86,
+    });
+    const registry = registryFile();
+    expect(registry.sources[note.path]).toMatchObject({ status: "done", model: "glm-5.3-flash", reanalysis: true });
+    expect(readDerivedFile(ownerId, "wiki/people/mira-s.md")).toContain("KI-erkannt");
+  });
+});

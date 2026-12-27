@@ -20,6 +20,10 @@ function hashPassword(password: string, salt: string): Promise<string> {
 
 /** Baut die Phase-4-Audio-Erweiterungen (0026) zurück, ohne Textmigration anzufassen. */
 function rollbackAudioStorageV24(): void {
+  // 0029 (Entitäts-KI/Modellwahl) liegt oberhalb der Audio-Migrationen und wird mit zurückgebaut.
+  getRawDb().run("DROP TABLE IF EXISTS user_entity_ai_settings");
+  getRawDb().run("DROP TABLE IF EXISTS user_ai_model_settings");
+  getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1795000000000]);
   // 0028 (Task-Agent) liegt oberhalb der Audio-Migrationen und wird mit zurückgebaut.
   getRawDb().run("DROP TABLE IF EXISTS agent_proposal_actions");
   getRawDb().run("DROP TABLE IF EXISTS agent_proposals");
@@ -348,6 +352,9 @@ describe("Migration – runMigration", () => {
     getRawDb().run("DROP TABLE user_audio_settings");
     getRawDb().run("DROP TABLE agent_proposal_actions");
     getRawDb().run("DROP TABLE agent_proposals");
+    getRawDb().run("DROP TABLE user_entity_ai_settings");
+    getRawDb().run("DROP TABLE user_ai_model_settings");
+    getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1795000000000]);
     getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1794900000000]);
     getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1794800000000]);
     getRawDb().run("UPDATE app_meta SET value = '24' WHERE key = 'schema_version'");
@@ -401,6 +408,9 @@ describe("Migration – runMigration", () => {
 
     getRawDb().run("DROP TABLE agent_proposal_actions");
     getRawDb().run("DROP TABLE agent_proposals");
+    getRawDb().run("DROP TABLE user_entity_ai_settings");
+    getRawDb().run("DROP TABLE user_ai_model_settings");
+    getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1795000000000]);
     getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1794900000000]);
     getRawDb().run("UPDATE app_meta SET value = '25' WHERE key = 'schema_version'");
 
@@ -427,6 +437,64 @@ describe("Migration – runMigration", () => {
     );
     const actionCount = getRawDb().exec("SELECT COUNT(*) FROM agent_proposal_actions WHERE proposal_id = ?", [proposalId])[0].values[0][0];
     expect(actionCount).toBe(1);
+    expect(getDbState(db, getRawDb()).state).toBe("UP_TO_DATE");
+    closeDb();
+  });
+
+  it("0029: legt Modellwahl- und Entitäts-KI-Einstellungen mit sicheren Defaults an", async () => {
+    await initDb();
+    const db = getDb();
+    migrate(db, { migrationsFolder: "./src/db/migrations" });
+
+    const uid = uuid();
+    const now = new Date();
+    db.insert(users).values({
+      id: uid,
+      username: "entity_settings_legacy",
+      email: "entity-settings-legacy@test.com",
+      passwordHash: "salt:hash",
+      displayName: "Entity Settings Legacy",
+      createdAt: now,
+    }).run();
+
+    getRawDb().run("DROP TABLE user_entity_ai_settings");
+    getRawDb().run("DROP TABLE user_ai_model_settings");
+    getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1795000000000]);
+    getRawDb().run("UPDATE app_meta SET value = '26' WHERE key = 'schema_version'");
+
+    runMigration();
+
+    const tables = getRawDb()
+      .exec(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('user_ai_model_settings', 'user_entity_ai_settings') ORDER BY name"
+      )[0]
+      .values.map((row) => row[0] as string);
+    expect(tables).toEqual(["user_ai_model_settings", "user_entity_ai_settings"]);
+    const preserved = getRawDb().exec("SELECT COUNT(*) FROM users WHERE id = ?", [uid])[0].values[0][0];
+    expect(preserved).toBe(1);
+
+    // Modellwahl: ein Eintrag pro Nutzer+Anbieter, Modell/Tool-Modell optional.
+    getRawDb().run(
+      "INSERT INTO user_ai_model_settings (user_id, provider, model, tool_model, updated_at) VALUES (?, ?, ?, ?, ?)",
+      [uid, "gwdg", "glm-5.3", "qwen3.6-35b-a3b", now.getTime()]
+    );
+    const modelRow = getRawDb()
+      .exec("SELECT provider, model, tool_model FROM user_ai_model_settings WHERE user_id = ?", [uid])[0]
+      .values[0];
+    expect(modelRow).toEqual(["gwdg", "glm-5.3", "qwen3.6-35b-a3b"]);
+
+    // Entitäts-KI: opt-in aus, GWDG, Schwellen 80/40, local_only-Opt-in aus.
+    getRawDb().run(
+      "INSERT INTO user_entity_ai_settings (user_id, updated_at) VALUES (?, ?)",
+      [uid, now.getTime()]
+    );
+    const entityRow = getRawDb()
+      .exec(
+        "SELECT enabled, analysis_provider, auto_threshold, question_threshold, include_local_only, external_providers_json FROM user_entity_ai_settings WHERE user_id = ?",
+        [uid]
+      )[0]
+      .values[0];
+    expect(entityRow).toEqual([0, "gwdg", 80, 40, 0, "[]"]);
     expect(getDbState(db, getRawDb()).state).toBe("UP_TO_DATE");
     closeDb();
   });

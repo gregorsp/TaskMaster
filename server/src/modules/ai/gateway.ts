@@ -15,11 +15,26 @@ export const DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 
 const CATALOG_TTL_MS = 5 * 60 * 1000;
 const catalogCache = new Map<string, { rows: GwdgModelRow[]; expiresAt: number }>();
+const geminiCatalogCache = new Map<string, { rows: GeminiModelRow[]; expiresAt: number }>();
+const deepseekCatalogCache = new Map<string, { rows: GwdgModelRow[]; expiresAt: number }>();
+
+export interface GeminiModelRow {
+  name?: string;
+  displayName?: string;
+  supportedGenerationMethods?: string[];
+  [key: string]: unknown;
+}
 
 export type AcquirePermit = () => Promise<void>;
 
 export function clearGwdgCatalogCache(): void {
   catalogCache.clear();
+}
+
+export function clearModelCatalogCache(): void {
+  catalogCache.clear();
+  geminiCatalogCache.clear();
+  deepseekCatalogCache.clear();
 }
 
 function catalogKey(apiKey: string): string {
@@ -306,10 +321,14 @@ function parseOpenAiResponse(provider: AiProvider, payload: unknown): AiChatResu
  * Ruft die GWDG-Modellliste ab. Der Katalog wird pro Schlüssel (gehasht) kurz
  * gecacht; die Allowlist-Prüfung passiert unabhängig davon bei der Auswahl.
  */
-export async function fetchGwdgCatalog(apiKey: string, acquire: AcquirePermit): Promise<GwdgModelRow[]> {
+export async function fetchGwdgCatalog(
+  apiKey: string,
+  acquire: AcquirePermit,
+  options: { refresh?: boolean } = {}
+): Promise<GwdgModelRow[]> {
   const cacheKey = catalogKey(apiKey);
   const cached = catalogCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) return cached.rows;
+  if (!options.refresh && cached && cached.expiresAt > Date.now()) return cached.rows;
 
   const payload = await providerFetch(
     "gwdg",
@@ -320,6 +339,104 @@ export async function fetchGwdgCatalog(apiKey: string, acquire: AcquirePermit): 
   );
   const rows = parseGwdgCatalog(payload);
   catalogCache.set(cacheKey, { rows, expiresAt: Date.now() + CATALOG_TTL_MS });
+  return rows;
+}
+
+/**
+ * Ruft die native Gemini-Modellliste ab (`GET /v1beta/models`). Es werden
+ * Seiten bis `nextPageToken` gefolgt (höchstens 5), damit alle angebotenen
+ * Modelle zur Auswahl stehen.
+ */
+export async function fetchGeminiModels(
+  apiKey: string,
+  acquire: AcquirePermit,
+  options: { refresh?: boolean } = {}
+): Promise<GeminiModelRow[]> {
+  const cacheKey = catalogKey(apiKey);
+  const cached = geminiCatalogCache.get(cacheKey);
+  if (!options.refresh && cached && cached.expiresAt > Date.now()) return cached.rows;
+
+  const rows: GeminiModelRow[] = [];
+  let pageToken: string | undefined;
+  for (let page = 0; page < 5; page += 1) {
+    const query = new URLSearchParams({ pageSize: "1000" });
+    if (pageToken) query.set("pageToken", pageToken);
+    const payload = await providerFetch(
+      "gemini",
+      `${GEMINI_BASE_URL}/models?${query.toString()}`,
+      { method: "GET", headers: { "x-goog-api-key": apiKey, Accept: "application/json" } },
+      acquire,
+      { catalog: true }
+    );
+    if (!payload || typeof payload !== "object") {
+      throw new AiFailure({
+        code: "AI_CATALOG_INVALID",
+        httpStatus: 502,
+        retryable: true,
+        provider: "gemini",
+        message: "Die Gemini-Modellliste hat ein unerwartetes Format.",
+      });
+    }
+    const record = payload as { models?: unknown; nextPageToken?: unknown };
+    if (!Array.isArray(record.models)) {
+      throw new AiFailure({
+        code: "AI_CATALOG_INVALID",
+        httpStatus: 502,
+        retryable: true,
+        provider: "gemini",
+        message: "Die Gemini-Modellliste hat ein unerwartetes Format.",
+      });
+    }
+    for (const item of record.models) {
+      if (item && typeof item === "object") rows.push(item as GeminiModelRow);
+    }
+    pageToken = typeof record.nextPageToken === "string" && record.nextPageToken ? record.nextPageToken : undefined;
+    if (!pageToken) break;
+  }
+  geminiCatalogCache.set(cacheKey, { rows, expiresAt: Date.now() + CATALOG_TTL_MS });
+  return rows;
+}
+
+/** Ruft die OpenAI-kompatible DeepSeek-Modellliste ab (`GET /models`). */
+export async function fetchDeepSeekModels(
+  apiKey: string,
+  acquire: AcquirePermit,
+  options: { refresh?: boolean } = {}
+): Promise<GwdgModelRow[]> {
+  const cacheKey = catalogKey(apiKey);
+  const cached = deepseekCatalogCache.get(cacheKey);
+  if (!options.refresh && cached && cached.expiresAt > Date.now()) return cached.rows;
+
+  const payload = await providerFetch(
+    "deepseek",
+    `${DEEPSEEK_BASE_URL}/models`,
+    { method: "GET", headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" } },
+    acquire,
+    { catalog: true }
+  );
+  if (!payload || typeof payload !== "object") {
+    throw new AiFailure({
+      code: "AI_CATALOG_INVALID",
+      httpStatus: 502,
+      retryable: true,
+      provider: "deepseek",
+      message: "Die DeepSeek-Modellliste hat ein unerwartetes Format.",
+    });
+  }
+  const record = payload as { data?: unknown };
+  if (!Array.isArray(record.data)) {
+    throw new AiFailure({
+      code: "AI_CATALOG_INVALID",
+      httpStatus: 502,
+      retryable: true,
+      provider: "deepseek",
+      message: "Die DeepSeek-Modellliste hat ein unerwartetes Format.",
+    });
+  }
+  const rows = record.data.filter(
+    (row): row is GwdgModelRow => Boolean(row) && typeof (row as GwdgModelRow).id === "string"
+  );
+  deepseekCatalogCache.set(cacheKey, { rows, expiresAt: Date.now() + CATALOG_TTL_MS });
   return rows;
 }
 

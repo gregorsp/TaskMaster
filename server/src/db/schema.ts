@@ -638,3 +638,40 @@ export const agentProposalActions = sqliteTable(
   },
   (table) => [index("idx_agent_proposal_actions_proposal").on(table.proposalId, table.position)]
 );
+
+/**
+ * Globale Modellwahl je Anbieter (Phase 8). `model` gilt für alle Textfunktionen
+ * inklusive der KI-Entitätserkennung; `toolModel` nur für den Task-Agent.
+ * NULL bedeutet: Empfehlung/Default des Anbieters verwenden.
+ */
+export const userAiModelSettings = sqliteTable(
+  "user_ai_model_settings",
+  {
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    provider: text("provider").notNull(),
+    model: text("model"),
+    toolModel: text("tool_model"),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.userId, table.provider] })]
+);
+
+/**
+ * Einstellungen der opt-in KI-Entitätserkennung. Die eigentliche Registry
+ * (Entitäten, Aliase, Fragen, Ignorierliste, Analysezustand) liegt als JSON im
+ * Vault des Nutzers, nicht in der Haupt-DB.
+ */
+export const userEntityAiSettings = sqliteTable("user_entity_ai_settings", {
+  userId: text("user_id")
+    .primaryKey()
+    .references(() => users.id, { onDelete: "cascade" }),
+  enabled: integer("enabled").notNull().default(0),
+  analysisProvider: text("analysis_provider").notNull().default("gwdg"),
+  autoThreshold: integer("auto_threshold").notNull().default(80),
+  questionThreshold: integer("question_threshold").notNull().default(40),
+  includeLocalOnly: integer("include_local_only").notNull().default(0),
+  externalProvidersJson: text("external_providers_json").notNull().default("[]"),
+  updatedAt: integer("updated_at").notNull(),
+});

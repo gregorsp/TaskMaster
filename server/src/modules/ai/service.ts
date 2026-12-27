@@ -1,4 +1,5 @@
 import { resolveAiProvider } from "./keyStore.js";
+import { resolveModelForRequest } from "./models.js";
 import { submitAiRequest } from "./queue.js";
 import { AiFailure, type AiChatRequest, type AiChatResult } from "./types.js";
 
@@ -34,9 +35,20 @@ export async function completeForUser(userId: string, request: AiChatRequest): P
   }
 
   const provider = resolveAiProvider(userId, request.provider ?? null);
+  const resolvedModel = resolveModelForRequest(
+    userId,
+    provider,
+    request.purpose,
+    Boolean(request.tools?.length)
+  );
   return submitAiRequest({
     userId,
     provider,
-    request: { ...request, maxTokens, provider },
+    request: {
+      ...request,
+      maxTokens,
+      provider,
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+    },
   });
 }

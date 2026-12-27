@@ -33,7 +33,9 @@ import {
   transcriptSegments,
   transcriptionJobs,
   userAiKeys,
+  userAiModelSettings,
   userAudioSettings,
+  userEntityAiSettings,
   users,
 } from "../src/db/schema.js";
 import { resetLoginThrottle } from "../src/lib/loginThrottle.js";
@@ -337,6 +339,12 @@ describe("Kontolöschung und Datenbereinigung", () => {
       })
       .run();
     db.insert(userAudioSettings).values({ userId: doomedId, updatedAt: now }).run();
+    db.insert(userAiModelSettings)
+      .values({ userId: doomedId, provider: "gwdg", model: "glm-5.3", toolModel: "qwen3.6-35b-a3b", updatedAt: now.getTime() })
+      .run();
+    db.insert(userEntityAiSettings)
+      .values({ userId: doomedId, enabled: 1, analysisProvider: "gwdg", updatedAt: now.getTime() })
+      .run();
     const keyRes = await app.inject({
       method: "PUT",
       url: "/api/auth/me/ai-key",
@@ -383,6 +391,8 @@ describe("Kontolöschung und Datenbereinigung", () => {
     expect(count("users", `id = '${doomedId}'`)).toBe(0);
     expect(count("notes", `user_id = '${doomedId}'`)).toBe(0);
     expect(count("user_ai_keys", `user_id = '${doomedId}'`)).toBe(0);
+    expect(count("user_ai_model_settings", `user_id = '${doomedId}'`)).toBe(0);
+    expect(count("user_entity_ai_settings", `user_id = '${doomedId}'`)).toBe(0);
     expect(count("user_audio_settings", `user_id = '${doomedId}'`)).toBe(0);
     expect(count("agent_proposals", `user_id = '${doomedId}'`)).toBe(0);
     expect(count("agent_proposal_actions", `proposal_id = '${proposalDoomed}'`)).toBe(0);

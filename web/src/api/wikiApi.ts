@@ -4,16 +4,21 @@ import client from "./client";
 /* Wiki (Phase 6)                                                              */
 /* -------------------------------------------------------------------------- */
 
+/** Entitätstypen, für die der Wiki-Compiler Zusammenführungs-Karten meldet. */
+export type WikiMergeEntity = "theme" | "person" | "place" | "organization";
+
 export interface WikiPendingCards {
   total: number;
   conflicts: Array<{ path: string; reason: string }>;
-  merges: Array<{ entity: "theme" | "person"; slug: string; labels: string[] }>;
+  merges: Array<{ entity: WikiMergeEntity; slug: string; labels: string[] }>;
 }
 
 export interface WikiCounts {
   sources: number;
   themes: number;
   people: number;
+  places: number;
+  organizations: number;
   patterns: number;
   events: number;
   timeline: number;

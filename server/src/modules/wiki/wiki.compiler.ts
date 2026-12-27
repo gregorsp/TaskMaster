@@ -1,4 +1,7 @@
 import { config } from "../../config.js";
+import { eq } from "drizzle-orm";
+import { getDb } from "../../db/client.js";
+import { recordings } from "../../db/schema.js";
 import {
   commitVaultChanges,
   ensureVaultInitialized,
@@ -18,6 +21,26 @@ import {
 } from "../vault/vault.markdown.js";
 import { assertDerivedPath, isValidIsoDate } from "../vault/vault.paths.js";
 import { VaultError, type VaultKind } from "../vault/vault.types.js";
+import {
+  entityIgnoredLabels,
+  entityRegistryFingerprint,
+  readEntityRegistry,
+} from "../entities/entity.registry.js";
+import { getEntityAiSettings } from "../entities/entity.settings.js";
+import {
+  ENTITY_TYPES,
+  ENTITY_TYPE_FOLDERS,
+  ENTITY_TYPE_LABELS,
+  ENTITY_TYPE_PATTERN_PREFIX,
+  ENTITY_TYPE_PLURALS,
+  cleanEntityLabel,
+  normalizeEntityLabel,
+  type EffectiveEntityView,
+  type EntityRegistry,
+  type EntityType,
+  type StoredEntity,
+  type StoredMention,
+} from "../entities/entity.types.js";
 
 /**
  * Deterministischer Wiki-Compiler (Phase 6).
@@ -46,6 +69,8 @@ export interface WikiCounts {
   sources: number;
   themes: number;
   people: number;
+  places: number;
+  organizations: number;
   patterns: number;
   events: number;
   timeline: number;
@@ -58,7 +83,7 @@ export interface WikiConflictCard {
 }
 
 export interface WikiMergeCard {
-  entity: "theme" | "person";
+  entity: EntityType;
   slug: string;
   labels: string[];
 }
@@ -107,6 +132,11 @@ export interface WikiPageDetail extends WikiPageSummary {
   sha256: string;
 }
 
+export interface WikiEntityMutationContext {
+  registry: EntityRegistry;
+  enabled: boolean;
+}
+
 interface CompilerSource {
   path: string;
   kind: VaultKind;
@@ -118,6 +148,8 @@ interface CompilerSource {
 }
 
 interface EntityRecord {
+  id: string;
+  type: EntityType;
   slug: string;
   label: string;
   aliases: string[];
@@ -126,10 +158,19 @@ interface EntityRecord {
   months: string[];
   firstDate: string | null;
   lastDate: string | null;
+  explicitSources: CompilerSource[];
+  aiOnlySources: CompilerSource[];
+  mentions: StoredMention[];
+  explicitLabels: string[];
+  origin: "explicit" | "manual" | "ai";
+  ai: boolean;
+  explicit: boolean;
+  manual: boolean;
+  materialized: boolean;
 }
 
 interface PatternRecord {
-  type: "theme" | "person";
+  type: EntityType;
   entity: EntityRecord;
   path: string;
 }
@@ -137,6 +178,7 @@ interface PatternRecord {
 interface WikiState {
   version: 1;
   sourceFingerprint: string;
+  entityFingerprint?: string;
   sourceCount: number;
   compiledAt: string;
   counts: WikiCounts;
@@ -161,7 +203,17 @@ const KIND_LABELS: Record<string, string> = {
 };
 
 function emptyCounts(): WikiCounts {
-  return { sources: 0, themes: 0, people: 0, patterns: 0, events: 0, timeline: 0, pages: 0 };
+  return {
+    sources: 0,
+    themes: 0,
+    people: 0,
+    places: 0,
+    organizations: 0,
+    patterns: 0,
+    events: 0,
+    timeline: 0,
+    pages: 0,
+  };
 }
 
 function emptyPendingCards(): WikiPendingCards {
@@ -225,6 +277,101 @@ function loadCompilerSources(userId: string): CompilerSource[] {
     .sort((a, b) => a.path.localeCompare(b.path));
 }
 
+export interface EntityAnalysisSource {
+  path: string;
+  kind: VaultKind;
+  title: string;
+  date: string | null;
+  body: string;
+  frontmatter: Record<string, unknown>;
+  sha256: string;
+  explicitLabels: Record<EntityType, string[]>;
+}
+
+/**
+ * Quellen für die KI-Entitätserkennung: dieselben Wiki-Quellen, aber
+ * `local_only`-Transkripte nur mit ausdrücklichem Opt-in. Die Privacy-Markierung
+ * liegt an der Aufnahme, nicht im Transkript-Frontmatter; daher wird die
+ * recording_id über die aktuelle recordings-Tabelle aufgelöst (nur Metadatum,
+ * kein Inhalts-Lesepfad an der Vault-Migration vorbei).
+ */
+export function listEntityAnalysisSources(
+  userId: string,
+  includeLocalOnly: boolean
+): { sources: EntityAnalysisSource[]; excludedLocalOnly: number } {
+  let localOnlyIds = new Set<string>();
+  if (!includeLocalOnly) {
+    try {
+      const rows = getDb()
+        .select({ id: recordings.id })
+        .from(recordings)
+        .where(eq(recordings.privacy, "local_only"))
+        .all();
+      localOnlyIds = new Set(rows.map((row) => row.id));
+    } catch {
+      localOnlyIds = new Set();
+    }
+  }
+  let excludedLocalOnly = 0;
+  const sources: EntityAnalysisSource[] = [];
+  for (const entry of listRawMarkdown(userId)) {
+    if (EXCLUDED_SOURCE_KINDS.has(entry.summary.kind)) continue;
+    const recordingId =
+      typeof entry.frontmatter.recording_id === "string"
+        ? entry.frontmatter.recording_id
+        : entry.summary.sourceId ?? null;
+    if (!includeLocalOnly && recordingId && localOnlyIds.has(recordingId)) {
+      excludedLocalOnly += 1;
+      continue;
+    }
+    const labelSource: CompilerSource = {
+      path: entry.summary.rawPath,
+      kind: entry.summary.kind,
+      title: entry.summary.title,
+      date: deriveSourceDate(entry),
+      body: entry.body,
+      frontmatter: entry.frontmatter,
+      sha256: entry.summary.sha256,
+    };
+    const explicitLabels = Object.fromEntries(
+      ENTITY_TYPES.map((type) => [
+        type,
+        uniqueStrings(
+          extractExplicitLabels(labelSource, type)
+            .map((label) => cleanEntityLabel(label) ?? "")
+            .filter(Boolean)
+        ),
+      ])
+    ) as Record<EntityType, string[]>;
+    sources.push({
+      path: entry.summary.rawPath,
+      kind: entry.summary.kind,
+      title: entry.summary.title,
+      date: deriveSourceDate(entry),
+      body: entry.body,
+      frontmatter: entry.frontmatter,
+      sha256: entry.summary.sha256,
+      explicitLabels,
+    });
+  }
+  return { sources, excludedLocalOnly };
+}
+
+/** Pfade, die aktuell für die KI-Entitätserkennung zugelassen sind. */
+export function getAiEligibleSourcePaths(userId: string, includeLocalOnly: boolean): Set<string> {
+  return new Set(listEntityAnalysisSources(userId, includeLocalOnly).sources.map((source) => source.path));
+}
+
+function effectiveEntityFingerprint(
+  registry: EntityRegistry,
+  enabled: boolean,
+  eligiblePaths: Set<string>
+): string {
+  return sha256Hex(
+    `${entityRegistryFingerprint(registry, enabled)}:${[...eligiblePaths].sort().join("|")}`
+  );
+}
+
 function sourceFingerprint(sources: CompilerSource[]): string {
   return sha256Hex(JSON.stringify(sources.map((source) => [source.path, source.sha256])));
 }
@@ -243,7 +390,7 @@ const UMLAUT_MAP: Array<[RegExp, string]> = [
   [/ß/g, "ss"],
 ];
 
-function slugifyLabel(label: string): string {
+export function slugifyLabel(label: string): string {
   let value = label;
   for (const [pattern, replacement] of UMLAUT_MAP) value = value.replace(pattern, replacement);
   value = value
@@ -255,17 +402,6 @@ function slugifyLabel(label: string): string {
     .slice(0, 60)
     .replace(/-+$/g, "");
   if (!value) value = `eintrag-${sha256Hex(label).slice(0, 8)}`;
-  return value;
-}
-
-function cleanLabel(raw: string): string | null {
-  const value = raw
-    .trim()
-    .replace(/^#+/, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (value.length < 2 || value.length > 60) return null;
-  if (/[\u0000-\u001f\u007f<>]/.test(value)) return null;
   return value;
 }
 
@@ -304,68 +440,272 @@ function extractPeopleLabels(source: CompilerSource): string[] {
   return labels;
 }
 
-function collectEntities(
+function extractPlaceLabels(source: CompilerSource): string[] {
+  return [...toStringList(source.frontmatter.places), ...toStringList(source.frontmatter.orte)];
+}
+
+function extractOrganizationLabels(source: CompilerSource): string[] {
+  return [
+    ...toStringList(source.frontmatter.organizations),
+    ...toStringList(source.frontmatter.organisationen),
+  ];
+}
+
+function extractExplicitLabels(source: CompilerSource, type: EntityType): string[] {
+  switch (type) {
+    case "theme":
+      return extractThemeLabels(source);
+    case "person":
+      return extractPeopleLabels(source);
+    case "place":
+      return extractPlaceLabels(source);
+    case "organization":
+      return extractOrganizationLabels(source);
+  }
+}
+
+function uniqueStrings(values: string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const value of values) {
+    const key = value.trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    result.push(value.trim());
+  }
+  return result;
+}
+
+function registryEntityVisible(entity: StoredEntity, enabled: boolean, ignored: Set<string>): boolean {
+  if (entity.ignored) return false;
+  if (ignored.has(normalizeEntityLabel(entity.name))) return false;
+  if (enabled) return true;
+  return entity.origin !== "ai" || entity.explicitLabels.length > 0;
+}
+
+function visibleRegistryAliases(entity: StoredEntity, enabled: boolean, ignored: Set<string>): string[] {
+  const labels: string[] = [];
+  for (const alias of entity.aliases) {
+    const normalized = normalizeEntityLabel(alias.label);
+    if (ignored.has(normalized)) continue;
+    if (!enabled && alias.origin === "ai") continue;
+    labels.push(alias.label);
+  }
+  for (const explicit of entity.explicitLabels) {
+    if (!ignored.has(normalizeEntityLabel(explicit))) labels.push(explicit);
+  }
+  return uniqueStrings(labels).filter((label) => normalizeEntityLabel(label) !== normalizeEntityLabel(entity.name));
+}
+
+/**
+ * Effektive Entitäten = explizite Marker (autoritativ) + gespeicherte Registry.
+ *
+ * - Explizite Marker werden deterministisch extrahiert. Eine Registry-Entität
+ *   kann explizite Labels per Name/Alias/Slug übernehmen (Merge/Rename), ohne
+ *   dass Raw-Dateien verändert werden.
+ * - KI-Erwähnungen werden nur bei aktivierter Erkennung eingerechnet; beim
+ *   Ausschalten bleiben explizite und manuelle Entitäten sichtbar.
+ * - Ignorierte Labels/Entitäten und nicht (mehr) eligible Quellen werden
+ *   ausgefiltert.
+ */
+function collectEffectiveEntities(
   sources: CompilerSource[],
-  extractor: (source: CompilerSource) => string[],
-  entity: "theme" | "person"
-): { records: EntityRecord[]; merges: WikiMergeCard[]; byPath: Map<string, CompilerSource> } {
+  registry: EntityRegistry,
+  enabled: boolean,
+  aiEligiblePaths: Set<string> | null
+): { byType: Record<EntityType, EntityRecord[]>; merges: WikiMergeCard[] } {
   const byPath = new Map(sources.map((source) => [source.path, source]));
-  const collected = new Map<string, { variants: Map<string, number>; sourcePaths: Set<string> }>();
-
-  for (const source of sources) {
-    const labels = new Set<string>();
-    for (const raw of extractor(source)) {
-      const cleaned = cleanLabel(raw);
-      if (cleaned) labels.add(cleaned);
-    }
-    for (const label of labels) {
-      const slug = slugifyLabel(label);
-      const entry = collected.get(slug) ?? { variants: new Map<string, number>(), sourcePaths: new Set<string>() };
-      entry.variants.set(label, (entry.variants.get(label) ?? 0) + 1);
-      entry.sourcePaths.add(source.path);
-      collected.set(slug, entry);
-    }
-  }
-
-  const records: EntityRecord[] = [];
+  const ignored = entityIgnoredLabels(registry);
   const merges: WikiMergeCard[] = [];
+  const byType = Object.fromEntries(ENTITY_TYPES.map((type) => [type, [] as EntityRecord[]])) as Record<
+    EntityType,
+    EntityRecord[]
+  >;
+  const sortedEntities = [...registry.entities].sort((a, b) => a.id.localeCompare(b.id));
+  const visibleEntities = sortedEntities.filter((entity) => registryEntityVisible(entity, enabled, ignored));
 
-  for (const [slug, entry] of collected.entries()) {
-    const variants = [...entry.variants.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "de"));
-    const label = variants[0]?.[0] ?? slug;
-    const aliases = variants.slice(1).map(([name]) => name).sort((a, b) => a.localeCompare(b, "de"));
-    const distinctKeys = new Set(variants.map(([name]) => name.toLowerCase().replace(/\s+/g, " ")));
-    if (distinctKeys.size > 1) {
-      merges.push({ entity, slug, labels: [...entry.variants.keys()].sort((a, b) => a.localeCompare(b, "de")) });
+  // 1. Explizite Vorkommen je Typ und Slug gruppieren (bisheriges Verhalten).
+  const rawGroups: Record<EntityType, Map<string, { variants: Map<string, number>; paths: Set<string> }>> = {
+    person: new Map(),
+    theme: new Map(),
+    place: new Map(),
+    organization: new Map(),
+  };
+  for (const source of sources) {
+    for (const type of ENTITY_TYPES) {
+      const labels = new Set<string>();
+      for (const raw of extractExplicitLabels(source, type)) {
+        const cleaned = cleanEntityLabel(raw);
+        if (cleaned && !ignored.has(normalizeEntityLabel(cleaned))) labels.add(cleaned);
+      }
+      for (const label of labels) {
+        const slug = slugifyLabel(label);
+        const group = rawGroups[type].get(slug) ?? { variants: new Map<string, number>(), paths: new Set<string>() };
+        group.variants.set(label, (group.variants.get(label) ?? 0) + 1);
+        group.paths.add(source.path);
+        rawGroups[type].set(slug, group);
+      }
     }
-
-    const entitySources = [...entry.sourcePaths]
-      .map((path) => byPath.get(path))
-      .filter((source): source is CompilerSource => Boolean(source))
-      .sort(compareSourcesByDateAsc);
-    const dated = entitySources.filter((source) => source.date);
-    const months = [...new Set(entitySources.map((source) => source.date?.slice(0, 7)).filter((value): value is string => Boolean(value)))].sort();
-
-    records.push({
-      slug,
-      label,
-      aliases,
-      sources: entitySources,
-      count: entitySources.length,
-      months,
-      firstDate: dated[0]?.date ?? null,
-      lastDate: dated[dated.length - 1]?.date ?? null,
-    });
   }
 
-  records.sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, "de") || a.slug.localeCompare(b.slug));
+  const explicitAssignments = new Map<string, Map<string, Set<string>>>();
+  const assignExplicit = (entityId: string, sourcePath: string, labels: string[]): void => {
+    const bySource = explicitAssignments.get(entityId) ?? new Map<string, Set<string>>();
+    const set = bySource.get(sourcePath) ?? new Set<string>();
+    for (const label of labels) set.add(label);
+    bySource.set(sourcePath, set);
+    explicitAssignments.set(entityId, bySource);
+  };
+
+  for (const type of ENTITY_TYPES) {
+    const typeEntities = visibleEntities.filter((entity) => entity.type === type);
+    const usedSlugs = new Set<string>();
+    const groups = [...rawGroups[type].entries()].sort((a, b) => a[0].localeCompare(b[0]));
+    for (const [slug, group] of groups) {
+      const variants = [...group.variants.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "de"));
+      const labels = variants.map(([label]) => label);
+      const labelSet = new Set(labels.map((label) => normalizeEntityLabel(label)));
+      const matchingEntity = typeEntities.find((entity) => {
+        // Nur echte explizite Zuordnungen (Name des Markers oder gespeicherte
+        // explizite Labels aus Merge/Rename) übernehmen einen Marker. Ein
+        // KI-generierter Alias darf niemals einen expliziten Marker still
+        // vereinnahmen – sonst würden zwei explizite Labels automatisch
+        // verschmelzen.
+        if (labelSet.has(normalizeEntityLabel(entity.name))) return true;
+        return entity.explicitLabels.some((label) => labelSet.has(normalizeEntityLabel(label)));
+      });
+      if (matchingEntity) {
+        for (const path of group.paths) assignExplicit(matchingEntity.id, path, labels);
+        const distinctKeys = new Set(labels.map((label) => normalizeEntityLabel(label)));
+        const storedExplicit = new Set(matchingEntity.explicitLabels.map((label) => normalizeEntityLabel(label)));
+        if (distinctKeys.size > 1 && !labels.every((label) => storedExplicit.has(normalizeEntityLabel(label)))) {
+          merges.push({ entity: type, slug, labels: [...labels].sort((a, b) => a.localeCompare(b, "de")) });
+        }
+        continue;
+      }
+      // Keine Registry-Entität übernimmt diese Schreibweisen: implizite explizite Entität.
+      const label = variants[0]?.[0] ?? slug;
+      const aliases = labels.slice(1).sort((a, b) => a.localeCompare(b, "de"));
+      const entitySources = [...group.paths]
+        .map((path) => byPath.get(path))
+        .filter((source): source is CompilerSource => Boolean(source))
+        .sort(compareSourcesByDateAsc);
+      const dated = entitySources.filter((source) => source.date);
+      const months = [...new Set(entitySources.map((source) => source.date?.slice(0, 7)).filter((value): value is string => Boolean(value)))].sort();
+      let uniqueSlug = slug;
+      if (usedSlugs.has(uniqueSlug)) uniqueSlug = `${slug}-${sha256Hex(`${type}:${slug}`).slice(0, 6)}`;
+      usedSlugs.add(uniqueSlug);
+      byType[type].push({
+        id: `explicit:${type}:${slug}`,
+        type,
+        slug: uniqueSlug,
+        label,
+        aliases,
+        sources: entitySources,
+        count: entitySources.length,
+        months,
+        firstDate: dated[0]?.date ?? null,
+        lastDate: dated[dated.length - 1]?.date ?? null,
+        explicitSources: entitySources,
+        aiOnlySources: [],
+        mentions: [],
+        explicitLabels: [...labels],
+        origin: "explicit",
+        ai: false,
+        explicit: true,
+        manual: false,
+        materialized: false,
+      });
+      const distinctKeys = new Set(labels.map((labelKey) => normalizeEntityLabel(labelKey)));
+      if (distinctKeys.size > 1) {
+        merges.push({ entity: type, slug, labels: [...labels].sort((a, b) => a.localeCompare(b, "de")) });
+      }
+    }
+
+    // 2. Registry-Entitäten dieses Typs (auch ohne aktuelle Quellen).
+    for (const entity of typeEntities) {
+      const assignment = explicitAssignments.get(entity.id) ?? new Map<string, Set<string>>();
+      const explicitLabels = uniqueStrings([
+        ...entity.explicitLabels.filter((label) => !ignored.has(normalizeEntityLabel(label))),
+        ...[...assignment.values()].flatMap((labels) => [...labels]),
+      ]);
+      const explicitSources = [...assignment.keys()]
+        .map((path) => byPath.get(path))
+        .filter((source): source is CompilerSource => Boolean(source))
+        .sort(compareSourcesByDateAsc);
+      const explicitPaths = new Set(explicitSources.map((source) => source.path));
+      const mentions = enabled
+        ? entity.mentions.filter((mention) => {
+            if (!byPath.has(mention.rawPath)) return false;
+            if (aiEligiblePaths && !aiEligiblePaths.has(mention.rawPath)) return false;
+            return !ignored.has(normalizeEntityLabel(mention.surface));
+          })
+        : [];
+      // Datenschutz: Wurden alle KI-Erwähnungen einer rein KI-entstandenen
+      // Entität durch Opt-out (z. B. local_only) ausgeblendet, bleibt die
+      // Entität in der Registry, erscheint aber nicht im Wiki/der Liste.
+      if (
+        enabled &&
+        entity.mentions.length > 0 &&
+        mentions.length === 0 &&
+        entity.origin === "ai" &&
+        !entity.manual &&
+        entity.explicitLabels.length === 0
+      ) {
+        continue;
+      }
+      const aiSourcesByPath = new Map<string, CompilerSource>();
+      for (const mention of mentions) {
+        const source = byPath.get(mention.rawPath);
+        if (source && !explicitPaths.has(source.path)) aiSourcesByPath.set(source.path, source);
+      }
+      const aiOnlySources = [...aiSourcesByPath.values()].sort(compareSourcesByDateAsc);
+      const allSources = [...explicitSources, ...aiOnlySources].sort(compareSourcesByDateAsc);
+      const dated = allSources.filter((source) => source.date);
+      const months = [...new Set(allSources.map((source) => source.date?.slice(0, 7)).filter((value): value is string => Boolean(value)))].sort();
+      const aliasCandidates = uniqueStrings([
+        ...visibleRegistryAliases(entity, enabled, ignored),
+        ...explicitLabels,
+      ]).filter((label) => normalizeEntityLabel(label) !== normalizeEntityLabel(entity.name));
+      let slug = slugifyLabel(entity.name);
+      if (usedSlugs.has(slug)) slug = `${slug}-${sha256Hex(entity.id).slice(0, 6)}`;
+      usedSlugs.add(slug);
+      byType[type].push({
+        id: entity.id,
+        type,
+        slug,
+        label: entity.name,
+        aliases: aliasCandidates.sort((a, b) => a.localeCompare(b, "de")),
+        sources: allSources,
+        count: allSources.length,
+        months,
+        firstDate: dated[0]?.date ?? null,
+        lastDate: dated[dated.length - 1]?.date ?? null,
+        explicitSources,
+        aiOnlySources,
+        mentions,
+        explicitLabels,
+        origin: entity.origin,
+        ai: mentions.length > 0 || entity.origin === "ai",
+        explicit: explicitSources.length > 0 || explicitLabels.length > 0,
+        manual: entity.manual || entity.origin === "manual",
+        materialized: true,
+      });
+    }
+  }
+
+  for (const type of ENTITY_TYPES) {
+    byType[type].sort(
+      (a, b) => b.count - a.count || a.label.localeCompare(b.label, "de") || a.slug.localeCompare(b.slug)
+    );
+  }
   merges.sort(
     (a, b) =>
       a.entity.localeCompare(b.entity) ||
       a.labels.join("|").localeCompare(b.labels.join("|"), "de") ||
       a.slug.localeCompare(b.slug)
   );
-  return { records, merges, byPath };
+  return { byType, merges };
 }
 
 function compareSourcesByDateAsc(a: CompilerSource, b: CompilerSource): number {
@@ -413,8 +753,8 @@ function linkTo(label: string, href: string): string {
   return `[${label.replace(/([\[\]])/g, "\\$1")}](${href})`;
 }
 
-function entityLink(entity: EntityRecord, base: string, folder: "themes" | "people"): string {
-  return linkTo(entity.label, `${base}${folder}/${entity.slug}.md`);
+function entityLink(entity: EntityRecord, base: string, folder: EntityType): string {
+  return linkTo(entity.label, `${base}${ENTITY_TYPE_FOLDERS[folder]}/${entity.slug}.md`);
 }
 
 function sourceListBlock(sources: CompilerSource[]): string[] {
@@ -425,6 +765,89 @@ function sourceListBlock(sources: CompilerSource[]): string[] {
   if (lines.length > 0) lines.pop();
   return lines;
 }
+
+const PROVIDER_SHORT: Record<string, string> = {
+  gwdg: "GWDG",
+  gemini: "Gemini",
+  deepseek: "DeepSeek",
+};
+
+function mentionLine(mention: StoredMention): string {
+  const provider = PROVIDER_SHORT[mention.provider] ?? mention.provider;
+  return `  - **KI-erkannt** · ${provider} · ${inlineTitle(mention.model)} · ${mention.confidence} % · Erwähnung „${inlineTitle(mention.surface)}“`;
+}
+
+/** Quellenliste einer Entität mit sichtbarer KI-Kennzeichnung je Erwähnung. */
+function entitySourceListBlock(entity: EntityRecord): string[] {
+  const lines: string[] = [];
+  for (const source of entity.sources) {
+    lines.push(...sourceBullet(source));
+    const mentions = entity.mentions
+      .filter((mention) => mention.rawPath === source.path)
+      .sort((a, b) => b.confidence - a.confidence || a.surface.localeCompare(b.surface, "de"));
+    for (const mention of mentions) lines.push(mentionLine(mention));
+    lines.push("");
+  }
+  if (lines.length > 0) lines.pop();
+  return lines;
+}
+
+interface EntityTypeMeta {
+  singular: string;
+  plural: string;
+  folder: string;
+  patternPrefix: string;
+  markers: string;
+  emptyHint: string;
+  indexDescription: string;
+}
+
+const ENTITY_TYPE_META: Record<EntityType, EntityTypeMeta> = {
+  theme: {
+    singular: "Thema",
+    plural: "Themen",
+    folder: "themes",
+    patternPrefix: "thema",
+    markers: "Frontmatter-`tags` und Inline-Hashtags `#thema`",
+    emptyHint:
+      "Noch keine Themen erkannt. Schreibe in Notizen/Tagebuch z. B. `#thema` oder ergänze `tags: [thema]` im Frontmatter einer Raw-Datei; optional schlägt die KI-Entitätserkennung (opt-in) fehlende Themen vor. Anschließend neu kompilieren.",
+    indexDescription:
+      "Alle Themen, die in deinen Vault-Quellen über Frontmatter-`tags` oder Inline-Hashtags vorkommen, mit Anzahl und Quellen. KI-erkannte Einträge sind als solche gekennzeichnet.",
+  },
+  person: {
+    singular: "Person",
+    plural: "Personen",
+    folder: "people",
+    patternPrefix: "person",
+    markers: "Frontmatter-`people` und `[[Name]]`-Verweise",
+    emptyHint:
+      "Noch keine Personen erkannt. Nutze z. B. `[[Name]]` in einer Notiz oder `people: [Name]` im Frontmatter; optional erkennt die KI-Entitätserkennung (opt-in) Personen auch ohne Marker. Anschließend neu kompilieren.",
+    indexDescription:
+      "Alle Personen, die in deinen Vault-Quellen über Frontmatter-`people` oder `[[Name]]`-Verweise vorkommen, mit Anzahl und Quellen. KI-erkannte Einträge sind als solche gekennzeichnet.",
+  },
+  place: {
+    singular: "Ort",
+    plural: "Orte",
+    folder: "places",
+    patternPrefix: "ort",
+    markers: "Frontmatter-`places`",
+    emptyHint:
+      "Noch keine Orte erkannt. Lege Orte manuell im Wiki-Untermenü „Entitäten“ an oder aktiviere die KI-Entitätserkennung (opt-in); optional akzeptiert der Compiler auch Frontmatter-`places`.",
+    indexDescription:
+      "Alle Orte aus expliziten Frontmatter-`places`, manuell angelegten Entitäten und KI-erkannten Erwähnungen, mit Anzahl und Quellen. KI-erkannte Einträge sind als solche gekennzeichnet.",
+  },
+  organization: {
+    singular: "Organisation",
+    plural: "Organisationen",
+    folder: "organizations",
+    patternPrefix: "organisation",
+    markers: "Frontmatter-`organizations`",
+    emptyHint:
+      "Noch keine Organisationen erkannt. Lege Organisationen manuell im Wiki-Untermenü „Entitäten“ an oder aktiviere die KI-Entitätserkennung (opt-in); optional akzeptiert der Compiler auch Frontmatter-`organizations`.",
+    indexDescription:
+      "Alle Organisationen aus explizitem Frontmatter-`organizations`, manuell angelegten Entitäten und KI-erkannten Erwähnungen, mit Anzahl und Quellen. KI-erkannte Einträge sind als solche gekennzeichnet.",
+  },
+};
 
 function sourcesFrontmatter(sources: CompilerSource[]): string[] {
   return sources.map((source) => source.path);
@@ -440,6 +863,8 @@ interface WikiModel {
   merges: WikiMergeCard[];
   themes: EntityRecord[];
   people: EntityRecord[];
+  places: EntityRecord[];
+  organizations: EntityRecord[];
   patterns: PatternRecord[];
   eventKeys: string[];
   years: string[];
@@ -449,37 +874,78 @@ function isRecurring(entity: EntityRecord): boolean {
   return entity.count >= 3 && (entity.months.length >= 2 || entity.count >= 5);
 }
 
-function entityPage(entity: EntityRecord, kind: "theme" | "person", fingerprint: string): string {
-  const folder = kind === "theme" ? "themes" : "people";
-  const title = kind === "theme" ? `Thema: ${entity.label}` : `Person: ${entity.label}`;
+function entityIntro(entity: EntityRecord, type: EntityType): string {
+  const meta = ENTITY_TYPE_META[type];
+  if (entity.ai) {
+    if (entity.explicit) {
+      return `Explizite Marker für diese ${meta.singular} (${meta.markers}) wurden deterministisch extrahiert und bleiben autoritativ. Zusätzlich enthält die Entität **KI-erkannte** Erwähnungen (Selbsteinschätzung des Modells, nicht kalibriert); die KI ergänzt nur und überschreibt keine Marker.`;
+    }
+    if (entity.origin === "manual") {
+      return `Diese ${meta.singular} wurde manuell im Wiki-Untermenü „Entitäten“ angelegt und enthält zusätzlich **KI-erkannte** Erwähnungen (Selbsteinschätzung des Modells, nicht kalibriert).`;
+    }
+    return `Diese ${meta.singular} wurde von der **KI** erkannt (opt-in). Prozentwerte sind Selbsteinschätzung des Modells, nicht kalibriert; Herkunft und Sicherheit stehen bei jeder Erwähnung. Explizite Marker bleiben autoritativ.`;
+  }
+  if (entity.origin === "manual" || entity.manual) {
+    return `Diese ${meta.singular} wurde manuell im Wiki-Untermenü „Entitäten“ angelegt. Keine KI, keine Bewertung.`;
+  }
+  if (type === "theme") {
+    return "Dieses Thema wurde deterministisch aus deinen Vault-Quellen extrahiert (Frontmatter `tags` und Inline-Hashtags `#thema`). Keine KI, keine Bewertung.";
+  }
+  if (type === "person") {
+    return "Diese Person wurde deterministisch aus deinen Vault-Quellen extrahiert (Frontmatter `people` und `[[Name]]`-Verweise). Keine KI, keine Bewertung.";
+  }
+  return `Diese ${meta.singular} wurde deterministisch aus expliziten Markern (${meta.markers}) deiner Vault-Quellen extrahiert. Keine KI, keine Bewertung.`;
+}
+
+function entityPage(entity: EntityRecord, type: EntityType, fingerprint: string): string {
+  const meta = ENTITY_TYPE_META[type];
+  const title = `${meta.singular}: ${entity.label}`;
   const lines = [
     `# ${title}`,
     "",
-    kind === "theme"
-      ? "Dieses Thema wurde deterministisch aus deinen Vault-Quellen extrahiert (Frontmatter `tags` und Inline-Hashtags `#thema`). Keine KI, keine Bewertung."
-      : "Diese Person wurde deterministisch aus deinen Vault-Quellen extrahiert (Frontmatter `people` und `[[Name]]`-Verweise). Keine KI, keine Bewertung.",
+    entityIntro(entity, type),
     "",
     `- **Quellen:** ${entity.count}`,
+    ...(entity.ai
+      ? [`- **Aufschlüsselung:** ${entity.explicitSources.length} explizit, ${entity.aiOnlySources.length} KI`]
+      : []),
     `- **Zeitraum:** ${entity.firstDate ?? "ohne Datum"}${entity.lastDate && entity.lastDate !== entity.firstDate ? ` bis ${entity.lastDate}` : ""}`,
     ...(entity.months.length > 0 ? [`- **Monate:** ${entity.months.join(", ")}`] : []),
     ...(entity.aliases.length > 0 ? [`- **Weitere Schreibweisen:** ${entity.aliases.join(", ")}`] : []),
+    ...(entity.ai ? ["- **Erkennung:** teils oder vollständig **KI-erkannt** (opt-in); Prozente sind Modell-Selbsteinschätzung, nicht kalibriert."] : []),
     "",
     "## Quellen",
     "",
-    ...sourceListBlock(entity.sources),
-    "",
-    `[← Wiki-Übersicht](../index.md) · [Alle ${kind === "theme" ? "Themen" : "Personen"}](index.md)`,
   ];
+  if (entity.sources.length > 0) {
+    lines.push(...entitySourceListBlock(entity));
+  } else {
+    lines.push("Noch keine aktuellen Quellen. Die Entität bleibt gespeichert, bis du sie ausdrücklich entfernst oder ignorierst.");
+  }
+  lines.push(
+    "",
+    `[← Wiki-Übersicht](../index.md) · [Alle ${meta.plural}](index.md)`
+  );
   return serializeVaultMarkdown(
     {
       kind: "wiki_page",
       title,
-      topic: kind,
+      topic: type,
+      entity_type: type,
       slug: entity.slug,
       aliases: entity.aliases.length > 0 ? entity.aliases : undefined,
       source_count: entity.count,
       first_seen: entity.firstDate ?? undefined,
       last_seen: entity.lastDate ?? undefined,
+      origin: entity.origin,
+      ...(entity.ai
+        ? {
+            ai_recognized: true,
+            explicit_source_count: entity.explicitSources.length,
+            ai_source_count: entity.aiOnlySources.length,
+            ai_mention_count: entity.mentions.length,
+          }
+        : {}),
       generated_by: GENERATED_BY,
       source_fingerprint: fingerprint,
       sources: sourcesFrontmatter(entity.sources),
@@ -488,28 +954,22 @@ function entityPage(entity: EntityRecord, kind: "theme" | "person", fingerprint:
   );
 }
 
-function entityIndexPage(kind: "theme" | "person", records: EntityRecord[], fingerprint: string): string {
-  const title = kind === "theme" ? "Themen" : "Personen";
-  const lines = [
-    `# ${title}`,
-    "",
-    kind === "theme"
-      ? "Alle Themen, die in deinen Vault-Quellen über Frontmatter-`tags` oder Inline-Hashtags vorkommen, mit Anzahl und Quellen."
-      : "Alle Personen, die in deinen Vault-Quellen über Frontmatter-`people` oder `[[Name]]`-Verweise vorkommen, mit Anzahl und Quellen.",
-    "",
-  ];
+function entityIndexPage(type: EntityType, records: EntityRecord[], fingerprint: string): string {
+  const meta = ENTITY_TYPE_META[type];
+  const title = meta.plural;
+  const lines = [`# ${title}`, "", meta.indexDescription, ""];
   if (records.length === 0) {
-    lines.push(
-      kind === "theme"
-        ? "Noch keine Themen erkannt. Schreibe in Notizen/Tagebuch z. B. `#thema` oder ergänze `tags: [thema]` im Frontmatter einer Raw-Datei; anschließend neu kompilieren."
-        : "Noch keine Personen erkannt. Nutze z. B. `[[Name]]` in einer Notiz oder `people: [Name]` im Frontmatter; anschließend neu kompilieren.",
-      ""
-    );
+    lines.push(meta.emptyHint, "");
   } else {
-    lines.push(`Insgesamt ${records.length} ${kind === "theme" ? "Themen" : "Personen"}.`, "");
+    lines.push(`Insgesamt ${records.length} ${meta.plural}.`, "");
     for (const record of records) {
       const months = record.months.length > 0 ? ` · ${record.months.length} Monat${record.months.length === 1 ? "" : "e"}` : "";
-      lines.push(`- ${linkTo(record.label, `${record.slug}.md`)} – ${record.count} Quelle${record.count === 1 ? "" : "n"}${months}`);
+      const breakdown = record.ai
+        ? ` (${record.explicitSources.length} explizit, ${record.aiOnlySources.length} KI)`
+        : "";
+      lines.push(
+        `- ${linkTo(record.label, `${record.slug}.md`)} – ${record.count} Quelle${record.count === 1 ? "" : "n"}${breakdown}${months}`
+      );
     }
     lines.push("");
   }
@@ -518,7 +978,7 @@ function entityIndexPage(kind: "theme" | "person", records: EntityRecord[], fing
     {
       kind: "wiki_page",
       title,
-      topic: kind === "theme" ? "theme_index" : "person_index",
+      topic: `${type}_index`,
       generated_by: GENERATED_BY,
       source_fingerprint: fingerprint,
     },
@@ -528,20 +988,24 @@ function entityIndexPage(kind: "theme" | "person", records: EntityRecord[], fing
 
 function patternPage(pattern: PatternRecord, fingerprint: string): string {
   const entity = pattern.entity;
-  const typeLabel = pattern.type === "theme" ? "Thema" : "Person";
+  const meta = ENTITY_TYPE_META[pattern.type];
+  const typeLabel = meta.singular;
   const title = `Muster: ${typeLabel} „${entity.label}“`;
   const lines = [
     `# ${title}`,
     "",
-    `Dieses Muster wurde deterministisch erkannt: ${typeLabel === "Thema" ? "Das Thema" : "Die Person"} kommt in **${entity.count} Quellen** über **${entity.months.length} Monat${entity.months.length === 1 ? "" : "e"}** vor.`,
+    `Dieses Muster wurde regelbasiert erkannt: ${typeLabel === "Thema" ? "Das Thema" : typeLabel === "Person" ? "Die Person" : `Die ${typeLabel}`} kommt in **${entity.count} Quellen** über **${entity.months.length} Monat${entity.months.length === 1 ? "" : "e"}** vor.`,
     "",
-    "Schwelle: mindestens 3 Quellen und mindestens 2 verschiedene Monate – oder mindestens 5 Quellen. Das ist eine regelbasierte Beobachtung, keine KI-Interpretation und keine Wertung.",
+    "Schwelle: mindestens 3 Quellen und mindestens 2 verschiedene Monate – oder mindestens 5 Quellen. Die Regel selbst ist deterministisch und keine KI-Interpretation; bei aktivierter KI-Entitätserkennung zählen gespeicherte KI-Erwähnungen mit (Prozente: Selbsteinschätzung des Modells, nicht kalibriert). Das ist keine Wertung.",
+    ...(entity.ai
+      ? ["", `Enthalten: ${entity.explicitSources.length} explizit markierte und ${entity.aiOnlySources.length} ausschließlich KI-erkannte Quellen.`]
+      : []),
     "",
     "## Quellen",
     "",
-    ...sourceListBlock(entity.sources),
+    ...entitySourceListBlock(entity),
     "",
-    `[← Muster-Übersicht](index.md) · [${typeLabel}: ${linkTo(entity.label, `../${pattern.type === "theme" ? "themes" : "people"}/${entity.slug}.md`)}]`,
+    `[← Muster-Übersicht](index.md) · [${typeLabel}: ${linkTo(entity.label, `../${meta.folder}/${entity.slug}.md`)}]`,
   ];
   return serializeVaultMarkdown(
     {
@@ -552,6 +1016,13 @@ function patternPage(pattern: PatternRecord, fingerprint: string): string {
       target_slug: entity.slug,
       count: entity.count,
       months: entity.months,
+      ...(entity.ai
+        ? {
+            ai_recognized: true,
+            explicit_source_count: entity.explicitSources.length,
+            ai_source_count: entity.aiOnlySources.length,
+          }
+        : {}),
       generated_by: GENERATED_BY,
       source_fingerprint: fingerprint,
       sources: sourcesFrontmatter(entity.sources),
@@ -561,31 +1032,29 @@ function patternPage(pattern: PatternRecord, fingerprint: string): string {
 }
 
 function patternsIndexPage(patterns: PatternRecord[], fingerprint: string): string {
-  const themePatterns = patterns.filter((pattern) => pattern.type === "theme");
-  const peoplePatterns = patterns.filter((pattern) => pattern.type === "person");
   const lines = [
     "# Muster",
     "",
-    "Regelbasierte, deterministische Wiederkehr-Muster aus deinen Vault-Quellen (keine KI). Eine Beobachtung wird als Muster geführt, wenn sie in **mindestens 3 Quellen und mindestens 2 verschiedenen Monaten** vorkommt – oder in **mindestens 5 Quellen**.",
+    "Regelbasierte Wiederkehr-Muster aus deinen Vault-Quellen. Die Schwellen-Regel ist deterministisch; bei aktivierter KI-Entitätserkennung zählen gespeicherte KI-Erwähnungen mit. Eine Beobachtung wird als Muster geführt, wenn sie in **mindestens 3 Quellen und mindestens 2 verschiedenen Monaten** vorkommt – oder in **mindestens 5 Quellen**. Prozente sind Selbsteinschätzung des Modells, nicht kalibriert.",
     "",
   ];
   if (patterns.length === 0) {
-    lines.push("Noch keine wiederkehrenden Muster erkannt. Mit mehr datierten Quellen erscheinen hier wiederkehrende Themen und Personen.", "");
+    lines.push("Noch keine wiederkehrenden Muster erkannt. Mit mehr datierten Quellen erscheinen hier wiederkehrende Themen, Personen, Orte und Organisationen.", "");
   }
-  if (themePatterns.length > 0) {
-    lines.push("## Wiederkehrende Themen", "");
-    for (const pattern of themePatterns) {
+  const headings: Record<EntityType, string> = {
+    theme: "Wiederkehrende Themen",
+    person: "Wiederkehrende Personen",
+    place: "Wiederkehrende Orte",
+    organization: "Wiederkehrende Organisationen",
+  };
+  for (const type of ENTITY_TYPES) {
+    const list = patterns.filter((pattern) => pattern.type === type);
+    if (list.length === 0) continue;
+    const meta = ENTITY_TYPE_META[type];
+    lines.push(`## ${headings[type]}`, "");
+    for (const pattern of list) {
       lines.push(
-        `- [${pattern.entity.label}](thema-${pattern.entity.slug}.md) – ${pattern.entity.count} Quellen in ${pattern.entity.months.length} Monat${pattern.entity.months.length === 1 ? "" : "en"}`
-      );
-    }
-    lines.push("");
-  }
-  if (peoplePatterns.length > 0) {
-    lines.push("## Wiederkehrende Personen", "");
-    for (const pattern of peoplePatterns) {
-      lines.push(
-        `- [${pattern.entity.label}](person-${pattern.entity.slug}.md) – ${pattern.entity.count} Quellen in ${pattern.entity.months.length} Monat${pattern.entity.months.length === 1 ? "" : "en"}`
+        `- [${pattern.entity.label}](${meta.patternPrefix}-${pattern.entity.slug}.md) – ${pattern.entity.count} Quellen in ${pattern.entity.months.length} Monat${pattern.entity.months.length === 1 ? "" : "en"}${pattern.entity.ai ? " (inkl. KI-erkannt)" : ""}`
       );
     }
     lines.push("");
@@ -691,8 +1160,7 @@ function buildEventPages(sources: CompilerSource[], fingerprint: string): { page
 
 function buildTimelinePages(
   sources: CompilerSource[],
-  themes: EntityRecord[],
-  people: EntityRecord[],
+  byType: Record<EntityType, EntityRecord[]>,
   fingerprint: string
 ): { pages: Map<string, string>; years: string[] } {
   const pages = new Map<string, string>();
@@ -710,8 +1178,12 @@ function buildTimelinePages(
   for (const year of years) {
     const list = byYear.get(year)!;
     const months = [...new Set(list.map((source) => source.date!.slice(0, 7)))].sort();
-    const yearThemes = themes.filter((theme) => theme.sources.some((source) => source.date?.startsWith(`${year}-`))).slice(0, 8);
-    const yearPeople = people.filter((person) => person.sources.some((source) => source.date?.startsWith(`${year}-`))).slice(0, 8);
+    const yearEntities = Object.fromEntries(
+      ENTITY_TYPES.map((type) => [
+        type,
+        byType[type].filter((entity) => entity.sources.some((source) => source.date?.startsWith(`${year}-`))).slice(0, 8),
+      ])
+    ) as Record<EntityType, EntityRecord[]>;
     const lines = [
       `# Zeitachse ${year}`,
       "",
@@ -725,14 +1197,21 @@ function buildTimelinePages(
       lines.push(`- ${linkTo(`Ereignisse ${month}`, `../events/${month}.md`)} – ${count} Quelle${count === 1 ? "" : "n"}`);
     }
     lines.push("");
-    if (yearThemes.length > 0) {
-      lines.push("## Häufige Themen", "");
-      for (const theme of yearThemes) lines.push(`- ${entityLink(theme, "../", "themes")} – ${theme.count} Quellen insgesamt`);
-      lines.push("");
-    }
-    if (yearPeople.length > 0) {
-      lines.push("## Häufige Personen", "");
-      for (const person of yearPeople) lines.push(`- ${entityLink(person, "../", "people")} – ${person.count} Quellen insgesamt`);
+    const headings: Record<EntityType, string> = {
+      theme: "Häufige Themen",
+      person: "Häufige Personen",
+      place: "Häufige Orte",
+      organization: "Häufige Organisationen",
+    };
+    for (const type of ENTITY_TYPES) {
+      const entities = yearEntities[type];
+      if (entities.length === 0) continue;
+      lines.push(`## ${headings[type]}`, "");
+      for (const entity of entities) {
+        lines.push(
+          `- ${entityLink(entity, "../", type)} – ${entity.count} Quellen insgesamt${entity.ai ? " (inkl. KI-erkannt)" : ""}`
+        );
+      }
       lines.push("");
     }
     lines.push("## Quellen", "");
@@ -760,7 +1239,7 @@ function buildTimelinePages(
   const indexLines = [
     "# Zeitachsen",
     "",
-    "Jahresübersichten mit Monaten, häufigen Themen/Personen und allen Quellen des Jahres.",
+    "Jahresübersichten mit Monaten, häufigen Themen, Personen, Orten und Organisationen sowie allen Quellen des Jahres.",
     "",
   ];
   if (years.length === 0) {
@@ -796,9 +1275,9 @@ function buildTimelinePages(
 
 function buildPurposePage(
   sources: CompilerSource[],
-  themes: EntityRecord[],
-  people: EntityRecord[],
+  byType: Record<EntityType, EntityRecord[]>,
   patterns: PatternRecord[],
+  aiEnabled: boolean,
   fingerprint: string
 ): string {
   const dated = sources.map((source) => source.date).filter((date): date is string => Boolean(date)).sort();
@@ -809,24 +1288,44 @@ function buildPurposePage(
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
     .map(([kind, count]) => `${KIND_LABELS[kind] ?? kind}: ${count}`)
     .join(", ");
+  const themeList = byType.theme;
+  const personList = byType.person;
+  const placeList = byType.place;
+  const organizationList = byType.organization;
   const lines = [
     "# Zweck",
     "",
-    "Diese Wissensbibliothek wird **deterministisch** aus deinen eigenen Vault-Quellen kompiliert – ohne KI, ohne externe Aufrufe. Sie fasst Notizen, Tagebucheinträge, Meditationsnotizen, Transkripte und Dokumente zu Themen, Personen, Ereignissen, Zeitachsen und wiederkehrenden Mustern zusammen. Rohdaten unter `raw/` werden dabei nie verändert.",
+    "Diese Wissensbibliothek wird **deterministisch** aus deinen eigenen Vault-Quellen kompiliert – ohne KI-Aufrufe und ohne externe Aufrufe zur Kompilierzeit. Sie fasst Notizen, Tagebucheinträge, Meditationsnotizen, Transkripte und Dokumente zu Themen, Personen, Orten, Organisationen, Ereignissen, Zeitachsen und wiederkehrenden Mustern zusammen. Rohdaten unter `raw/` werden dabei nie verändert.",
+    ...(aiEnabled
+      ? [
+          "",
+          "Die optionale **KI-Entitätserkennung** ist aktiviert. Sie liefert gespeicherte, als KI-erkannt gekennzeichnete Erwähnungen aus der Vault-Registry; der Compiler selbst ruft keine KI auf. Prozente sind Selbsteinschätzung des Modells und nicht kalibriert. Explizite Marker bleiben autoritativ.",
+        ]
+      : []),
     "",
     "## Was deine Quellen zeigen",
     "",
     `- **Zeitraum:** ${range}`,
     `- **Quellen:** ${sources.length}${kindLine ? ` (${kindLine})` : ""}`,
-    `- **Themen:** ${themes.length}${themes.length > 0 ? ` – u. a. ${themes.slice(0, 6).map((theme) => theme.label).join(", ")}` : ""}`,
-    `- **Personen:** ${people.length}${people.length > 0 ? ` – u. a. ${people.slice(0, 6).map((person) => person.label).join(", ")}` : ""}`,
+    `- **Themen:** ${themeList.length}${themeList.length > 0 ? ` – u. a. ${themeList.slice(0, 6).map((theme) => theme.label).join(", ")}` : ""}`,
+    `- **Personen:** ${personList.length}${personList.length > 0 ? ` – u. a. ${personList.slice(0, 6).map((person) => person.label).join(", ")}` : ""}`,
+    `- **Orte:** ${placeList.length}${placeList.length > 0 ? ` – u. a. ${placeList.slice(0, 6).map((place) => place.label).join(", ")}` : ""}`,
+    `- **Organisationen:** ${organizationList.length}${organizationList.length > 0 ? ` – u. a. ${organizationList.slice(0, 6).map((org) => org.label).join(", ")}` : ""}`,
     `- **Wiederkehrende Muster:** ${patterns.length}`,
     "",
     "## Arbeitsweise",
     "",
-    "- Themen entstehen aus Frontmatter-`tags` und Inline-Hashtags (`#thema`), Personen aus Frontmatter-`people` und `[[Name]]`-Verweisen.",
-    "- Ereignisse werden nach Monat gruppiert, Zeitachsen nach Jahr. Wiederkehrende Themen/Personen werden als Muster geführt (Schwelle: mindestens 3 Quellen und 2 Monate oder mindestens 5 Quellen).",
-    "- Konflikte und unsichere Merges stehen in [den offenen Prüfkarten](../reviews/pending-cards.md) statt still überschrieben zu werden.",
+    "- Themen entstehen aus Frontmatter-`tags` und Inline-Hashtags (`#thema`), Personen aus Frontmatter-`people` und `[[Name]]`-Verweisen; Orte/Organisationen optional aus Frontmatter-`places`/`organizations`.",
+    ...(aiEnabled
+      ? [
+          "- Zusätzlich ergänzt die KI-Entitätserkennung Personen, Themen, Orte und Organisationen aus dem Freitext. KI-erkannte Erwähnungen sind mit „KI-erkannt“, Prozentwert, Quelllink und Anbieter/Modell gekennzeichnet; offene KI-Fragen stehen im Wiki-Untermenü „Entitäten“, nicht in den Prüfkarten.",
+          "- KI-Ergebnisse sind gespeicherte Registry-Daten; der Compiler bleibt deterministisch und führt keine Modellaufrufe aus. Ein Modellwechsel löst keine automatische Neu-Analyse aus.",
+        ]
+      : [
+          "- Die KI-Entitätserkennung ist ausgeschaltet; nur explizite Marker und manuell angelegte Entitäten werden dargestellt.",
+        ]),
+    "- Ereignisse werden nach Monat gruppiert, Zeitachsen nach Jahr. Wiederkehrende Themen, Personen, Orte und Organisationen werden als Muster geführt (Schwelle: mindestens 3 Quellen und 2 Monate oder mindestens 5 Quellen).",
+    "- Konflikte und unsichere Schreibweisen-Merges aus expliziten Markern stehen in [den offenen Prüfkarten](../reviews/pending-cards.md) statt still überschrieben zu werden.",
     "- Reflexions-Chats werden nicht in die Wissensbibliothek eingerechnet; sie bleiben eigene Raw-Quellen.",
     "- Die Wiki-Seiten sind abgeleitet und werden bei jeder Kompilierung neu erzeugt. Eigene Inhalte gehören in Raw-Quellen, nicht in generierte Wiki-Seiten.",
     "",
@@ -846,19 +1345,23 @@ function buildPurposePage(
 
 function buildIndexPage(
   sources: CompilerSource[],
-  themes: EntityRecord[],
-  people: EntityRecord[],
+  byType: Record<EntityType, EntityRecord[]>,
   patterns: PatternRecord[],
   eventKeys: string[],
   years: string[],
+  aiEnabled: boolean,
   fingerprint: string
 ): string {
+  const themes = byType.theme;
+  const people = byType.person;
+  const places = byType.place;
+  const organizations = byType.organization;
   const dated = sources.map((source) => source.date).filter((date): date is string => Boolean(date)).sort();
   const range = dated.length > 0 ? `${dated[0]} bis ${dated[dated.length - 1]}` : "noch kein datierter Zeitraum";
   const lines = [
     "# Wissensbibliothek",
     "",
-    `Deterministisch aus deinen Vault-Quellen kompiliert (keine KI; Stand \`${fingerprint.slice(0, 16)}\`). **${sources.length} Quellen**, Zeitraum ${range}.`,
+    `Deterministisch aus deinen Vault-Quellen kompiliert (keine KI-Aufrufe beim Kompilieren${aiEnabled ? "; optionale KI-Entitätserkennung aktiv, gespeicherte KI-Daten sind gekennzeichnet" : "; KI-Entitätserkennung aus"}; Stand \`${fingerprint.slice(0, 16)}\`). **${sources.length} Quellen**, Zeitraum ${range}.`,
     "",
     "## Einstieg",
     "",
@@ -867,6 +1370,8 @@ function buildIndexPage(
     "- [Zeitachsen](timeline/index.md)",
     `- [Themen](themes/index.md) – ${themes.length}`,
     `- [Personen](people/index.md) – ${people.length}`,
+    `- [Orte](places/index.md) – ${places.length}`,
+    `- [Organisationen](organizations/index.md) – ${organizations.length}`,
     `- [Muster](patterns/index.md) – ${patterns.length}`,
     "- [Änderungsprotokoll](log.md)",
     "- [Offene Prüfkarten](../reviews/pending-cards.md)",
@@ -888,6 +1393,22 @@ function buildIndexPage(
     if (people.length > 30) lines.push(`- … und ${people.length - 30} weitere in der [Personenübersicht](people/index.md)`);
     lines.push("");
   }
+  if (places.length > 0) {
+    lines.push(`## Orte (${places.length})`, "");
+    for (const place of places.slice(0, 30)) {
+      lines.push(`- ${linkTo(place.label, `places/${place.slug}.md`)} – ${place.count} Quelle${place.count === 1 ? "" : "n"}${place.ai ? " (inkl. KI-erkannt)" : ""}`);
+    }
+    if (places.length > 30) lines.push(`- … und ${places.length - 30} weitere in der [Orteübersicht](places/index.md)`);
+    lines.push("");
+  }
+  if (organizations.length > 0) {
+    lines.push(`## Organisationen (${organizations.length})`, "");
+    for (const org of organizations.slice(0, 30)) {
+      lines.push(`- ${linkTo(org.label, `organizations/${org.slug}.md`)} – ${org.count} Quelle${org.count === 1 ? "" : "n"}${org.ai ? " (inkl. KI-erkannt)" : ""}`);
+    }
+    if (organizations.length > 30) lines.push(`- … und ${organizations.length - 30} weitere in der [Organisationenübersicht](organizations/index.md)`);
+    lines.push("");
+  }
   lines.push("## Zeitraum", "");
   if (eventKeys.length === 0) {
     lines.push("Noch keine Quellen. Sobald Raw-Quellen im Vault liegen (Notizen, Tagebuch, Meditation, Transkripte, Dokumente), kann das Wiki kompiliert werden.", "");
@@ -903,6 +1424,9 @@ function buildIndexPage(
     "",
     "- Seiten unter `wiki/` sind abgeleitete Artefakte; eigene Inhalte gehören in Raw-Quellen.",
     "- Manuell geänderte Wiki-Seiten werden nicht überschrieben; sie erscheinen als Konflikt in den Prüfkarten.",
+    aiEnabled
+      ? "- KI-erkannte Entitäten/Erwähnungen sind mit „KI-erkannt“, Prozentwert und Herkunft gekennzeichnet; offene KI-Fragen stehen im Wiki-Untermenü „Entitäten“."
+      : "- Die KI-Entitätserkennung ist ausgeschaltet; KI-entstandene Entitäten werden ausgeblendet, bleiben aber im Vault gespeichert.",
     "- Reflexions-Chats sind eigene Raw-Quellen und werden nicht in Themen/Muster eingerechnet.",
     ""
   );
@@ -915,6 +1439,8 @@ function buildIndexPage(
       source_count: sources.length,
       theme_count: themes.length,
       people_count: people.length,
+      place_count: places.length,
+      organization_count: organizations.length,
       pattern_count: patterns.length,
       event_group_count: eventKeys.length,
       timeline_count: years.length,
@@ -923,34 +1449,40 @@ function buildIndexPage(
   );
 }
 
-function buildWikiModel(sources: CompilerSource[], fingerprint: string): WikiModel {
+function buildWikiModel(
+  sources: CompilerSource[],
+  fingerprint: string,
+  registry: EntityRegistry,
+  aiEnabled: boolean,
+  aiEligiblePaths: Set<string> | null
+): WikiModel {
   const pages = new Map<string, string>();
-  const themeCollection = collectEntities(sources, extractThemeLabels, "theme");
-  const peopleCollection = collectEntities(sources, extractPeopleLabels, "person");
-  const themes = themeCollection.records;
-  const people = peopleCollection.records;
-  const merges = [...themeCollection.merges, ...peopleCollection.merges].sort(
-    (a, b) =>
-      a.entity.localeCompare(b.entity) ||
-      a.labels.join("|").localeCompare(b.labels.join("|"), "de") ||
-      a.slug.localeCompare(b.slug)
-  );
+  const { byType, merges } = collectEffectiveEntities(sources, registry, aiEnabled, aiEligiblePaths);
+  const themes = byType.theme;
+  const people = byType.person;
+  const places = byType.place;
+  const organizations = byType.organization;
 
-  for (const theme of themes) pages.set(`wiki/themes/${theme.slug}.md`, entityPage(theme, "theme", fingerprint));
-  pages.set("wiki/themes/index.md", entityIndexPage("theme", themes, fingerprint));
-  for (const person of people) pages.set(`wiki/people/${person.slug}.md`, entityPage(person, "person", fingerprint));
-  pages.set("wiki/people/index.md", entityIndexPage("person", people, fingerprint));
+  for (const type of ENTITY_TYPES) {
+    const meta = ENTITY_TYPE_META[type];
+    for (const entity of byType[type]) {
+      pages.set(`wiki/${meta.folder}/${entity.slug}.md`, entityPage(entity, type, fingerprint));
+    }
+    pages.set(`wiki/${meta.folder}/index.md`, entityIndexPage(type, byType[type], fingerprint));
+  }
 
   const patterns: PatternRecord[] = [];
-  for (const theme of themes.filter(isRecurring)) {
-    const pattern: PatternRecord = { type: "theme", entity: theme, path: `wiki/patterns/thema-${theme.slug}.md` };
-    patterns.push(pattern);
-    pages.set(pattern.path, patternPage(pattern, fingerprint));
-  }
-  for (const person of people.filter(isRecurring)) {
-    const pattern: PatternRecord = { type: "person", entity: person, path: `wiki/patterns/person-${person.slug}.md` };
-    patterns.push(pattern);
-    pages.set(pattern.path, patternPage(pattern, fingerprint));
+  for (const type of ENTITY_TYPES) {
+    const meta = ENTITY_TYPE_META[type];
+    for (const entity of byType[type].filter(isRecurring)) {
+      const pattern: PatternRecord = {
+        type,
+        entity,
+        path: `wiki/patterns/${meta.patternPrefix}-${entity.slug}.md`,
+      };
+      patterns.push(pattern);
+      pages.set(pattern.path, patternPage(pattern, fingerprint));
+    }
   }
   patterns.sort(
     (a, b) =>
@@ -962,19 +1494,19 @@ function buildWikiModel(sources: CompilerSource[], fingerprint: string): WikiMod
 
   const events = buildEventPages(sources, fingerprint);
   for (const [path, content] of events.pages) pages.set(path, content);
-  const timeline = buildTimelinePages(sources, themes, people, fingerprint);
+  const timeline = buildTimelinePages(sources, byType, fingerprint);
   for (const [path, content] of timeline.pages) pages.set(path, content);
 
-  pages.set("wiki/purpose.md", buildPurposePage(sources, themes, people, patterns, fingerprint));
+  pages.set("wiki/purpose.md", buildPurposePage(sources, byType, patterns, aiEnabled, fingerprint));
   pages.set(
     "wiki/index.md",
     buildIndexPage(
       sources,
-      themes,
-      people,
+      byType,
       patterns,
       events.keys,
       timeline.years,
+      aiEnabled,
       fingerprint
     )
   );
@@ -985,6 +1517,8 @@ function buildWikiModel(sources: CompilerSource[], fingerprint: string): WikiMod
       sources: sources.length,
       themes: themes.length,
       people: people.length,
+      places: places.length,
+      organizations: organizations.length,
       patterns: patterns.length,
       events: events.keys.length,
       timeline: timeline.years.length,
@@ -993,6 +1527,8 @@ function buildWikiModel(sources: CompilerSource[], fingerprint: string): WikiMod
     merges,
     themes,
     people,
+    places,
+    organizations,
     patterns,
     eventKeys: events.keys,
     years: timeline.years,
@@ -1042,6 +1578,7 @@ function renderPendingCards(conflicts: WikiConflictCard[], merges: WikiMergeCard
     "# Offene Prüfkarten",
     "",
     "Automatisch erzeugt beim Wiki-Lauf. Manuell geänderte oder kollidierende Wiki-Seiten werden **nicht still überschrieben**; sie bleiben unangetastet, bis du den Konflikt bewusst auflöst.",
+    "Diese Liste enthält Seitenkonflikte und unsichere Schreibweisen-Merges aus expliziten Markern. Offene KI-Fragen (z. B. „Ist Conny dieselbe Person wie Cornelia?“) stehen im Wiki-Untermenü **Entitäten**, nicht in den Prüfkarten.",
     "",
     `Quellenstand \`${fingerprint.slice(0, 16)}\` · Konflikte: ${sortedConflicts.length} · Unsichere Merges: ${sortedMerges.length}`,
     "",
@@ -1050,7 +1587,7 @@ function renderPendingCards(conflicts: WikiConflictCard[], merges: WikiMergeCard
     lines.push(
       "## Keine offenen Prüfkarten",
       "",
-      "Alle generierten Seiten passen zum letzten Compiler-Stand; es wurden keine unsicheren Merges erkannt.",
+      "Alle generierten Seiten passen zum letzten Compiler-Stand; es wurden keine unsicheren Merges aus expliziten Markern erkannt. Offene KI-Fragen stehen im Wiki-Untermenü **Entitäten**.",
       ""
     );
   } else {
@@ -1070,7 +1607,7 @@ function renderPendingCards(conflicts: WikiConflictCard[], merges: WikiMergeCard
       lines.push("## Unsichere Merges", "");
       sortedMerges.forEach((merge, index) => {
         lines.push(
-          `### ${index + 1}. ${merge.entity === "theme" ? "Thema" : "Person"}: ${merge.labels.map((label) => `„${label}“`).join(" und ")} → \`${merge.slug}\``,
+          `### ${index + 1}. ${ENTITY_TYPE_META[merge.entity].singular}: ${merge.labels.map((label) => `„${label}“`).join(" und ")} → \`${merge.slug}\``,
           "",
           "- **Art:** Mehrere Schreibweisen fielen auf dieselbe Seiten-ID. Sie wurden deterministisch unter dem häufigsten Label zusammengeführt.",
           "- **Vorgehen:** Schreibweisen in den Raw-Quellen vereinheitlichen, falls die Zusammenführung nicht gewünscht ist; danach erneut kompilieren.",
@@ -1132,8 +1669,13 @@ async function compileUnlocked(userId: string, options: { now?: Date }): Promise
   const now = options.now ?? new Date();
   const sources = loadCompilerSources(userId);
   const fingerprint = sourceFingerprint(sources);
+  const registry = readEntityRegistry(userId);
+  const entitySettings = getEntityAiSettings(userId);
+  const entityAiEnabled = entitySettings.enabled;
+  const aiEligiblePaths = getAiEligibleSourcePaths(userId, entitySettings.includeLocalOnly);
+  const entityFingerprint = effectiveEntityFingerprint(registry, entityAiEnabled, aiEligiblePaths);
   const previous = readState(userId);
-  const model = buildWikiModel(sources, fingerprint);
+  const model = buildWikiModel(sources, fingerprint, registry, entityAiEnabled, aiEligiblePaths);
 
   const previousPages = previous?.pages ?? {};
   const statePages: Record<string, string> = {};
@@ -1207,6 +1749,7 @@ async function compileUnlocked(userId: string, options: { now?: Date }): Promise
   const stateBase: Omit<WikiState, "compiledAt"> = {
     version: 1,
     sourceFingerprint: fingerprint,
+    entityFingerprint,
     sourceCount: sources.length,
     counts,
     pendingCards,
@@ -1245,7 +1788,7 @@ async function compileUnlocked(userId: string, options: { now?: Date }): Promise
   if (changed) {
     const entry = [
       `## ${timestampLabel(now)}`,
-      `- Quellenstand \`${fingerprint.slice(0, 16)}\`: ${sources.length} Quellen, ${counts.themes} Themen, ${counts.people} Personen, ${counts.patterns} Muster, ${counts.pages} Seiten.`,
+      `- Quellenstand \`${fingerprint.slice(0, 16)}\`: ${sources.length} Quellen, ${counts.themes} Themen, ${counts.people} Personen, ${counts.places} Orte, ${counts.organizations} Organisationen, ${counts.patterns} Muster, ${counts.pages} Seiten.`,
       `- Änderungen: ${added.length} neu, ${updated.length} aktualisiert, ${removed.length} entfernt; Prüfkarten: ${conflicts.length} Konflikte, ${model.merges.length} Merges.`,
     ].join("\n");
     writeDerivedFile(userId, WIKI_LOG_PATH, buildLog(currentLog, entry));
@@ -1290,6 +1833,11 @@ export function compileVaultWiki(userId: string, options: { now?: Date } = {}): 
 export function getWikiStatus(userId: string): WikiStatus {
   const sources = loadCompilerSources(userId);
   const currentFingerprint = sourceFingerprint(sources);
+  const registry = readEntityRegistry(userId);
+  const entitySettings = getEntityAiSettings(userId);
+  const entityAiEnabled = entitySettings.enabled;
+  const aiEligiblePaths = getAiEligibleSourcePaths(userId, entitySettings.includeLocalOnly);
+  const currentEntityFingerprint = effectiveEntityFingerprint(registry, entityAiEnabled, aiEligiblePaths);
   const state = readState(userId);
   if (!state) {
     return {
@@ -1305,7 +1853,7 @@ export function getWikiStatus(userId: string): WikiStatus {
   }
   return {
     compiled: true,
-    stale: state.sourceFingerprint !== currentFingerprint,
+    stale: state.sourceFingerprint !== currentFingerprint || state.entityFingerprint !== currentEntityFingerprint,
     sourceCount: sources.length,
     compiledSourceCount: state.sourceCount,
     compiledAt: state.compiledAt,
@@ -1313,6 +1861,76 @@ export function getWikiStatus(userId: string): WikiStatus {
     counts: state.counts,
     pendingCards: state.pendingCards,
   };
+}
+
+/**
+ * Liefert die effektive Entitätsliste (Registry + explizite Marker) für das
+ * Entitäten-Untermenü. Ignorierte Entitäten sind nicht enthalten; die
+ * Ignorierliste wird separat aus der Registry gelesen.
+ */
+export function listEffectiveEntityViews(userId: string): EffectiveEntityView[] {
+  const sources = loadCompilerSources(userId);
+  const registry = readEntityRegistry(userId);
+  const settings = getEntityAiSettings(userId);
+  const enabled = settings.enabled;
+  const aiEligiblePaths = getAiEligibleSourcePaths(userId, settings.includeLocalOnly);
+  const { byType } = collectEffectiveEntities(sources, registry, enabled, aiEligiblePaths);
+  const result: EffectiveEntityView[] = [];
+  for (const type of ENTITY_TYPES) {
+    for (const entity of byType[type]) {
+      const explicitPaths = new Set(entity.explicitSources.map((source) => source.path));
+      const mentions = entity.mentions
+        .map((mention) => ({
+          id: mention.id,
+          rawPath: mention.rawPath,
+          surface: mention.surface,
+          confidence: mention.confidence,
+          provider: mention.provider,
+          model: mention.model,
+          analyzedAt: mention.analyzedAt,
+          sourceKind: mention.sourceKind ?? null,
+        }))
+        .sort((a, b) => b.confidence - a.confidence || a.rawPath.localeCompare(b.rawPath) || a.surface.localeCompare(b.surface, "de"));
+      const sourceViews = entity.sources.map((source) => ({
+        path: source.path,
+        title: source.title,
+        kind: source.kind,
+        date: source.date,
+        explicit: explicitPaths.has(source.path),
+        mentions: mentions.filter((mention) => mention.rawPath === source.path),
+      }));
+      result.push({
+        id: entity.id,
+        slug: entity.slug,
+        type: entity.type,
+        name: entity.label,
+        aliases: entity.aliases,
+        origin: entity.origin,
+        ai: entity.ai,
+        explicit: entity.explicit,
+        manual: entity.manual,
+        explicitLabels: entity.explicitLabels,
+        count: entity.count,
+        explicitCount: entity.explicitSources.length,
+        aiCount: entity.aiOnlySources.length,
+        confidence: mentions.length > 0 ? Math.max(...mentions.map((mention) => mention.confidence)) : null,
+        months: entity.months,
+        firstDate: entity.firstDate,
+        lastDate: entity.lastDate,
+        sources: sourceViews,
+        mentions,
+        materialized: entity.materialized,
+      });
+    }
+  }
+  result.sort(
+    (a, b) =>
+      (b.confidence ?? -1) - (a.confidence ?? -1) ||
+      b.count - a.count ||
+      a.name.localeCompare(b.name, "de") ||
+      a.id.localeCompare(b.id)
+  );
+  return result;
 }
 
 const PAGE_KIND_RANK: Record<string, number> = {

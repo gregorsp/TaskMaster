@@ -17,6 +17,10 @@ import {
   stopVaultAutoMigrationScheduler,
 } from "./modules/vault/vault.migration.js";
 import { startAudioQueue, stopAudioQueue } from "./modules/transcription/audioQueue.js";
+import {
+  startEntityAnalysisScheduler,
+  stopEntityAnalysisScheduler,
+} from "./modules/entities/entity.analysis.js";
 
 const KEYLEN = 64;
 
@@ -107,6 +111,7 @@ async function main() {
     console.log("Migration abgeschlossen – Neustart für den Normalbetrieb.");
     stopAiQueue();
     stopAudioQueue();
+    stopEntityAnalysisScheduler();
     stopVaultAutoMigrationScheduler();
     stopTranscriptionScheduler();
     stopAutoSave();
@@ -121,6 +126,7 @@ async function main() {
     app.log.info("Shutting down...");
     stopAiQueue();
     stopAudioQueue();
+    stopEntityAnalysisScheduler();
     stopVaultAutoMigrationScheduler();
     stopTranscriptionScheduler();
     await app.close();
@@ -140,6 +146,7 @@ async function main() {
     if (!migrationMode) {
       startAiQueue();
       startAudioQueue();
+      startEntityAnalysisScheduler();
       startVaultAutoMigrationScheduler();
       startTranscriptionScheduler((message) => console.log(`[transcription] ${message}`));
     }

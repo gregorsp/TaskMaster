@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useSearchParams } from "react-router-dom";
 import {
   Alert,
   Box,
@@ -12,11 +13,14 @@ import {
   ListItemIcon,
   Paper,
   Stack,
+  Tab,
+  Tabs,
   Typography,
 } from "@mui/material";
 import {
   ArticleOutlined as ArticleIcon,
   AutoAwesome as PatternIcon,
+  BusinessOutlined as OrganizationIcon,
   Category as ThemeIcon,
   Checklist as PendingCardsIcon,
   Event as EventIcon,
@@ -24,6 +28,7 @@ import {
   InfoOutlined as InfoIcon,
   MenuBook as MenuBookIcon,
   PersonOutline as PersonIcon,
+  PlaceOutlined as PlaceIcon,
   Refresh as RefreshIcon,
   Timeline as TimelineIcon,
   WarningAmber as WarningIcon,
@@ -37,17 +42,27 @@ import {
   type WikiCompileResult,
   type WikiCounts,
   type WikiPageDetail,
+  type WikiMergeEntity,
   type WikiPageSummary,
   type WikiPendingCards,
   type WikiStatus,
 } from "../api/wikiApi";
 import { WikiMarkdown } from "../components/wiki/WikiMarkdown";
+import { EntitiesPanel } from "../components/entities/EntitiesPanel";
 import { useNotify } from "../context/NotifyContext";
 import { formatDateTime, formatDay } from "../utils/format";
 
 const INDEX_PATH = "wiki/index.md";
 const PENDING_CARDS_PATH = "reviews/pending-cards.md";
 const MAX_WIDTH = 1100;
+
+/** Beschriftung der Entitätstypen in Zusammenführungs-Prüfkarten. */
+const WIKI_MERGE_ENTITY_LABELS: Record<WikiMergeEntity, string> = {
+  person: "Person",
+  theme: "Thema",
+  place: "Ort",
+  organization: "Organisation",
+};
 
 function getPageKindLabel(page: Pick<WikiPageSummary, "kind" | "path">): string {
   switch (page.kind) {
@@ -62,6 +77,8 @@ function getPageKindLabel(page: Pick<WikiPageSummary, "kind" | "path">): string 
     case "wiki_page":
       if (page.path.startsWith("wiki/themes/")) return "Thema";
       if (page.path.startsWith("wiki/people/")) return "Person";
+      if (page.path.startsWith("wiki/places/")) return "Ort";
+      if (page.path.startsWith("wiki/organizations/")) return "Organisation";
       if (page.path.startsWith("wiki/patterns/")) return "Muster";
       if (page.path.startsWith("wiki/events/")) return "Ereignis";
       if (page.path.startsWith("wiki/timeline/")) return "Zeitachse";
@@ -85,6 +102,10 @@ function getPageKindIcon(page: Pick<WikiPageSummary, "kind" | "path">): ReactNod
     case "wiki_page":
       if (page.path.startsWith("wiki/themes/")) return <ThemeIcon {...iconProps} />;
       if (page.path.startsWith("wiki/people/")) return <PersonIcon {...iconProps} />;
+      if (page.path.startsWith("wiki/places/")) return <PlaceIcon {...iconProps} />;
+      if (page.path.startsWith("wiki/organizations/")) {
+        return <OrganizationIcon {...iconProps} />;
+      }
       if (page.path.startsWith("wiki/patterns/")) return <PatternIcon {...iconProps} />;
       if (page.path.startsWith("wiki/events/")) return <EventIcon {...iconProps} />;
       if (page.path.startsWith("wiki/timeline/")) return <TimelineIcon {...iconProps} />;
@@ -108,6 +129,8 @@ function formatCountsLine(counts: WikiCounts): string {
     `Seiten: ${counts.pages}`,
     `Themen: ${counts.themes}`,
     `Personen: ${counts.people}`,
+    `Orte: ${counts.places}`,
+    `Organisationen: ${counts.organizations}`,
     `Muster: ${counts.patterns}`,
     `Ereignisse: ${counts.events}`,
     `Zeitachse: ${counts.timeline}`,
@@ -124,12 +147,53 @@ function getPendingDetail(pending: WikiPendingCards): string | null {
 }
 
 /**
+ * Beschreibt mögliche Zusammenführungen mit dem richtigen Entitätstyp
+ * (Person, Thema, Ort oder Organisation) statt pauschal „Person“.
+ */
+function getPendingMergeDetail(merges: WikiPendingCards["merges"] | undefined): string | null {
+  if (!merges || merges.length === 0) return null;
+  const limit = 3;
+  const items = merges.slice(0, limit).map((merge) => {
+    const typeLabel = WIKI_MERGE_ENTITY_LABELS[merge.entity] ?? merge.entity;
+    const labels = merge.labels?.length
+      ? merge.labels.map((label) => `„${label}“`).join(" / ")
+      : merge.slug;
+    return `${typeLabel}: ${labels}`;
+  });
+  const more = merges.length > limit ? ` und ${merges.length - limit} weitere` : "";
+  return `Mögliche Zusammenführungen – ${items.join("; ")}${more}.`;
+}
+
+/**
  * Phase-6-Wiki: deterministische Wissensbibliothek aus den eigenen Vault-Quellen.
  * Die Seiten sind abgeleitete Artefakte und werden hier nur gelesen; bearbeitet
  * wird ausschließlich über Quellen bzw. Prüfkarten.
  */
 export function WikiPage() {
   const notify = useNotify();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tabParam = searchParams.get("tab");
+  const activeTab: "pages" | "entities" =
+    tabParam === "entitaeten" || tabParam === "entities" ? "entities" : "pages";
+
+  const handleTabChange = (_event: unknown, value: unknown) => {
+    const next = new URLSearchParams(searchParams);
+    if (value === "entities") next.set("tab", "entitaeten");
+    else next.delete("tab");
+    setSearchParams(next, { replace: true });
+  };
+
+  const tabs = (
+    <Tabs
+      value={activeTab}
+      onChange={handleTabChange}
+      aria-label="Wiki-Bereiche"
+      sx={{ mb: 2.5, borderBottom: 1, borderColor: "divider" }}
+    >
+      <Tab value="pages" label="Seiten" />
+      <Tab value="entities" label="Entitäten" />
+    </Tabs>
+  );
 
   const [status, setStatus] = useState<WikiStatus | null>(null);
   const [pages, setPages] = useState<WikiPageSummary[]>([]);
@@ -325,6 +389,7 @@ export function WikiPage() {
   const pendingCards = status?.pendingCards ?? null;
   const pendingCardsTotal = pendingCards?.total ?? 0;
   const pendingDetail = pendingCards ? getPendingDetail(pendingCards) : null;
+  const pendingMergeDetail = pendingCards ? getPendingMergeDetail(pendingCards.merges) : null;
 
   const summaryCards = status
     ? [
@@ -336,6 +401,8 @@ export function WikiPage() {
         { label: "Seiten", value: String(status.counts.pages), hint: null },
         { label: "Themen", value: String(status.counts.themes), hint: null },
         { label: "Personen", value: String(status.counts.people), hint: null },
+        { label: "Orte", value: String(status.counts.places), hint: null },
+        { label: "Organisationen", value: String(status.counts.organizations), hint: null },
         { label: "Muster", value: String(status.counts.patterns), hint: null },
         {
           label: "Zuletzt kompiliert",
@@ -392,7 +459,7 @@ export function WikiPage() {
             : "Das Wiki enthält aktuell keine Seiten. Prüfe deine Vault-Quellen und kompiliere erneut."
           : pages.length > 0
             ? "Wähle links eine Seite aus oder kompiliere das Wiki, um die Inhalte aus deinen Vault-Quellen zu erzeugen."
-            : "Mit „Wiki kompilieren“ erzeugt TaskMaster aus deinen Vault-Quellen Seiten zu Themen, Personen, Mustern, Ereignissen, einer Zeitachse und ein Protokoll – deterministisch und ohne KI. Deine Rohquellen bleiben dabei unverändert."}
+            : "Mit „Wiki kompilieren“ erzeugt TaskMaster aus deinen Vault-Quellen Seiten zu Themen, Personen, Orten, Organisationen, Mustern, Ereignissen, einer Zeitachse und ein Protokoll – deterministisch und ohne KI. Deine Rohquellen bleiben dabei unverändert."}
       </Typography>
       {status && status.sourceCount === 0 && (
         <Typography
@@ -418,6 +485,16 @@ export function WikiPage() {
 
   return (
     <Box sx={{ maxWidth: MAX_WIDTH, mx: "auto" }}>
+      {activeTab === "entities" ? (
+        <>
+          <Typography variant="h4" component="h1" sx={{ mb: 1.5 }}>
+            Wiki
+          </Typography>
+          {tabs}
+          <EntitiesPanel />
+        </>
+      ) : (
+        <>
       <Stack
         direction={{ xs: "column", sm: "row" }}
         spacing={1.5}
@@ -480,6 +557,8 @@ export function WikiPage() {
         Prüfkarten gemeldet, statt überschrieben zu werden. Zum Auflösen eine Seite wiederherstellen bzw.
         löschen oder die Rohquelle bearbeiten und erneut kompilieren.
       </Typography>
+
+      {tabs}
 
       {compiling && (
         <Box sx={{ mb: 2 }} role="status" aria-live="polite">
@@ -582,6 +661,11 @@ export function WikiPage() {
                   {pendingCardsTotal === 1 ? " Prüfkarte" : " Prüfkarten"} warten auf deine Prüfung
                   {pendingDetail ? ` (${pendingDetail})` : ""}. Manuelle Änderungen an Wiki-Seiten werden
                   nicht überschrieben, sondern hier zur Prüfung gemeldet.
+                  {pendingMergeDetail && (
+                    <Typography variant="body2" sx={{ mt: 0.75 }}>
+                      {pendingMergeDetail}
+                    </Typography>
+                  )}
                 </Alert>
               )}
 
@@ -604,7 +688,7 @@ export function WikiPage() {
                   gridTemplateColumns: {
                     xs: "repeat(2, minmax(0, 1fr))",
                     sm: "repeat(3, minmax(0, 1fr))",
-                    md: "repeat(6, minmax(0, 1fr))",
+                    md: "repeat(4, minmax(0, 1fr))",
                   },
                   gap: 1.25,
                   mb: 2.5,
@@ -846,6 +930,8 @@ export function WikiPage() {
               </Alert>
             )
           )}
+        </>
+      )}
         </>
       )}
     </Box>

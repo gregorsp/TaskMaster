@@ -2,10 +2,12 @@
 
 **Datum:** 2026-12-27
 
-**Status:** angenommen (Phase 6)
+**Status:** angenommen (Phase 6); Phase-8-Nachtrag (opt-in KI-Entitätserkennung)
 
 **Kontext:** [Phase-0-Bericht](../plans/phase-0-audit-und-entscheidungen.md) (Q1, Q7, Q8, Q11, Q12),
-[ADR 0006](0006-vault-fundament.md), [Phase-6-Bericht](../plans/phase-6-wiki-und-reflexion.md)
+[ADR 0006](0006-vault-fundament.md), [ADR 0011](0011-ki-entitaetserkennung-und-modellwahl.md),
+[Phase-6-Bericht](../plans/phase-6-wiki-und-reflexion.md),
+[Phase-8-Bericht](../plans/phase-8-ki-entitaetserkennung.md)
 
 ## Kontext
 
@@ -30,14 +32,21 @@ keinen Reflexions-Endpunkt.
 
 ## Entscheidung
 
-### Kein KI-Compiler, keine neuen Tabellen
+### Kein KI-Aufruf im Compiler; Tabellenstand (Phase 6)
 
-- Das Wiki wird **deterministisch** aus den Raw-Quellen kompiliert: keine KI, keine
-  Netzwerkaufrufe, keine Zeitabhängigkeit in den Seiteninhalten. Zeit erscheint nur im
-  Protokolleintrag (`wiki/log.md`) und als `compiledAt` im Zustand.
-- Es werden **keine DB-Tabellen/Migrationen** ergänzt. Der Compiler-Zustand liegt als
-  `wiki/.compiler-state.json` im Nutzer-Vault (versioniert), ebenso Protokoll und
-  Prüfkarten. Schema bleibt 26 mit 29 Migrationen und 32 Tabellen.
+- Das Wiki wird **deterministisch** kompiliert: Der Compiler selbst ruft **keine KI**
+  und keine Netzwerkdienste auf; Zeit erscheint nur im Protokolleintrag
+  (`wiki/log.md`) und als `compiledAt` im Zustand. Seit Phase 8 liest er zusätzlich die
+  opt-in Entitäts-Registry und rechnet gespeicherte, als KI-erkannt gekennzeichnete
+  Erwähnungen ein. Das sind gespeicherte Registry-Daten, **kein Modellaufruf zur
+  Kompilierzeit**; die Erkennung läuft vorher/getrennt über die KI-Queue
+  ([ADR 0011](0011-ki-entitaetserkennung-und-modellwahl.md)).
+- In Phase 6 wurden **keine DB-Tabellen/Migrationen** ergänzt. Der Compiler-Zustand
+  liegt als `wiki/.compiler-state.json` im Nutzer-Vault (versioniert), ebenso Protokoll
+  und Prüfkarten. Schema war damals 26 mit 29 Migrationen und 32 Tabellen. Phase 8
+  ergänzt mit Migration `0029` nur die Einstellungstabellen
+  `user_ai_model_settings` und `user_entity_ai_settings` (Schema 27, 30 Migrationen,
+  34 Tabellen); die Entitäts-Registry bleibt als `wiki/.entity-registry.json` im Vault.
 - `listWikiPages`/`getWikiPage` lesen nur abgeleitete Dateien (`wiki/…md`, `reviews/…md`);
   Raw-Dateien sind über diese Endpunkte nicht erreichbar. `wiki/index.md` verlinkt die
   Prüfkarten ohne Zahl, weil die Konfliktzahl erst nach dem Seitenvergleich feststeht und
@@ -46,19 +55,28 @@ keinen Reflexions-Endpunkt.
 ### Quellen, Extraktion und Seitenmodell
 
 - Quellen sind alle Raw-Markdown-Dateien außer `reflection` (kein Feedback-Loop) und
-  `audio`; `transcript`/`document` sind einbezogen. Sortierung nach Pfad.
+  `audio`; `transcript`/`document` sind einbezogen. Sortierung nach Pfad. Für die
+  optionale KI-Entitätserkennung gelten dieselben Quellen, aber `local_only`-Transkripte
+  nur mit separatem Opt-in; KI-Erwähnungen aus nicht (mehr) berechtigten Quellen werden
+  ausgefiltert. Der Compiler selbst liest Raw-Quellen weiterhin für explizite Marker
+  und Muster.
 - Themen: Frontmatter-`tags` und Inline-Hashtags; Personen: Frontmatter-`people` und
-  `[[Name]]`-Links. Codeblöcke werden ignoriert. Labels sind auf 2–60 Zeichen begrenzt.
+  `[[Name]]`-Links; seit Phase 8 optional Orte/Organisationen aus Frontmatter-`places`
+  bzw. `organizations`. Codeblöcke werden ignoriert. Labels sind auf 2–60 Zeichen
+  begrenzt.
 - Slugs sind deterministisch (Umlaute, Diakritika, Kleinschreibung, Nicht-Alphanumerisches
   → `-`, max. 60 Zeichen, Hash-Fallback). Kanonisches Label ist das häufigste, Tie per
   `localeCompare("de")`; weitere Schreibweisen werden als `aliases` geführt.
 - Unterscheiden sich Labels desselben Slugs mehr als durch Case/Whitespace, wird eine
   Merge-Prüfkarte erzeugt; die Seite entsteht trotzdem deterministisch. Das ist bewusst
   „flaggen statt blockieren“.
-- Seiten: Themen/Personen je mit Index, Ereignisse nach Monat (plus `undatiert`),
-  Zeitachse nach Jahr, Muster nur bei `count >= 3 && (months >= 2 || count >= 5)`,
-  `purpose.md` und `index.md`. Jede Seite trägt `generated_by`, `source_fingerprint`,
-  `sources` und folgt `serializeVaultMarkdown`.
+- Seiten: Themen/Personen/Orte/Organisationen je mit Index, Ereignisse nach Monat (plus
+  `undatiert`), Zeitachse nach Jahr, Muster nur bei
+  `count >= 3 && (months >= 2 || count >= 5)`, `purpose.md` und `index.md`. Jede Seite
+  trägt `generated_by`, `source_fingerprint`, `sources` und folgt
+  `serializeVaultMarkdown`. Phase 8 erweitert Ordner (`wiki/places/`,
+  `wiki/organizations/`), Musterpräfixe (`ort-`, `organisation-`), `WikiCounts`
+  (`places`, `organizations`) sowie Index, Zweck und Zeitachse um beide Typen.
 - **Konsequenz der Fingerprint-Aufnahme:** Weil der globale Quellenstand in jeder Seite
   steht, werden bei jeder Quellenänderung alle Seiten neu geschrieben (`updated` umfasst
   alle bestehenden Modellseiten). Das ist für Git-Diffs noisy, aber macht jede Datei
@@ -86,6 +104,11 @@ keinen Reflexions-Endpunkt.
   Aufrufe nicht denselben Zustand überschreiben. `raw/` wird nie beschrieben.
 - Schreibfehler bei Index/Git werden nicht zu Compile-Fehlern: Dateien bleiben gültig,
   Index und nächster Commit holen nach.
+- **KI-Fragen sind keine Prüfkarten:** Offene Merge-, Typ- und vage Fragen der
+  optionalen Entitätserkennung (Phase 8) stehen im Wiki-Untermenü **Entitäten**, nicht
+  in `reviews/pending-cards.md`. Dort bleiben ausschließlich Seitenkonflikte und
+  unsichere Schreibweisen-Merges aus expliziten Markern; der Text der Prüfkarten weist
+  ausdrücklich auf das Entitäten-Untermenü hin.
 
 ### Reflexions-Chat: getrennter Datenraum, FTS5-Retrieval, keine Embeddings
 
@@ -132,12 +155,15 @@ keinen Reflexions-Endpunkt.
 
 - `/wiki` (Nav „Wiki“): Status, Kompilieren, veraltet-/Prüfkarten-Hinweise, Seitenliste,
   Detailansicht; relative `.md`-Links bleiben im Wiki, externe Links öffnen einen neuen Tab.
+  Seit Phase 8 ergänzt um das Untermenü **Entitäten** (Filter, offene Fragen, Merge/
+  Umbenennen/Typ/Trennen/Ignorieren/Entfernen, manuelles Anlegen, Ignorierliste,
+  Analyse-Status/Aktionen) sowie die Anzeige der erweiterten Zähler und Ordner.
 - `/reflection` (Nav „Reflexion“): Providerauswahl aus hinterlegten Keys mit Warnhinweis
   für externe Anbieter, Chat mit 12-Nachrichten-History und Session-ID, Quellen mit
   Zitatmarkierung, gespeicherte Reflexionen samt Detaildialog, „Neues Gespräch“.
 - Die Chat-Historie bleibt im Browser; gespeichert sind nur die Rohreflexionen.
 
-### Bewusst nicht enthalten (v1)
+### Bewusst nicht enthalten (Phase-6-Stand v1)
 
 - Kein KI-Compiler, keine automatische/Hintergrund-Kompilierung, kein Watcher.
 - Keine Embedding-Erzeugung oder Vektorsuche; keine Quellenauswahl/Gewichtung durch Nutzer.
@@ -145,12 +171,51 @@ keinen Reflexions-Endpunkt.
   Reflexionen über die UI, keine Konflikt-Auflösung per Klick, kein MCP/Scoped-Token.
 - Keine Arcana-/RAG-Nutzung, keine Daten aus Aufgaben/Kalender/anderen Nutzern im Prompt.
 
+### Nachtrag Phase 8: opt-in Entitätserkennung, gespeicherte KI-Daten
+
+- **Der Compiler bleibt KI-frei:** Er ruft zur Kompilierzeit weder ein Modell noch
+  einen Netzwerkdienst auf und startet keine Analyse. Die optionale
+  KI-Entitätserkennung liefert ausschließlich **gespeicherte, gekennzeichnete
+  Registry-Daten** (`wiki/.entity-registry.json` im Vault), und nur wenn der Nutzer sie
+  eingeschaltet hat. Beim Ausschalten werden KI-Entitäten und KI-Aliase ausgeblendet,
+  die Registry bleibt erhalten; explizite Marker und manuell angelegte Entitäten
+  bleiben sichtbar. Ein Modellwechsel löst keine automatische Neu-Analyse aus.
+- **Vier Entitätstypen:** `theme`, `person`, `place`, `organization` mit den Ordnern
+  `wiki/themes/`, `wiki/people/`, `wiki/places/`, `wiki/organizations/` (je
+  `index.md`) und den Musterpräfixen `thema-`, `person-`, `ort-`, `organisation-`.
+  `WikiCounts` enthält zusätzlich `places` und `organizations`; Index, Zweck,
+  Zeitachse, Ereignisse und Muster berücksichtigen sie. Neue optionale explizite
+  Frontmatter-Felder `places`/`organizations`; `tags`/`#hashtag` und
+  `people`/`[[Name]]` bleiben unverändert.
+- **Kennzeichnung:** Entitätsseiten zeigen bei KI-Erwähnungen „KI-erkannt“,
+  Prozentwert (Modell-Selbsteinschätzung, nicht kalibriert), Anbieter und Modell sowie
+  den Quelllink; die Aufschlüsselung nennt „x explizit, y KI“. Frontmatter u. a.
+  `ai_recognized`, `explicit_source_count`, `ai_source_count`, `ai_mention_count`,
+  `origin`, `aliases`, `sources`. Explizite Marker bleiben unmarkiert und autoritativ;
+  manuelle Entitäten heißen „manuell“, Seiten ohne KI-Beteiligung weiterhin „Keine KI“.
+- **Effektive Entitäten und Fingerabdruck:** Explizite Marker werden deterministisch
+  extrahiert und nur per Name oder gespeichertem `explicitLabels` mit Registry-Daten
+  verbunden; ein KI-Alias vereinnahmt keinen expliziten Marker. Der Entity-Fingerprint
+  (Registry + `enabled` + zulässige Quellpfade, ohne Analysefortschritt) fließt in den
+  Compiler-Zustand ein, sodass `stale` auch reine Entitäts-/Einstellungsänderungen
+  erkennt. Ein Lauf ohne Änderungen bleibt byte-identisch.
+- **Quellen/Datenschutz:** Die Entitätserkennung nutzt dieselben Vault-Quellen (ohne
+  `reflection`/`audio`); `local_only`-Transkripte nur mit separatem Opt-in. Externe
+  Anbieter nur nach ausdrücklicher Freigabe und UI-Warnung.
+- **Schema:** Migration `0029` ergänzt nur die Einstellungstabellen
+  `user_ai_model_settings` und `user_entity_ai_settings` (`SCHEMA_VERSION = 27`,
+  30 Migrationen, 34 Tabellen); Entitätsdaten bleiben im Vault. Details:
+  [ADR 0011](0011-ki-entitaetserkennung-und-modellwahl.md) und
+  [Phase-8-Bericht](../plans/phase-8-ki-entitaetserkennung.md).
+
 ## Konsequenzen
 
 - Wiki und Prüfkarten sind vollständig aus Dateien und Quellen reproduzierbar; ein
   Neuaufbau ist jederzeit möglich, und Nutzeränderungen gehen nicht verloren.
-- Der Compiler ist ohne KI lauffähig und damit offline, kostenlos und deterministisch;
-  KI wird nur für den Reflexions-Chat genutzt. Das senkt Fehlerflächen und Kosten.
+- Der Compiler ist ohne KI lauffähig und damit offline, kostenlos und deterministisch.
+  KI wird für den Reflexions-Chat und – opt-in – für die Entitätserkennung genutzt;
+  deren Ergebnisse sind gespeicherte, gekennzeichnete Registry-Daten und keine
+  Compiler-Aufrufe. Das senkt Fehlerflächen und Kosten.
 - Alle abgeleiteten Seiten ändern sich mit dem Quellen-Fingerprint; Git-Diffs sind
   dadurch umfangreicher als bei selektiver Aktualisierung. Das wird für die eindeutige
   Provenienz bewusst in Kauf genommen.
@@ -158,6 +223,9 @@ keinen Reflexions-Endpunkt.
   Raw ist unveränderlich, Wiki darf neu erzeugt werden (außer Nutzeränderungen),
   Reflexionen sind unveränderliche Gesprächsprotokolle und kein Wissensinput.
 - Externe Anbieter (Gemini/DeepSeek) erhalten die ausgewählten Vault-Auszüge; das ist die
-  bewusste Nutzerentscheidung aus Phase 2 mit UI-Warnung, kein Serverzwang.
-- Offen für Phase 7: Betriebs-/Backup-/Restore-/Purge-Konzept, ARM64-/Docker-Smoke,
-  Performance-/Speichercheck, optionale MCP-Schicht nur mit Scoped-Token/Revocation.
+  bewusste Nutzerentscheidung aus Phase 2 mit UI-Warnung, kein Serverzwang. Seit Phase 8
+  gilt das auch für die Entitätsanalyse, dort nur nach Opt-in, Freigabe des Anbieters
+  und – bei `local_only`-Transkripten – gesondertem Opt-in.
+- Die optionale Entitäts-Registry liegt im Vault (Git-versioniert, Klartext innerhalb
+  der Vault-Schutzgrenze) und ist owner-only. Offen bleiben lokale Embeddings, der
+  UI-Cutover der Bestandsansichten und MCP (nur mit Scoped-Token/Revocation-Konzept).

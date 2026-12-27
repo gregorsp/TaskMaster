@@ -407,7 +407,7 @@ export function VaultMigrationSection() {
   const runFailedCount = run?.failed ?? 0;
 
   return (
-    <Paper sx={{ p: 3, mb: 3 }} variant="outlined">
+    <Paper id="vault-migration" sx={{ p: 3, mb: 3, scrollMarginTop: "84px" }} variant="outlined">
       <Typography variant="h6" gutterBottom>
         Privater Vault
       </Typography>

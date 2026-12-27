@@ -15,7 +15,11 @@ export const GWDG_ALLOWED_MODELS = new Set([
   "deepseek-v4-flash-0731",
 ]);
 
-/** Für Reflexion/Mentoring ausdrücklich gesperrt (Projektentscheidung). */
+/**
+ * Für die automatische Zweck-Zuordnung (solange keine Modellwahl gespeichert
+ * ist) werden diese Modelle nicht für Reflexion/Synthese gewählt. Eine
+ * ausdrückliche Nutzerwahl ist seit Phase 8 zulässig, die UI warnt dann.
+ */
 export const GWDG_REFLECTION_FORBIDDEN = new Set([
   "eurollm-22b-instruct-2512",
   "deepseek-v4-flash-0731",
@@ -30,10 +34,21 @@ const GWDG_PURPOSE_ORDER: Record<AiPurpose, string[]> = {
   synthesis: ["glm-5.3-flash", "qwen3.5-397b-a17b"],
   reflection: ["glm-5.3-flash", "qwen3.5-397b-a17b"],
   audio_test: ["qwen3-omni-30b-a3b-instruct"],
+  entity_extraction: ["qwen3.6-35b-a3b", "glm-5.3-flash", "qwen3.8-27b", "qwen3.5-397b-a17b"],
 };
 
 export const GEMINI_DEFAULT_MODEL = "gemini-2.5-flash";
 export const DEEPSEEK_DEFAULT_MODEL = "deepseek-chat";
+/** Empfohlenes Standardmodell für die KI-Entitätserkennung (kein Benchmark). */
+export const GWDG_RECOMMENDED_MODEL = "qwen3.6-35b-a3b";
+export const GWDG_RECOMMENDED_ALTERNATIVES = ["glm-5.3-flash", "qwen3.8-27b", "qwen3.5-397b-a17b"];
+export const GWDG_WARN_MODELS = new Set(["eurollm-22b-instruct-2512", "deepseek-v4-flash-0731"]);
+
+export function recommendedModelForProvider(provider: "gwdg" | "gemini" | "deepseek"): string {
+  if (provider === "gwdg") return GWDG_RECOMMENDED_MODEL;
+  if (provider === "gemini") return GEMINI_DEFAULT_MODEL;
+  return DEEPSEEK_DEFAULT_MODEL;
+}
 
 const BLOCKED_SERVICE_IDS = new Set(["saia-fs", "saia-agent"]);
 
@@ -75,6 +90,97 @@ export function isGwdgRowBlocked(row: GwdgModelRow, purpose?: AiPurpose): boolea
   if (BLOCKED_SERVICE_IDS.has(id)) return true;
   if ((purpose === "reflection" || purpose === "synthesis") && GWDG_REFLECTION_FORBIDDEN.has(id)) return true;
   return false;
+}
+
+/**
+ * Harte Sicherheitsgrenzen für die freie Modellwahl (Phase 8): extern
+ * markierte Modelle, Bridge-/Service-IDs bleiben gesperrt. Die frühere
+ * Allowlist ist nur noch Empfehlung, daher wird sie hier nicht geprüft.
+ */
+export function gwdgRowBlockReason(row: GwdgModelRow): "external" | "not_ready" | null {
+  const id = typeof row.id === "string" ? row.id : "";
+  const name = typeof row.name === "string" ? row.name : "";
+  if (!id) return "not_ready";
+  if (row.external === true || row.external === "true" || row.external === 1) return "external";
+  if (/external/i.test(id) || /external/i.test(name)) return "external";
+  if (id.startsWith("bridge/")) return "external";
+  if (BLOCKED_SERVICE_IDS.has(id)) return "external";
+  if (row.status !== "ready") return "not_ready";
+  return null;
+}
+
+/** Grobe Chat-/Text-Filterung für Modelllisten; Nicht-Chat-Modelle werden ausgeblendet. */
+export function isChatTextModelRow(row: { id: string; name?: string; input?: unknown; output?: unknown }): boolean {
+  const label = `${row.id} ${row.name ?? ""}`;
+  if (/(embed|embedding|dall-?e|image|imagen|flux|stable-?diffusion|whisper|tts|text-to-speech|speech|transcri|audio-?only|moderation|rerank|guard)/i.test(label)) {
+    return false;
+  }
+  const input = Array.isArray(row.input) ? row.input.map(String) : [];
+  const output = Array.isArray(row.output) ? row.output.map(String) : [];
+  if (output.length > 0 && !output.some((item) => /text/i.test(item))) return false;
+  if (input.length > 0 && !input.some((item) => /text/i.test(item))) return false;
+  return true;
+}
+
+/**
+ * Löst ein ausdrücklich gewähltes GWDG-Modell auf. Kein Fallback: ist es
+ * nicht vorhanden, nicht bereit, extern oder für Tools ungeeignet, gibt es
+ * eine klare Fehlermeldung.
+ */
+export function resolveExplicitGwdgModel(
+  rows: GwdgModelRow[],
+  modelId: string,
+  options: { purpose?: AiPurpose; hasTools?: boolean } = {}
+): string {
+  const matches = rows.filter((row) => row.id === modelId);
+  if (matches.length === 0) {
+    throw new AiFailure({
+      code: "AI_MODEL_UNAVAILABLE",
+      httpStatus: 409,
+      retryable: false,
+      provider: "gwdg",
+      message: "Das gewählte GWDG-Modell ist beim Anbieter nicht verfügbar. Bitte in den Einstellungen ein anderes Modell wählen.",
+    });
+  }
+  if (matches.length > 1) {
+    throw new AiFailure({
+      code: "AI_MODEL_UNAVAILABLE",
+      httpStatus: 409,
+      retryable: false,
+      provider: "gwdg",
+      message: "Das gewählte GWDG-Modell ist im Katalog nicht eindeutig. Bitte ein anderes Modell wählen.",
+    });
+  }
+  const row = matches[0];
+  const blocked = gwdgRowBlockReason(row);
+  if (blocked === "external") {
+    throw new AiFailure({
+      code: "AI_MODEL_NOT_ALLOWED",
+      httpStatus: 400,
+      retryable: false,
+      provider: "gwdg",
+      message: "Extern markierte GWDG-Modelle sind gesperrt. Bitte ein anderes Modell wählen.",
+    });
+  }
+  if (blocked === "not_ready") {
+    throw new AiFailure({
+      code: "AI_MODEL_UNAVAILABLE",
+      httpStatus: 409,
+      retryable: false,
+      provider: "gwdg",
+      message: `Das gewählte GWDG-Modell ist nicht bereit${row.status ? ` (Status: ${row.status})` : ""}. Bitte ein anderes Modell wählen.`,
+    });
+  }
+  if (options.hasTools && !GWDG_TOOL_CAPABLE.has(modelId)) {
+    throw new AiFailure({
+      code: "AI_MODEL_UNSUPPORTED_TOOLS",
+      httpStatus: 400,
+      retryable: false,
+      provider: "gwdg",
+      message: "Das gewählte Tool-Modell unterstützt keine Werkzeugaufrufe. Bitte in den Einstellungen ein tool-fähiges Modell wählen.",
+    });
+  }
+  return modelId;
 }
 
 export function parseGwdgCatalog(payload: unknown): GwdgModelRow[] {

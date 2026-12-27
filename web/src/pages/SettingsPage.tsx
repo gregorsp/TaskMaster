@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Link as RouterLink } from "react-router-dom";
+import { Link as RouterLink, useLocation } from "react-router-dom";
 import {
   Box, Typography, Paper, Stack, Switch, FormControlLabel, Button,
   TextField, MenuItem, Alert, Divider, Link, Chip, Radio, RadioGroup,
@@ -9,6 +9,8 @@ import { useAuth } from "../context/AuthContext";
 import { useNotify } from "../context/NotifyContext";
 import { VaultMigrationSection } from "../components/vault/VaultMigrationSection";
 import { AudioSettingsSection } from "../components/settings/AudioSettingsSection";
+import { AiModelSelector } from "../components/settings/AiModelSelector";
+import { EntityRecognitionSection } from "../components/settings/EntityRecognitionSection";
 import {
   updateDefaultPrivate, updateHabitConfirm, updateTranscriptionLanguage,
   saveAiKey, setAiProvider, clearAiKey, updatePomodoroSettings,
@@ -155,15 +157,31 @@ function detectLegacyAiProvider(key: string, storedProvider: string | null): AiP
 export function SettingsPage() {
   const { user, login } = useAuth();
   const notify = useNotify();
+  const location = useLocation();
   const [defaultPrivate, setDefaultPrivate] = useState(user?.defaultPrivate ?? true);
   const [keyDrafts, setKeyDrafts] = useState<Record<AiProvider, string>>({ gwdg: "", gemini: "", deepseek: "" });
   const [pendingAiAction, setPendingAiAction] = useState<PendingAiAction | null>(null);
   const [autoTranscribe, setAutoTranscribe] = useState(() => localStorage.getItem("taskmaster.autoTranscribe") === "true");
+  // Erhöht sich nach Modell- oder Schlüsseländerungen, damit der Entitäts-Status den
+  // wirksamen Anbieter und Modellnamen sofort neu lädt (ohne automatische Neuanalyse).
+  const [entityRefreshSignal, setEntityRefreshSignal] = useState(0);
   const migrated = useRef(false);
+
+  const bumpEntityRefresh = () => setEntityRefreshSignal((value) => value + 1);
 
   useEffect(() => {
     if (user) setDefaultPrivate(user.defaultPrivate);
   }, [user?.defaultPrivate]);
+
+  // Deeplinks wie /settings#entity-recognition oder /settings#ai-settings scrollen zum Abschnitt.
+  useEffect(() => {
+    if (!location.hash) return;
+    const id = location.hash.slice(1);
+    const frame = window.requestAnimationFrame(() => {
+      document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [location.hash]);
 
   // Einmaliger Umzug: noch im Browser liegende Alt-Schlüssel wandern auf den Server.
   useEffect(() => {
@@ -238,6 +256,7 @@ export function SettingsPage() {
     try {
       const updated = await saveAiKey(provider, key);
       login(updated);
+      bumpEntityRefresh();
       setKeyDrafts((drafts) => ({ ...drafts, [provider]: "" }));
       const defaultNote = wasDefault ? "" : " und als Standardanbieter gesetzt";
       notify(`Schlüssel für ${providerInfo.name} ${hadKey ? "aktualisiert" : "gespeichert"}${defaultNote}`);
@@ -259,6 +278,7 @@ export function SettingsPage() {
     try {
       const updated = await clearAiKey(provider);
       login(updated);
+      bumpEntityRefresh();
       setKeyDrafts((drafts) => ({ ...drafts, [provider]: "" }));
       const defaultNote = wasDefault && updated.aiProvider !== provider ? " – Standardanbieter zurückgesetzt" : "";
       notify(`Schlüssel für ${providerInfo.name} entfernt${defaultNote}`);
@@ -316,12 +336,17 @@ export function SettingsPage() {
         </Typography>
       </Paper>
 
-      <Paper sx={{ p: 3, mb: 3 }} variant="outlined">
+      <Paper
+        id="ai-settings"
+        sx={{ p: 3, mb: 3, scrollMarginTop: "84px" }}
+        variant="outlined"
+      >
         <Typography variant="h6" gutterBottom>KI</Typography>
         <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
           Jeder Nutzer hinterlegt seine eigenen API-Schlüssel. Sie werden verschlüsselt auf dem Server
           gespeichert, nie an den Browser zurückgegeben und nicht im Browser abgelegt. Der Standardanbieter
-          gilt für alle KI-Funktionen.
+          gilt für alle KI-Funktionen. Für jeden Anbieter mit Schlüssel wählst du unten das globale
+          Textmodell und ein Tool-Modell für den Task-Agent.
         </Typography>
         {storedAiProviders.length === 0 ? (
           <Alert severity="info" sx={{ mb: 2 }}>
@@ -343,6 +368,16 @@ export function SettingsPage() {
         <Alert severity="warning" variant="outlined" sx={{ mb: 2 }}>
           <strong>Externe Anbieter:</strong> Wenn du Google Gemini oder DeepSeek als Standard wählst,
           verlassen die Prompt-Inhalte dein Homelab und werden an Google bzw. DeepSeek übertragen.
+        </Alert>
+        <Alert severity="info" variant="outlined" sx={{ mb: 2 }}>
+          <strong>Modellwahl:</strong> Das globale Modell gilt für die Task-KI und den
+          Mindmap-Generator, die Reflexion sowie die KI-Entitätserkennung. Solange du nichts
+          auswählst, bleiben für Task-KI und Reflexion die bisherigen Aufgabenregeln aktiv; die
+          Entitätserkennung nutzt die Empfehlung. Der Task-Agent nutzt dagegen das Tool-Modell.
+          Die Entitätserkennung hat keinen eigenen Modellschalter – sie verwendet das globale
+          Modell ihres Analyse-Anbieters. Es gibt keinen stillen Fallback:
+          Ist ein gespeichertes Modell nicht mehr verfügbar, musst du neu wählen. Eine
+          Modelländerung startet keine automatische Neuanalyse.
         </Alert>
         <RadioGroup
           aria-label="Standardanbieter für KI-Funktionen"
@@ -448,11 +483,19 @@ export function SettingsPage() {
                     </Button>
                   )}
                 </Stack>
+                <AiModelSelector
+                  provider={provider}
+                  providerName={providerInfo.name}
+                  hasKey={hasKey}
+                  onPreferencesChanged={bumpEntityRefresh}
+                />
               </Paper>
             );
           })}
         </RadioGroup>
       </Paper>
+
+      <EntityRecognitionSection refreshSignal={entityRefreshSignal} />
 
       <AudioSettingsSection />
 

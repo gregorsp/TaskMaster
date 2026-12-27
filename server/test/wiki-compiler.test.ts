@@ -264,7 +264,7 @@ describe("Wiki-Compiler", () => {
       compiledAt: null,
       sourceFingerprint: null,
     });
-    expect(before.counts).toEqual({ sources: 0, themes: 0, people: 0, patterns: 0, events: 0, timeline: 0, pages: 0 });
+    expect(before.counts).toEqual({ sources: 0, themes: 0, people: 0, places: 0, organizations: 0, patterns: 0, events: 0, timeline: 0, pages: 0 });
     expect(before.pendingCards).toEqual({ total: 0, conflicts: [], merges: [] });
     expect((await pagesOf()).items).toEqual([]);
 
@@ -273,12 +273,14 @@ describe("Wiki-Compiler", () => {
     expect(result.sourceCount).toBe(0);
     expect(typeof result.compiledAt).toBe("string");
     expect(result.sourceFingerprint).toMatch(/^[0-9a-f]{64}$/);
-    expect(result.counts).toEqual({ sources: 0, themes: 0, people: 0, patterns: 0, events: 0, timeline: 0, pages: 7 });
+    expect(result.counts).toEqual({ sources: 0, themes: 0, people: 0, places: 0, organizations: 0, patterns: 0, events: 0, timeline: 0, pages: 9 });
     expect(result.pendingCards).toEqual({ total: 0, conflicts: [], merges: [] });
     expect(result.added).toEqual([
       "wiki/events/index.md",
+      "wiki/organizations/index.md",
       "wiki/patterns/index.md",
       "wiki/people/index.md",
+      "wiki/places/index.md",
       "wiki/themes/index.md",
       "wiki/timeline/index.md",
     ]);
@@ -287,8 +289,10 @@ describe("Wiki-Compiler", () => {
     expect(result.pages).toEqual([
       "wiki/events/index.md",
       "wiki/index.md",
+      "wiki/organizations/index.md",
       "wiki/patterns/index.md",
       "wiki/people/index.md",
+      "wiki/places/index.md",
       "wiki/purpose.md",
       "wiki/themes/index.md",
       "wiki/timeline/index.md",
@@ -308,8 +312,8 @@ describe("Wiki-Compiler", () => {
     expect(purposeFm).toMatchObject({ kind: "wiki_purpose", generated_by: "taskmaster-wiki-compiler" });
     const log = readDerivedFile(ownerId, "wiki/log.md") as string;
     expect(log).toContain("# Änderungsprotokoll");
-    expect(log).toContain("0 Quellen, 0 Themen, 0 Personen, 0 Muster, 7 Seiten");
-    expect(log).toContain("5 neu, 2 aktualisiert");
+    expect(log).toContain("0 Quellen, 0 Themen, 0 Personen, 0 Orte, 0 Organisationen, 0 Muster, 9 Seiten");
+    expect(log).toContain("7 neu, 2 aktualisiert");
     expect(log).not.toContain("Noch keine Einträge");
     const pending = derivedFm(ownerId, "reviews/pending-cards.md");
     expect(pending).toMatchObject({
@@ -335,13 +339,15 @@ describe("Wiki-Compiler", () => {
 
     // Seitenliste: Index, Zweck, Wiki-Seiten alphabetisch, Protokoll, Prüfkarten.
     const pages = await pagesOf();
-    expect(pages.total).toBe(9);
+    expect(pages.total).toBe(11);
     expect(pages.items.map((item: { path: string }) => item.path)).toEqual([
       "wiki/index.md",
       "wiki/purpose.md",
       "wiki/events/index.md",
+      "wiki/organizations/index.md",
       "wiki/patterns/index.md",
       "wiki/people/index.md",
+      "wiki/places/index.md",
       "wiki/themes/index.md",
       "wiki/timeline/index.md",
       "wiki/log.md",
@@ -376,12 +382,14 @@ describe("Wiki-Compiler", () => {
       sources: 4,
       themes: 3,
       people: 1,
+      places: 0,
+      organizations: 0,
       patterns: 2,
       events: 2,
       timeline: 1,
-      pages: 16,
+      pages: 18,
     });
-    expect(result.added).toHaveLength(14);
+    expect(result.added).toHaveLength(16);
     expect(result.updated).toEqual(["wiki/index.md", "wiki/purpose.md"]);
     expect(result.removed).toEqual([]);
     expect(result.pages).toEqual([
@@ -389,11 +397,13 @@ describe("Wiki-Compiler", () => {
       "wiki/events/2026-11.md",
       "wiki/events/index.md",
       "wiki/index.md",
+      "wiki/organizations/index.md",
       "wiki/patterns/index.md",
       "wiki/patterns/person-anna-meyer.md",
       "wiki/patterns/thema-teamarbeit.md",
       "wiki/people/anna-meyer.md",
       "wiki/people/index.md",
+      "wiki/places/index.md",
       "wiki/purpose.md",
       "wiki/themes/achtsamkeit.md",
       "wiki/themes/fokus.md",
@@ -526,8 +536,8 @@ describe("Wiki-Compiler", () => {
 
     // Protokoll und Prüfkarten.
     const log = readDerivedFile(ownerId, "wiki/log.md") as string;
-    expect(log).toContain("4 Quellen, 3 Themen, 1 Personen, 2 Muster, 16 Seiten");
-    expect(log).toContain("14 neu, 2 aktualisiert, 0 entfernt; Prüfkarten: 0 Konflikte, 0 Merges");
+    expect(log).toContain("4 Quellen, 3 Themen, 1 Personen, 0 Orte, 0 Organisationen, 2 Muster, 18 Seiten");
+    expect(log).toContain("16 neu, 2 aktualisiert, 0 entfernt; Prüfkarten: 0 Konflikte, 0 Merges");
     const pending = readDerivedFile(ownerId, "reviews/pending-cards.md") as string;
     expect(pending).toContain("## Keine offenen Prüfkarten");
     expect(pending).toContain("Quellenstand");
@@ -559,7 +569,7 @@ describe("Wiki-Compiler", () => {
     expect(themeRes.json().body).toContain("# Thema: Teamarbeit");
 
     const pages = await pagesOf();
-    expect(pages.total).toBe(18);
+    expect(pages.total).toBe(20);
     expect(pages.items[0]).toMatchObject({ path: "wiki/index.md", kind: "wiki_index" });
     expect(pages.items[1]).toMatchObject({ path: "wiki/purpose.md", kind: "wiki_purpose" });
     expect(pages.items[pages.items.length - 1]).toMatchObject({ path: "reviews/pending-cards.md", kind: "pending_cards" });
@@ -595,10 +605,12 @@ describe("Wiki-Compiler", () => {
       sources: 2,
       themes: 1,
       people: 0,
+      places: 0,
+      organizations: 0,
       patterns: 0,
       events: 2,
       timeline: 1,
-      pages: 11,
+      pages: 13,
     });
     expect(result.pages).toContain("wiki/events/undatiert.md");
     expect(result.pages).not.toContain("wiki/themes/geheimthema.md");
@@ -630,11 +642,11 @@ describe("Wiki-Compiler", () => {
     expect(nov.body).not.toContain("Notiz ohne Datum");
     const timelineIndex = readDerivedFile(ownerId, "wiki/timeline/index.md") as string;
     expect(timelineIndex).toContain("1 Quelle ohne Datum");
-    expect(readDerivedFile(ownerId, "wiki/log.md")).toContain("2 Quellen, 1 Themen, 0 Personen, 0 Muster, 11 Seiten");
+    expect(readDerivedFile(ownerId, "wiki/log.md")).toContain("2 Quellen, 1 Themen, 0 Personen, 0 Orte, 0 Organisationen, 0 Muster, 13 Seiten");
 
     const pages = await pagesOf();
     expect(pages.items.map((item: { path: string }) => item.path)).toContain("wiki/events/undatiert.md");
-    expect(pages.total).toBe(13);
+    expect(pages.total).toBe(15);
 
     // Raw unverändert inkl. Reflexion.
     expect(snapshotDir(ownerId, "raw")).toEqual(rawBefore);
@@ -719,7 +731,7 @@ describe("Wiki-Compiler", () => {
     expect(second.added).toEqual(["wiki/events/2026-12.md"]);
     // Der globale Quellen-Fingerprint steht in jeder Seite; daher werden alle
     // bestehenden Seiten neu geschrieben, sobald sich der Quellenstand ändert.
-    expect(second.updated).toHaveLength(10);
+    expect(second.updated).toHaveLength(12);
     expect(second.updated).not.toContain("wiki/events/2026-12.md");
     expect(second.updated).toEqual(
       expect.arrayContaining([
@@ -738,10 +750,12 @@ describe("Wiki-Compiler", () => {
       sources: 2,
       themes: 1,
       people: 0,
+      places: 0,
+      organizations: 0,
       patterns: 0,
       events: 2,
       timeline: 1,
-      pages: 11,
+      pages: 13,
     });
     expect(second.compiledAt).not.toBe(first.compiledAt);
     expect(second.sourceFingerprint).not.toBe(first.sourceFingerprint);
@@ -757,8 +771,8 @@ describe("Wiki-Compiler", () => {
     const log2 = readDerivedFile(ownerId, "wiki/log.md") as string;
     expect(log2.startsWith(log1.trimEnd())).toBe(true);
     expect(log2.length).toBeGreaterThan(log1.length);
-    expect(log2).toContain("2 Quellen, 1 Themen, 0 Personen, 0 Muster, 11 Seiten");
-    expect(log2).toContain("1 neu, 10 aktualisiert, 0 entfernt; Prüfkarten: 0 Konflikte, 0 Merges");
+    expect(log2).toContain("2 Quellen, 1 Themen, 0 Personen, 0 Orte, 0 Organisationen, 0 Muster, 13 Seiten");
+    expect(log2).toContain("1 neu, 12 aktualisiert, 0 entfernt; Prüfkarten: 0 Konflikte, 0 Merges");
 
     // Kein dritter Protokolleintrag bei erneutem Lauf.
     const third = await compileOk();
@@ -821,7 +835,7 @@ describe("Wiki-Compiler", () => {
     expect(status).toMatchObject({ compiled: true, stale: false, sourceCount: 2, compiledSourceCount: 2 });
     expect(status.pendingCards.conflicts).toHaveLength(1);
     expect(status.pendingCards.total).toBe(1);
-    expect(status.counts).toMatchObject({ sources: 2, themes: 1, pages: 11 });
+    expect(status.counts).toMatchObject({ sources: 2, themes: 1, pages: 13 });
 
     // Ein weiterer Lauf ohne Änderungen bleibt ein No-op (kein Protokoll-Spam).
     const logAtConflict = readDerivedFile(ownerId, "wiki/log.md") as string;
@@ -1039,7 +1053,7 @@ describe("Wiki-Compiler", () => {
     await writeRawEntry(otherId, { date: "2026-11-12", title: "Eigene Notiz", tags: ["Eigenes"], body: "Text." });
     const otherCompiled = await compileOk(otherToken);
     expect(otherCompiled.sourceCount).toBe(1);
-    expect(otherCompiled.counts).toMatchObject({ themes: 1, pages: 10 });
+    expect(otherCompiled.counts).toMatchObject({ themes: 1, pages: 12 });
     expect(otherCompiled.pages).not.toContain("wiki/themes/geheimprojekt.md");
     const otherIndex = readDerivedFile(otherId, "wiki/index.md") as string;
     expect(otherIndex).not.toContain("Geheime Notiz");

@@ -5,7 +5,8 @@
  * Aufruf: node scripts/docker-smoke.mjs [baseUrl]
  * Erwartet einen frisch gestarteten Server mit leerer/temporärer DB (AUTO_MIGRATE=true).
  * Prüft Health/Schema, SPA-Auslieferung, Auth-Schutz, Vault-Anlage, Wiki-Kompilierung
- * (inkl. No-op und Konflikt-/Pfadfehler) und die Reflexionsroute ohne KI-Key.
+ * (inkl. No-op und Konflikt-/Pfadfehler), Entitäten-/Modell-API ohne KI-Key und die
+ * Reflexionsroute ohne KI-Key.
  */
 const base = (process.argv[2] ?? "http://127.0.0.1:18080").replace(/\/+$/, "");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -57,7 +58,7 @@ async function main() {
   check("Server erreichbar (/api/health)", Boolean(health));
   if (!health) return;
 
-  check("Schema-Version 26", health.schemaVersion === 26, `schemaVersion=${health.schemaVersion}`);
+  check("Schema-Version 27", health.schemaVersion === 27, `schemaVersion=${health.schemaVersion}`);
   check("keine offene Migration", health.migrationRequired === false);
   check("Status ok", health.status === "ok", String(health.status));
 
@@ -71,9 +72,11 @@ async function main() {
   const unauthStatus = await request("GET", "/api/vault/wiki/status");
   const unauthCompile = await request("POST", "/api/vault/wiki/compile", { body: {} });
   const unauthChat = await request("POST", "/api/vault/reflections/chat", { body: { message: "Hallo" } });
+  const unauthEntities = await request("GET", "/api/vault/entities");
   check("Wiki-Status ohne Login = 401", unauthStatus.status === 401, `status=${unauthStatus.status}`);
   check("Wiki-Compile ohne Login = 401", unauthCompile.status === 401, `status=${unauthCompile.status}`);
   check("Reflexion ohne Login = 401", unauthChat.status === 401, `status=${unauthChat.status}`);
+  check("Entitäten ohne Login = 401", unauthEntities.status === 401, `status=${unauthEntities.status}`);
 
   // Registrierung + Login mit synthetischem Konto.
   const stamp = Date.now();
@@ -157,6 +160,50 @@ async function main() {
     "Pfad-Traversal = 400 VAULT_PATH_INVALID",
     traversal.status === 400 && traversal.data?.error?.code === "VAULT_PATH_INVALID",
     `status=${traversal.status} ${traversal.data?.error?.code ?? ""}`
+  );
+
+  // Phase 8: Modellliste/Entitäten-API ohne KI-Key, manuelles Anlegen + Auto-Kompilierung.
+  const models = await request("GET", "/api/auth/me/ai-models?provider=gwdg", { token });
+  check(
+    "Modellliste ohne Key = Hinweisstatus",
+    models.status === 200 && models.data?.hasKey === false && Array.isArray(models.data?.models) && models.data.models.length === 0,
+    `status=${models.status} hasKey=${models.data?.hasKey}`
+  );
+  const entityBefore = await request("GET", "/api/vault/entities", { token });
+  check(
+    "Entitäten-Status (opt-in aus, Quelle erkannt)",
+    entityBefore.status === 200 &&
+      entityBefore.data?.settings?.enabled === false &&
+      entityBefore.data?.summary?.sourcesTotal === 1 &&
+      Array.isArray(entityBefore.data?.entities),
+    `status=${entityBefore.status} sources=${entityBefore.data?.summary?.sourcesTotal}`
+  );
+  const entityWithoutKey = await request("PUT", "/api/vault/entities/settings", { token, body: { enabled: true } });
+  check(
+    "KI-Erkennung ohne Key = 400 AI_KEY_MISSING",
+    entityWithoutKey.status === 400 && entityWithoutKey.data?.error?.code === "AI_KEY_MISSING",
+    `status=${entityWithoutKey.status} ${entityWithoutKey.data?.error?.code ?? ""}`
+  );
+  const manualEntity = await request("POST", "/api/vault/entities/manual", {
+    token,
+    body: { name: "Smoke Person", type: "person", aliases: ["Smoke"] },
+  });
+  check(
+    "manuelle Entität anlegen",
+    manualEntity.status === 201 && manualEntity.data?.entities?.some((entity) => entity.name === "Smoke Person"),
+    `status=${manualEntity.status} ${manualEntity.data?.error?.code ?? ""}`
+  );
+  const manualPage = await request(
+    "GET",
+    `/api/vault/wiki/page?path=${encodeURIComponent("wiki/people/smoke-person.md")}`,
+    { token }
+  );
+  check(
+    "manuelle Entität automatisch kompiliert (nicht KI-markiert)",
+    manualPage.status === 200 &&
+      manualPage.data?.frontmatter?.origin === "manual" &&
+      !manualPage.data?.body?.includes("KI-erkannt"),
+    `status=${manualPage.status}`
   );
 
   // Reflexion ohne KI-Key: klarer 400er, keine Rohdatei; manipulierte History wird abgelehnt.

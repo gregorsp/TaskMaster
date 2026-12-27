@@ -204,6 +204,13 @@
       "when": 1794900000000,
       "tag": "0028_task_agent_proposals",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "6",
+      "when": 1795000000000,
+      "tag": "0029_entity_ai_and_model_settings",
+      "breakpoints": true
     }
   ]
 }

@@ -27,7 +27,9 @@ import {
   transcriptSegments,
   transcriptionJobs,
   userAiKeys,
+  userAiModelSettings,
   userAudioSettings,
+  userEntityAiSettings,
   users,
   vaultAudioBlobs,
   vaultMigrationItems,
@@ -268,6 +270,8 @@ export async function deleteUser(id: string): Promise<boolean> {
     tx.delete(aiJobs).where(eq(aiJobs.userId, id)).run();
     tx.delete(aiDailyUsage).where(eq(aiDailyUsage.userId, id)).run();
     tx.delete(userAiKeys).where(eq(userAiKeys.userId, id)).run();
+    tx.delete(userAiModelSettings).where(eq(userAiModelSettings.userId, id)).run();
+    tx.delete(userEntityAiSettings).where(eq(userEntityAiSettings.userId, id)).run();
     tx.delete(vaultMigrationItems).where(eq(vaultMigrationItems.userId, id)).run();
     tx.delete(vaultMigrationRuns).where(eq(vaultMigrationRuns.userId, id)).run();
     tx.delete(vaultMigrationSettings).where(eq(vaultMigrationSettings.userId, id)).run();
