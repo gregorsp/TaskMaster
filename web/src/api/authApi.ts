@@ -14,6 +14,8 @@ export const DEFAULT_POMODORO_SETTINGS: PomodoroSettings = {
   workMinutes: 25, shortBreakMinutes: 5, longBreakMinutes: 15, longBreakEvery: 4, sound: true,
 };
 
+export type AiProvider = "gwdg" | "gemini" | "deepseek";
+
 export interface User {
   id: string;
   username: string;
@@ -26,7 +28,11 @@ export interface User {
   confirmHabitCompletion: boolean;
   transcriptionLanguage: string;
   defaultPrivate: boolean;
-  aiProvider: "gemini" | "deepseek" | null;
+  /** Standardanbieter für alle KI-Funktionen. */
+  aiProvider: AiProvider | null;
+  /** Nur Statusflags pro Anbieter – die Schlüssel selbst verlassen den Server nie. */
+  aiKeys: Record<AiProvider, boolean>;
+  /** Legacy-Aggregat für ältere Aufrufer. */
   hasAiKey: boolean;
 }
 
@@ -126,12 +132,19 @@ export async function updateDefaultPrivate(defaultPrivate: boolean): Promise<Use
   return data.user;
 }
 
-export async function saveAiKey(provider: "gemini" | "deepseek", key: string): Promise<User> {
+export async function saveAiKey(provider: AiProvider, key: string): Promise<User> {
   const { data } = await client.put<{ user: User }>("/auth/me/ai-key", { provider, key });
   return data.user;
 }
 
-export async function clearAiKey(): Promise<User> {
-  const { data } = await client.delete<{ user: User }>("/auth/me/ai-key");
+export async function setAiProvider(provider: AiProvider): Promise<User> {
+  const { data } = await client.put<{ user: User }>("/auth/me/ai-provider", { provider });
+  return data.user;
+}
+
+export async function clearAiKey(provider?: AiProvider): Promise<User> {
+  const { data } = await client.delete<{ user: User }>("/auth/me/ai-key", {
+    params: provider ? { provider } : undefined,
+  });
   return data.user;
 }

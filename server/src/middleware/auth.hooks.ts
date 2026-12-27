@@ -11,12 +11,28 @@ export async function authGuard(request: FastifyRequest, reply: FastifyReply) {
     // Rollen und Existenz nicht aus dem Token-Snapshot übernehmen: Eine
     // Demotion oder Löschung soll sofort greifen, nicht erst nach Ablauf des
     // Access-Tokens.
-    const row = getDb()
-      .select({ id: users.id, isAdmin: users.isAdmin, tokenVersion: users.tokenVersion })
-      .from(users)
-      .where(eq(users.id, payload.id))
-      .get();
-    if (!row || (payload.tv ?? 0) !== row.tokenVersion) throw new Error("Invalid session");
+    let row: { id: string; isAdmin: boolean; tokenVersion?: number } | undefined;
+    try {
+      row = getDb()
+        .select({ id: users.id, isAdmin: users.isAdmin, tokenVersion: users.tokenVersion })
+        .from(users)
+        .where(eq(users.id, payload.id))
+        .get();
+    } catch (error) {
+      // Upgrade-Pfad: Im Maintenance-Modus kann die DB noch vor Migration 0023
+      // stehen. Dann bleibt die Rollenprüfung aktiv, nur der Token-Vergleich
+      // entfällt, bis der Admin die Migration angestoßen hat.
+      if (!String((error as Error).message).includes("token_version")) throw error;
+      row = getDb()
+        .select({ id: users.id, isAdmin: users.isAdmin })
+        .from(users)
+        .where(eq(users.id, payload.id))
+        .get();
+    }
+    if (!row) throw new Error("User not found");
+    if (typeof row.tokenVersion === "number" && (payload.tv ?? 0) !== row.tokenVersion) {
+      throw new Error("Invalid session");
+    }
 
     request.user = { id: row.id, isAdmin: row.isAdmin };
   } catch {

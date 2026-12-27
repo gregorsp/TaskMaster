@@ -11,6 +11,7 @@ import { startTranscriptionScheduler, stopTranscriptionScheduler } from "./modul
 import { seedDefaultContexts } from "./modules/contexts/contexts.service.js";
 import { reconcileNextSteps } from "./modules/tasks/tasks.service.js";
 import { assertInitialAdminPassword } from "./lib/startupGuards.js";
+import { startAiQueue, stopAiQueue } from "./modules/ai/queue.js";
 
 const KEYLEN = 64;
 
@@ -99,6 +100,7 @@ async function main() {
    */
   const restartAfterMigration = () => {
     console.log("Migration abgeschlossen – Neustart für den Normalbetrieb.");
+    stopAiQueue();
     stopTranscriptionScheduler();
     stopAutoSave();
     saveDb();
@@ -110,6 +112,7 @@ async function main() {
 
   const gracefulShutdown = async () => {
     app.log.info("Shutting down...");
+    stopAiQueue();
     stopTranscriptionScheduler();
     await app.close();
     stopAutoSave();
@@ -126,6 +129,7 @@ async function main() {
     const mode = migrationMode ? "maintenance (migration required)" : "normal";
     console.log(`Server running on http://0.0.0.0:${config.port} (${mode})`);
     if (!migrationMode) {
+      startAiQueue();
       startTranscriptionScheduler((message) => console.log(`[transcription] ${message}`));
     }
   } catch (err) {

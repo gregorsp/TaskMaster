@@ -32,6 +32,7 @@
 ## Funktionen (implementiert)
 
 - **Nutzer & Rollen** – Registrierung, Login und Admin-Rollen; Admins verwalten Nutzer (Rolle, Kapazität, Stammdaten) und können **keine fremden Passwörter zurücksetzen**
+- **KI-Anbieter** – freie Wahl zwischen GWDG Academic Cloud (SAIA), Google Gemini und DeepSeek; eigene, serverseitig verschlüsselte Keys pro Nutzer; persistente Queue mit 1 Req/s, Tagesbudget und 429-/Retry-After-Handling
 - **Aufgaben** – Titel, Beschreibung, Fälligkeit (Datum + optionale Uhrzeit), mehrere Verantwortliche, Kategorien (Tags)
 - **Aufgaben-Hierarchie** – Subtasks (Parent/Child) mit Baumansicht und Blockierung des Abschlusses bei offenen Kind-Aufgaben
 - **Aufgaben-Verknüpfungen** – bidirektionale Links zwischen Aufgaben mit interaktivem Graph (DAG, via @xyflow/react)
@@ -256,6 +257,11 @@ Unter CasaOS setzt du dieselben Variablen in den App-Einstellungen des Container
 | `TRANSCRIBE_BUDGET_MINUTES` | `240` | Zeitbudget eines Laufs |
 | `TRANSCRIBE_JOB_MINUTES` | `120` | Rechenzeit-Obergrenze pro Aufnahme |
 | `MODEL_DIR` | `<DB_PATH>/models` | Ablage des Sprachmodells (nur bei Server-Transkription) |
+| `AI_MAX_REQUESTS_PER_SECOND` | `1` | Globales Token-Bucket für Provider-Anfragen (inkl. GWDG-Modellkatalog) |
+| `AI_MAX_ATTEMPTS` | `3` | Maximale Versuche pro KI-Job inklusive erstem Versuch |
+| `AI_DAILY_REQUEST_LIMIT` | `800` | Lokales Tagesbudget pro Nutzer und KI-Anbieter (zählt jeden Provider-HTTP-Aufruf) |
+| `AI_MAX_RETRY_AFTER_SEC` | `60` | Längste automatische Wartezeit bei 429/Retry-After; längere Werte werden als Fehler mit Retry-After gemeldet |
+| `AI_REQUEST_TIMEOUT_MS` | `120000` | Timeout eines einzelnen Provider-HTTP-Aufrufs |
 
 Erläuterungen:
 
@@ -264,6 +270,9 @@ Erläuterungen:
 - **`PLAYBACK_TOKEN_SECRET`** trennt die Signatur kurzlebiger Audio-Abspiel-URLs vom
   Login-Token. Ohne eigenen Wert wird ein domänengetrennter Schlüssel aus `JWT_SECRET`
   abgeleitet; eine eigene Rotation ist damit unabhängig möglich.
+- **KI-Schlüssel** stehen bewusst **nicht** in Umgebungsvariablen. Jeder Nutzer hinterlegt
+  seine eigenen Schlüssel für GWDG SAIA, Google Gemini und DeepSeek in den Einstellungen;
+  sie werden AES-256-GCM-verschlüsselt auf dem Server gespeichert und nie zurückgegeben.
 - **Admin-Grenze:** Admins können fremde Konten nicht per Passwortreset übernehmen und
   sehen in Übersichten/Statistiken nur ihre eigenen Notizen, Aufnahmen, Meditationen und
   Aufgabenstatistiken. Geteilte Aufgaben und Kalender bleiben wie beschrieben sichtbar.
@@ -274,6 +283,27 @@ Erläuterungen:
   zuvor ausgestellte Access- und Refresh-Tokens werden sofort ungültig.
 - **Antwort-Cache:** API-Antworten und Audio-Streams tragen `Cache-Control: no-store`;
   öffentliche Avatare behalten ihr eigenes Cache-Control.
+
+### KI-Anbieter und Warteschlange
+
+In den Einstellungen wählt jeder Nutzer seinen Standardanbieter und hinterlegt eigene
+API-Schlüssel:
+
+- **GWDG Academic Cloud (SAIA)** – ausschließlich die statisch freigegebene Liste interner
+  Modelle; `GET /v1/models` wird dynamisch auf `status: "ready"` geprüft, `(External)`-Modelle,
+  Service-IDs und nicht gelistete Modelle werden technisch abgelehnt. Arcana/`saia-rag` wird
+  nicht verwendet. Für Reflexion/Mentoring sind EuroLLM und DeepSeek V4 Flash gesperrt.
+- **Google Gemini** und **DeepSeek** – ausdrücklich wählbare externe Anbieter. Prompt-Inhalte
+  verlassen dann das Homelab; die Einstellungsseite weist darauf hin. Es gibt keinen
+  automatischen Anbieter-Fallback.
+
+Alle KI-Aufrufe laufen über eine persistente SQLite-Warteschlange (`ai_jobs`): Prompt und
+Ergebnis sind verschlüsselt gespeichert, der Prompt wird nach Abschluss gelöscht, Ergebnisse
+werden nach 24 h aufgeräumt. Ein globales Token-Bucket drosselt auf standardmäßig 1 Anfrage/s;
+zusätzlich gilt ein lokales Tagesbudget pro Nutzer und Anbieter (Default 800). 429-Antworten
+mit `Retry-After`, `x-ratelimit-scope` und `x-should-retry` werden ausgewertet; 5xx/Netzwerkfehler
+werden begrenzt wiederholt, 4xx-Fehler nicht. Die bestehenden Endpunkte `/api/tasks/ai-describe`
+und `/api/tasks/ai-mindmap` nutzen diesen Pfad.
 - **`docker-compose.yml`** ist vollständig kommentiert (Ports, Volume, Healthcheck,
   Neustart-Verhalten) und unterstützt beide Betriebsarten: Image-Pull und lokalen Build.
 - **`server/src/config.ts`** validiert die Variablen beim Start (zod): ungültige Werte

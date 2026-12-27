@@ -133,8 +133,16 @@ const envSchema = z.object({
    * Verzeichnis für heruntergeladene Modelle. Default: <DB_PATH-Verzeichnis>/models
    */
   MODEL_DIR: z.string().optional(),
-  GEMINI_API_KEY: z.string().optional(),
-  DEEPSEEK_API_KEY: z.string().optional(),
+  /** Globales Token-Bucket für KI-Anfragen (Anfragen pro Sekunde). */
+  AI_MAX_REQUESTS_PER_SECOND: z.coerce.number().min(0.1).max(100).default(1),
+  /** Maximale Versuche pro KI-Job inklusive erstem Versuch. */
+  AI_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(3),
+  /** Lokales Tagesbudget pro KI-Anbieter (ergänzt die echten Anbieter-Limits). */
+  AI_DAILY_REQUEST_LIMIT: z.coerce.number().int().min(1).max(100_000).default(800),
+  /** Längste Wartezeit, die ein Job bei 429/Retry-After automatisch abwartet. */
+  AI_MAX_RETRY_AFTER_SEC: z.coerce.number().int().min(1).max(3600).default(60),
+  /** Timeout eines einzelnen Provider-HTTP-Aufrufs. */
+  AI_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(1000).max(600_000).default(120_000),
 });
 
 const parsed = envSchema.parse(process.env);
@@ -196,9 +204,11 @@ export const config = {
   transcribeBudgetMs: parsed.TRANSCRIBE_BUDGET_MINUTES * 60_000,
   /** Obergrenze pro Job in ms */
   transcribeJobLimitMs: parsed.TRANSCRIBE_JOB_MINUTES * 60_000,
-  /** Verzeichnis für Modelldateien (im Test ein temp-Verzeichnis pro Prozess) */
-  geminiApiKey: parsed.GEMINI_API_KEY,
-  deepseekApiKey: parsed.DEEPSEEK_API_KEY,
+  aiMaxRequestsPerSecond: parsed.AI_MAX_REQUESTS_PER_SECOND,
+  aiMaxAttempts: parsed.AI_MAX_ATTEMPTS,
+  aiDailyRequestLimit: parsed.AI_DAILY_REQUEST_LIMIT,
+  aiMaxRetryAfterSec: parsed.AI_MAX_RETRY_AFTER_SEC,
+  aiRequestTimeoutMs: parsed.AI_REQUEST_TIMEOUT_MS,
   modelsDir:
     parsed.MODEL_DIR ||
     (parsed.NODE_ENV === "test"

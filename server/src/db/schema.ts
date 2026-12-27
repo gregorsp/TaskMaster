@@ -18,11 +18,14 @@ export const users = sqliteTable("users", {
    * Der Server wendet sie an, wenn ein `POST /api/tasks` kein `isPrivate` mitschickt.
    */
   defaultPrivate: integer("default_private", { mode: "boolean" }).notNull().default(true),
-  /** KI-Anbieter des gespeicherten Schlüssels ("gemini" | "deepseek"). */
+  /**
+   * Standard-KI-Anbieter ("gwdg" | "gemini" | "deepseek"). Die zugehörigen
+   * Schlüssel liegen pro Anbieter in `user_ai_keys`.
+   */
   aiProvider: text("ai_provider"),
   /**
-   * Verschlüsselter KI-API-Schlüssel (AES-256-GCM, Schlüssel aus JWT_SECRET
-   * abgeleitet). Wird nie im Klartext an den Client zurückgegeben.
+   * Legacy-Spalte aus der Einzel-Schlüssel-Zeit. Migration 0024 verschiebt
+   * vorhandene Schlüssel nach `user_ai_keys` und leert diese Spalte.
    */
   aiKeyEncrypted: text("ai_key_encrypted"),
   /**
@@ -32,6 +35,65 @@ export const users = sqliteTable("users", {
   tokenVersion: integer("token_version").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
 });
+
+/** Ein verschlüsselter API-Schlüssel pro Nutzer und KI-Anbieter. */
+export const userAiKeys = sqliteTable(
+  "user_ai_keys",
+  {
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    provider: text("provider").notNull(),
+    encryptedKey: text("encrypted_key").notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.userId, table.provider] })]
+);
+
+/** Persistente Warteschlange für KI-Aufrufe (Prompt/Antwort verschlüsselt). */
+export const aiJobs = sqliteTable(
+  "ai_jobs",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    provider: text("provider").notNull(),
+    purpose: text("purpose").notNull(),
+    status: text("status").notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    maxAttempts: integer("max_attempts").notNull().default(3),
+    nextAttemptAt: integer("next_attempt_at", { mode: "timestamp_ms" }).notNull(),
+    requestEncrypted: text("request_encrypted"),
+    resultEncrypted: text("result_encrypted"),
+    errorCode: text("error_code"),
+    errorMessage: text("error_message"),
+    httpStatus: integer("http_status"),
+    retryAfterSec: integer("retry_after_sec"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+    startedAt: integer("started_at", { mode: "timestamp_ms" }),
+    finishedAt: integer("finished_at", { mode: "timestamp_ms" }),
+  },
+  (table) => [
+    index("idx_ai_jobs_status_next").on(table.status, table.nextAttemptAt),
+    index("idx_ai_jobs_user_created").on(table.userId, table.createdAt),
+  ]
+);
+
+/** Lokales Tagesbudget pro Anbieter; ergänzt das globale 1-Req/s-Token-Bucket. */
+export const aiDailyUsage = sqliteTable(
+  "ai_daily_usage",
+  {
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    provider: text("provider").notNull(),
+    dayKey: text("day_key").notNull(),
+    requests: integer("requests").notNull().default(0),
+  },
+  (table) => [primaryKey({ columns: [table.userId, table.provider, table.dayKey] })]
+);
 
 export const categories = sqliteTable("categories", {
   id: text("id").primaryKey(),

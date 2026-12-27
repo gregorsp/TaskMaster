@@ -8,7 +8,8 @@ import { getProfilePictureUrl } from "./profile.service.js";
 import { parseCapacity, serializeCapacity, type Capacity } from "../../lib/capacity.js";
 import { parsePomodoroSettings, type PomodoroSettings } from "../../lib/pomodoro.js";
 import { seedDefaultContexts } from "../contexts/contexts.service.js";
-import { decryptSecret } from "../../lib/secrets.js";
+import { getAiKeyFlags, isAiKeyStoreAvailable } from "../ai/keyStore.js";
+import { isAiProvider } from "../ai/types.js";
 
 const KEYLEN = 64;
 
@@ -32,6 +33,13 @@ async function verifyPassword(password: string, stored: string): Promise<boolean
 }
 
 function userToResponse(user: typeof users.$inferSelect) {
+  const aiKeys = isAiKeyStoreAvailable()
+    ? getAiKeyFlags(user.id)
+    : {
+        gwdg: false,
+        gemini: Boolean(user.aiKeyEncrypted && user.aiProvider === "gemini"),
+        deepseek: Boolean(user.aiKeyEncrypted && user.aiProvider === "deepseek"),
+      };
   return {
     id: user.id,
     username: user.username,
@@ -44,9 +52,10 @@ function userToResponse(user: typeof users.$inferSelect) {
     confirmHabitCompletion: user.confirmHabitCompletion,
     transcriptionLanguage: user.transcriptionLanguage,
     defaultPrivate: user.defaultPrivate,
-    aiProvider: user.aiProvider,
+    aiProvider: isAiProvider(user.aiProvider) ? user.aiProvider : null,
+    aiKeys,
     /** Der Schlüssel selbst verlässt den Server nie. */
-    hasAiKey: Boolean(user.aiKeyEncrypted),
+    hasAiKey: Object.values(aiKeys).some(Boolean),
   };
 }
 
@@ -121,12 +130,18 @@ export async function getUserById(id: string) {
 
 /** Interne Auth-Daten für Token-Prüfung und -Ausstellung (nicht an den Client geben). */
 export function getUserAuthState(id: string): { id: string; isAdmin: boolean; tokenVersion: number } | null {
-  const row = getDb()
-    .select({ id: users.id, isAdmin: users.isAdmin, tokenVersion: users.tokenVersion })
-    .from(users)
-    .where(eq(users.id, id))
-    .get();
-  return row ?? null;
+  try {
+    const row = getDb()
+      .select({ id: users.id, isAdmin: users.isAdmin, tokenVersion: users.tokenVersion })
+      .from(users)
+      .where(eq(users.id, id))
+      .get();
+    return row ?? null;
+  } catch (error) {
+    if (!String((error as Error).message).includes("token_version")) throw error;
+    const row = getDb().select({ id: users.id, isAdmin: users.isAdmin }).from(users).where(eq(users.id, id)).get();
+    return row ? { ...row, tokenVersion: 0 } : null;
+  }
 }
 
 export async function updateCurrentUser(id: string, input: { displayName?: string; email?: string }) {
@@ -249,37 +264,4 @@ export function updateCurrentUserDefaultPrivate(id: string, defaultPrivate: bool
   db.update(users).set({ defaultPrivate }).where(eq(users.id, id)).run();
   const updated = db.select().from(users).where(eq(users.id, id)).get()!;
   return userToResponse(updated);
-}
-
-export function updateCurrentUserAiKey(id: string, provider: "gemini" | "deepseek", encrypted: string) {
-  const db = getDb();
-  const existing = db.select({ id: users.id }).from(users).where(eq(users.id, id)).get();
-  if (!existing) {
-    throw Object.assign(new Error("User not found"), { statusCode: 404, code: "USER_NOT_FOUND" });
-  }
-
-  db.update(users).set({ aiProvider: provider, aiKeyEncrypted: encrypted }).where(eq(users.id, id)).run();
-  const updated = db.select().from(users).where(eq(users.id, id)).get()!;
-  return userToResponse(updated);
-}
-
-export function clearCurrentUserAiKey(id: string) {
-  const db = getDb();
-  const existing = db.select({ id: users.id }).from(users).where(eq(users.id, id)).get();
-  if (!existing) {
-    throw Object.assign(new Error("User not found"), { statusCode: 404, code: "USER_NOT_FOUND" });
-  }
-
-  db.update(users).set({ aiProvider: null, aiKeyEncrypted: null }).where(eq(users.id, id)).run();
-  const updated = db.select().from(users).where(eq(users.id, id)).get()!;
-  return userToResponse(updated);
-}
-
-/** Liefert den entschlüsselten KI-Schlüssel eines Nutzers (oder null). */
-export function getCurrentUserAiKey(id: string): { provider: string | null; apiKey: string | null } {
-  const db = getDb();
-  const row = db.select({ aiProvider: users.aiProvider, aiKeyEncrypted: users.aiKeyEncrypted })
-    .from(users).where(eq(users.id, id)).get();
-  if (!row) return { provider: null, apiKey: null };
-  return { provider: row.aiProvider, apiKey: decryptSecret(row.aiKeyEncrypted) };
 }

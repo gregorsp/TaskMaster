@@ -62,6 +62,12 @@ services:
       ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@taskmaster.local}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
       NODE_ENV: production
+      # Lokale KI-Drosselung; API-Schlüssel liegen pro Nutzer verschlüsselt in der DB.
+      AI_MAX_REQUESTS_PER_SECOND: ${AI_MAX_REQUESTS_PER_SECOND:-1}
+      AI_MAX_ATTEMPTS: ${AI_MAX_ATTEMPTS:-3}
+      AI_DAILY_REQUEST_LIMIT: ${AI_DAILY_REQUEST_LIMIT:-800}
+      AI_MAX_RETRY_AFTER_SEC: ${AI_MAX_RETRY_AFTER_SEC:-60}
+      AI_REQUEST_TIMEOUT_MS: ${AI_REQUEST_TIMEOUT_MS:-120000}
       # ------------------------------------------------------------
       # Migration / Backup
       # ------------------------------------------------------------

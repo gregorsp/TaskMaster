@@ -2,13 +2,15 @@ import { useEffect, useRef, useState } from "react";
 import { Link as RouterLink } from "react-router-dom";
 import {
   Box, Typography, Paper, Stack, Switch, FormControlLabel, Button,
-  TextField, MenuItem, Alert, Divider, Link,
+  TextField, MenuItem, Alert, Divider, Link, Chip, Radio, RadioGroup,
 } from "@mui/material";
+import { CheckCircleOutline as CheckCircleOutlineIcon } from "@mui/icons-material";
 import { useAuth } from "../context/AuthContext";
 import { useNotify } from "../context/NotifyContext";
 import {
   updateDefaultPrivate, updateHabitConfirm, updateTranscriptionLanguage,
-  saveAiKey, clearAiKey, updatePomodoroSettings, type PomodoroSettings,
+  saveAiKey, setAiProvider, clearAiKey, updatePomodoroSettings,
+  type AiProvider, type PomodoroSettings,
 } from "../api/authApi";
 import { playChime, unlockAudio } from "../pomodoro/chime";
 
@@ -78,20 +80,82 @@ function PomodoroSettingsSection() {
   );
 }
 
-const LEGACY_KEYS = [
+const AI_PROVIDER_ORDER: AiProvider[] = ["gwdg", "gemini", "deepseek"];
+
+const AI_PROVIDER_INFO: Record<AiProvider, {
+  name: string;
+  shortName: string;
+  keyPlaceholder: string;
+  keyHelp: string;
+  summary: string;
+  external: boolean;
+}> = {
+  gwdg: {
+    name: "GWDG Academic Cloud (SAIA)",
+    shortName: "GWDG",
+    keyPlaceholder: "SAIA-API-Schlüssel",
+    keyHelp: "Schlüssel aus dem SAIA-Dashboard der GWDG.",
+    summary: "Verwendet ausschließlich die freigegebenen internen Modelle der GWDG (kein Arcana/saia-rag).",
+    external: false,
+  },
+  gemini: {
+    name: "Google Gemini",
+    shortName: "Google Gemini",
+    keyPlaceholder: "AIza… / AQ.…",
+    keyHelp: "API-Schlüssel aus Google AI Studio.",
+    summary: "Bei Nutzung werden Prompt-Inhalte an Google übertragen.",
+    external: true,
+  },
+  deepseek: {
+    name: "DeepSeek",
+    shortName: "DeepSeek",
+    keyPlaceholder: "sk-…",
+    keyHelp: "API-Schlüssel aus der DeepSeek-Plattform.",
+    summary: "Bei Nutzung werden Prompt-Inhalte an DeepSeek übertragen.",
+    external: true,
+  },
+};
+
+const LEGACY_AI_KEY_STORAGE_KEYS = [
   "taskmaster_ai_api_key",
   "taskmaster_gemini_key",
   "taskmaster_deepseek_key",
-  "taskmaster_ai_provider",
-];
+] as const;
+const LEGACY_AI_PROVIDER_STORAGE_KEY = "taskmaster_ai_provider";
+const LEGACY_AI_STORAGE_KEYS = [...LEGACY_AI_KEY_STORAGE_KEYS, LEGACY_AI_PROVIDER_STORAGE_KEY];
+
+type PendingAiAction = { provider: AiProvider; action: "save" | "remove" | "default" };
+
+interface ApiErrorBody {
+  response?: { data?: { error?: { code?: string; message?: string } } };
+}
+
+/** Servermeldung übernehmen; bei fehlendem Schlüssel um die Handlungsanweisung ergänzen. */
+function getApiErrorMessage(err: unknown, fallback: string): string {
+  const apiError = (err as ApiErrorBody | null | undefined)?.response?.data?.error;
+  if (!apiError) return fallback;
+  if (apiError.code === "AI_KEY_MISSING") {
+    return `${apiError.message ?? "Kein API-Schlüssel hinterlegt."} Bitte speichere zuerst einen Schlüssel.`;
+  }
+  return apiError.message || fallback;
+}
+
+/** Ordnet alte, noch im Browser liegende Schlüssel einem Anbieter zu (Präfix hat Vorrang). */
+function detectLegacyAiProvider(key: string, storedProvider: string | null): AiProvider {
+  if (key.startsWith("AIza") || key.startsWith("AQ.")) return "gemini";
+  if (key.startsWith("sk-")) return "deepseek";
+  if (storedProvider === "gwdg" || storedProvider === "gemini" || storedProvider === "deepseek") {
+    return storedProvider;
+  }
+  return "deepseek";
+}
 
 export function SettingsPage() {
   const { user, login } = useAuth();
   const notify = useNotify();
   const [defaultPrivate, setDefaultPrivate] = useState(user?.defaultPrivate ?? true);
-  const [aiProvider, setAiProvider] = useState<"gemini" | "deepseek">(user?.aiProvider ?? "gemini");
-  const [aiKey, setAiKey] = useState("");
-  const [savingKey, setSavingKey] = useState(false);
+  const [keyDrafts, setKeyDrafts] = useState<Record<AiProvider, string>>({ gwdg: "", gemini: "", deepseek: "" });
+  const [pendingAiAction, setPendingAiAction] = useState<PendingAiAction | null>(null);
   const [autoTranscribe, setAutoTranscribe] = useState(() => localStorage.getItem("taskmaster.autoTranscribe") === "true");
   const migrated = useRef(false);
 
@@ -99,32 +163,41 @@ export function SettingsPage() {
     if (user) setDefaultPrivate(user.defaultPrivate);
   }, [user?.defaultPrivate]);
 
-  useEffect(() => {
-    if (user) setAiProvider(user.aiProvider ?? "gemini");
-  }, [user?.aiProvider]);
-
-  // Einmaliger Umzug: ein noch im Browser liegender Schlüssel wandert auf den Server.
+  // Einmaliger Umzug: noch im Browser liegende Alt-Schlüssel wandern auf den Server.
   useEffect(() => {
     if (!user || migrated.current) return;
     migrated.current = true;
-    const legacy = LEGACY_KEYS.map((k) => localStorage.getItem(k)).filter((v): v is string => !!v);
-    if (legacy.length === 0) return;
-    if (user.hasAiKey) {
-      LEGACY_KEYS.forEach((k) => localStorage.removeItem(k));
+
+    const legacyKeys = LEGACY_AI_KEY_STORAGE_KEYS
+      .map((storageKey) => localStorage.getItem(storageKey)?.trim() ?? "")
+      .filter((value) => value.length > 0);
+    const legacyProvider = localStorage.getItem(LEGACY_AI_PROVIDER_STORAGE_KEY);
+    const removeLegacyKeys = () =>
+      LEGACY_AI_STORAGE_KEYS.forEach((storageKey) => localStorage.removeItem(storageKey));
+
+    if (legacyKeys.length === 0) {
+      if (legacyProvider !== null) removeLegacyKeys();
       return;
     }
-    const key = legacy.find((v) => v.startsWith("AIza") || v.startsWith("AQ."))
-      || legacy.find((v) => v.startsWith("sk-"))
-      || legacy[0];
-    const provider: "gemini" | "deepseek" = key.startsWith("AIza") || key.startsWith("AQ.") ? "gemini" : "deepseek";
+    if (user.hasAiKey || Object.values(user.aiKeys).some(Boolean)) {
+      removeLegacyKeys();
+      return;
+    }
+
+    const key = legacyKeys.find((value) => value.startsWith("AIza") || value.startsWith("AQ."))
+      || legacyKeys.find((value) => value.startsWith("sk-"))
+      || legacyKeys[0];
+    const provider = detectLegacyAiProvider(key, legacyProvider);
     saveAiKey(provider, key)
       .then((updated) => {
         login(updated);
-        LEGACY_KEYS.forEach((k) => localStorage.removeItem(k));
-        notify("KI-Schlüssel aus dem Browser übernommen");
+        removeLegacyKeys();
+        notify(`KI-Schlüssel für ${AI_PROVIDER_INFO[provider].name} aus dem Browser übernommen`);
       })
       .catch(() => {});
-  }, [user]);
+  }, [user, login, notify]);
+
+  if (!user) return null;
 
   const handleDefaultPrivate = async (value: boolean) => {
     setDefaultPrivate(value);
@@ -153,30 +226,76 @@ export function SettingsPage() {
     }
   };
 
-  const handleSaveKey = async () => {
-    if (!aiKey.trim()) return;
-    setSavingKey(true);
+  const handleSaveAiKey = async (provider: AiProvider) => {
+    const key = keyDrafts[provider].trim();
+    if (!key || pendingAiAction) return;
+    const providerInfo = AI_PROVIDER_INFO[provider];
+    const hadKey = user.aiKeys[provider];
+    const wasDefault = user.aiProvider === provider;
+    setPendingAiAction({ provider, action: "save" });
     try {
-      login(await saveAiKey(aiProvider, aiKey.trim()));
-      setAiKey("");
-      notify("KI-Schlüssel gespeichert");
-    } catch {
-      notify("Schlüssel konnte nicht gespeichert werden", "error");
+      const updated = await saveAiKey(provider, key);
+      login(updated);
+      setKeyDrafts((drafts) => ({ ...drafts, [provider]: "" }));
+      const defaultNote = wasDefault ? "" : " und als Standardanbieter gesetzt";
+      notify(`Schlüssel für ${providerInfo.name} ${hadKey ? "aktualisiert" : "gespeichert"}${defaultNote}`);
+    } catch (err) {
+      notify(
+        getApiErrorMessage(err, `Schlüssel für ${providerInfo.name} konnte nicht gespeichert werden`),
+        "error"
+      );
     } finally {
-      setSavingKey(false);
+      setPendingAiAction(null);
     }
   };
 
-  const handleClearKey = async () => {
+  const handleRemoveAiKey = async (provider: AiProvider) => {
+    if (pendingAiAction) return;
+    const providerInfo = AI_PROVIDER_INFO[provider];
+    const wasDefault = user.aiProvider === provider;
+    setPendingAiAction({ provider, action: "remove" });
     try {
-      login(await clearAiKey());
-      notify("KI-Schlüssel entfernt");
-    } catch {
-      notify("Schlüssel konnte nicht entfernt werden", "error");
+      const updated = await clearAiKey(provider);
+      login(updated);
+      setKeyDrafts((drafts) => ({ ...drafts, [provider]: "" }));
+      const defaultNote = wasDefault && updated.aiProvider !== provider ? " – Standardanbieter zurückgesetzt" : "";
+      notify(`Schlüssel für ${providerInfo.name} entfernt${defaultNote}`);
+    } catch (err) {
+      notify(
+        getApiErrorMessage(err, `Schlüssel für ${providerInfo.name} konnte nicht entfernt werden`),
+        "error"
+      );
+    } finally {
+      setPendingAiAction(null);
     }
   };
 
-  if (!user) return null;
+  const handleSetDefaultAiProvider = async (provider: AiProvider) => {
+    if (pendingAiAction || provider === user.aiProvider) return;
+    const providerInfo = AI_PROVIDER_INFO[provider];
+    if (!user.aiKeys[provider]) {
+      notify(`Für ${providerInfo.name} ist kein Schlüssel hinterlegt. Bitte speichere zuerst einen Schlüssel.`, "warning");
+      return;
+    }
+    setPendingAiAction({ provider, action: "default" });
+    try {
+      const updated = await setAiProvider(provider);
+      login(updated);
+      notify(`Standardanbieter: ${providerInfo.name}`);
+    } catch (err) {
+      notify(
+        getApiErrorMessage(err, `Standardanbieter konnte nicht auf ${providerInfo.name} gesetzt werden`),
+        "error"
+      );
+    } finally {
+      setPendingAiAction(null);
+    }
+  };
+
+  const storedAiProviders = AI_PROVIDER_ORDER.filter((provider) => user.aiKeys[provider]);
+  const storedAiSummary = storedAiProviders.map((provider) => AI_PROVIDER_INFO[provider].name).join(", ");
+  const activeAiDefault = user.aiProvider && user.aiKeys[user.aiProvider] ? user.aiProvider : null;
+  const missingKeyAiDefault = user.aiProvider && !user.aiKeys[user.aiProvider] ? user.aiProvider : null;
 
   return (
     <Box maxWidth={760} mx="auto">
@@ -198,39 +317,139 @@ export function SettingsPage() {
       <Paper sx={{ p: 3, mb: 3 }} variant="outlined">
         <Typography variant="h6" gutterBottom>KI</Typography>
         <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-          Der Schlüssel wird verschlüsselt auf dem Server gespeichert und nie an den Browser zurückgegeben.
+          Jeder Nutzer hinterlegt seine eigenen API-Schlüssel. Sie werden verschlüsselt auf dem Server
+          gespeichert, nie an den Browser zurückgegeben und nicht im Browser abgelegt. Der Standardanbieter
+          gilt für alle KI-Funktionen.
         </Typography>
-        {user.hasAiKey ? (
-          <Alert severity="success" sx={{ mb: 2 }}>
-            Ein Schlüssel ist hinterlegt ({user.aiProvider === "gemini" ? "Google Gemini" : "DeepSeek"}).
+        {storedAiProviders.length === 0 ? (
+          <Alert severity="info" sx={{ mb: 2 }}>
+            Noch kein Schlüssel hinterlegt. Ohne Schlüssel stehen KI-Funktionen wie „KI-GTD“ und der
+            Mindmap-Generator nicht zur Verfügung.
           </Alert>
         ) : (
-          <Alert severity="info" sx={{ mb: 2 }}>
-            Noch kein Schlüssel hinterlegt. Ohne Schlüssel funktionieren „KI-GTD“ und der Mindmap-Generator nicht.
+          <Alert severity="success" sx={{ mb: 2 }}>
+            Schlüssel hinterlegt: {storedAiSummary}. Standardanbieter:{" "}
+            {activeAiDefault ? AI_PROVIDER_INFO[activeAiDefault].name : "noch nicht gewählt"}.
           </Alert>
         )}
-        <Stack spacing={2}>
-          <TextField select size="small" label="Anbieter" value={aiProvider} onChange={(e) => setAiProvider(e.target.value as "gemini" | "deepseek")} sx={{ maxWidth: 220 }}>
-            <MenuItem value="gemini">Google Gemini</MenuItem>
-            <MenuItem value="deepseek">DeepSeek</MenuItem>
-          </TextField>
-          <TextField
-            label="API-Schlüssel"
-            type="password"
-            value={aiKey}
-            onChange={(e) => setAiKey(e.target.value)}
-            placeholder={aiProvider === "gemini" ? "AIza… / AQ.…" : "sk-…"}
-            fullWidth
-          />
-          <Stack direction="row" spacing={1}>
-            <Button variant="contained" onClick={handleSaveKey} disabled={savingKey || !aiKey.trim()}>
-              Schlüssel speichern
-            </Button>
-            {user.hasAiKey && (
-              <Button color="error" onClick={handleClearKey}>Schlüssel entfernen</Button>
-            )}
-          </Stack>
-        </Stack>
+        {missingKeyAiDefault && (
+          <Alert severity="warning" sx={{ mb: 2 }}>
+            Für den Standardanbieter {AI_PROVIDER_INFO[missingKeyAiDefault].name} ist kein Schlüssel
+            hinterlegt. Bitte wähle einen Anbieter mit hinterlegtem Schlüssel als Standard.
+          </Alert>
+        )}
+        <Alert severity="warning" variant="outlined" sx={{ mb: 2 }}>
+          <strong>Externe Anbieter:</strong> Wenn du Google Gemini oder DeepSeek als Standard wählst,
+          verlassen die Prompt-Inhalte dein Homelab und werden an Google bzw. DeepSeek übertragen.
+        </Alert>
+        <RadioGroup
+          aria-label="Standardanbieter für KI-Funktionen"
+          name="ai-default-provider"
+          value={user.aiProvider ?? ""}
+          onChange={(event) => {
+            const provider = event.target.value as AiProvider;
+            if (provider !== user.aiProvider) void handleSetDefaultAiProvider(provider);
+          }}
+          sx={{ gap: 2 }}
+        >
+          {AI_PROVIDER_ORDER.map((provider) => {
+            const providerInfo = AI_PROVIDER_INFO[provider];
+            const hasKey = user.aiKeys[provider];
+            const isDefault = user.aiProvider === provider;
+            const draft = keyDrafts[provider];
+            const busy = pendingAiAction !== null;
+            const saving = pendingAiAction?.provider === provider && pendingAiAction.action === "save";
+            const removing = pendingAiAction?.provider === provider && pendingAiAction.action === "remove";
+
+            return (
+              <Paper
+                key={provider}
+                variant="outlined"
+                sx={{ p: 2, borderColor: isDefault ? "primary.main" : "divider" }}
+              >
+                <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap sx={{ mb: 1 }}>
+                  <Typography variant="subtitle1" fontWeight={600}>{providerInfo.name}</Typography>
+                  <Chip
+                    size="small"
+                    variant="outlined"
+                    color={providerInfo.external ? "warning" : "info"}
+                    label={providerInfo.external ? "Externer Anbieter" : "Interne Modelle"}
+                  />
+                  {hasKey ? (
+                    <Chip
+                      size="small"
+                      color="success"
+                      icon={<CheckCircleOutlineIcon />}
+                      label="Schlüssel hinterlegt"
+                    />
+                  ) : (
+                    <Chip size="small" variant="outlined" label="Kein Schlüssel" />
+                  )}
+                </Stack>
+                <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+                  {providerInfo.summary}
+                </Typography>
+                <FormControlLabel
+                  value={provider}
+                  control={
+                    <Radio
+                      size="small"
+                      inputProps={{ "aria-label": `${providerInfo.name} als Standardanbieter verwenden` }}
+                    />
+                  }
+                  label="Standardanbieter"
+                  disabled={!hasKey || busy}
+                />
+                {!hasKey && (
+                  <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 1 }}>
+                    Speichere zuerst einen Schlüssel, um diesen Anbieter als Standard zu wählen.
+                  </Typography>
+                )}
+                <TextField
+                  id={`ai-key-${provider}`}
+                  fullWidth
+                  size="small"
+                  type="password"
+                  label={`API-Schlüssel (${providerInfo.shortName})`}
+                  placeholder={providerInfo.keyPlaceholder}
+                  value={draft}
+                  onChange={(event) => setKeyDrafts((drafts) => ({ ...drafts, [provider]: event.target.value }))}
+                  disabled={busy}
+                  autoComplete="off"
+                  helperText={providerInfo.keyHelp}
+                  slotProps={{ htmlInput: { spellCheck: false } }}
+                  sx={{ mt: 1 }}
+                />
+                <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap sx={{ mt: 1.5 }}>
+                  <Button
+                    variant="contained"
+                    size="small"
+                    onClick={() => { void handleSaveAiKey(provider); }}
+                    disabled={busy || !draft.trim()}
+                    aria-label={
+                      hasKey
+                        ? `Schlüssel für ${providerInfo.name} ersetzen`
+                        : `Schlüssel für ${providerInfo.name} speichern`
+                    }
+                  >
+                    {saving ? "Speichern…" : hasKey ? "Schlüssel ersetzen" : "Schlüssel speichern"}
+                  </Button>
+                  {hasKey && (
+                    <Button
+                      color="error"
+                      size="small"
+                      onClick={() => { void handleRemoveAiKey(provider); }}
+                      disabled={busy}
+                      aria-label={`Schlüssel für ${providerInfo.name} entfernen`}
+                    >
+                      {removing ? "Entfernen…" : "Schlüssel entfernen"}
+                    </Button>
+                  )}
+                </Stack>
+              </Paper>
+            );
+          })}
+        </RadioGroup>
       </Paper>
 
       <PomodoroSettingsSection />

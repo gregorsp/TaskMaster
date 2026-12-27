@@ -10,7 +10,6 @@ import {
   findTaskIdBySlug, ensureTaskSlug, getWeeklyReview,
 } from "./tasks.service.js";
 import { completeTask, reopenTask, getTaskEvents, addTaskComment } from "./completion.service.js";
-import { getCurrentUserAiKey } from "../auth/auth.service.js";
 import { createTaskSchema, updateTaskSchema, completeTaskSchema, addLinkSchema, commentSchema, reopenTaskSchema } from "./tasks.schema.js";
 
 function getPayload(request: unknown) {
@@ -40,19 +39,21 @@ export async function tasksRoutes(app: FastifyInstance) {
 
   app.post("/ai-mindmap", async (request, reply) => {
     const p = request.user as { id: string };
-    if (!checkAiRateLimit(p.id)) return reply.status(429).send({ error: { code: "RATE_LIMITED", message: "Zu viele KI-Anfragen." } });
+    if (!checkAiRateLimit(p.id)) {
+      reply.header("Retry-After", "60");
+      return reply.status(429).send({ error: { code: "RATE_LIMITED", message: "Zu viele KI-Anfragen." } });
+    }
     const { topic } = z.object({ topic: z.string().min(1).max(200) }).parse(request.body);
-    const { apiKey } = getCurrentUserAiKey(p.id);
-    try { return reply.send({ ideas: await generateMindmapIdeas(topic, apiKey ?? undefined) }); }
-    catch (err) { return reply.status(400).send({ error: { code: "AI_ERROR", message: err instanceof Error ? err.message : "KI-Fehler" } }); }
+    return reply.send({ ideas: await generateMindmapIdeas(p.id, topic) });
   });
   app.post("/ai-describe", async (request, reply) => {
     const p = request.user as { id: string };
-    if (!checkAiRateLimit(p.id)) return reply.status(429).send({ error: { code: "RATE_LIMITED", message: "Zu viele KI-Anfragen." } });
+    if (!checkAiRateLimit(p.id)) {
+      reply.header("Retry-After", "60");
+      return reply.status(429).send({ error: { code: "RATE_LIMITED", message: "Zu viele KI-Anfragen." } });
+    }
     const { title, description } = z.object({ title: z.string().min(1).max(200), description: z.string().max(2000).optional() }).parse(request.body);
-    const { apiKey } = getCurrentUserAiKey(p.id);
-    try { return reply.send(await generateGtdDescription(title, description, apiKey ?? undefined)); }
-    catch (err) { return reply.status(502).send({ error: { code: "AI_ERROR", message: err instanceof Error ? err.message : "KI-Fehler" } }); }
+    return reply.send(await generateGtdDescription(p.id, title, description));
   });
 
   app.get("/", async (request) => {

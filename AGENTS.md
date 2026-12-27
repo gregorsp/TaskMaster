@@ -6,7 +6,7 @@
 - The Fastify server doubles as the SPA host in production: it serves the built React app from `server/public/` (copied from `web/dist/` during Docker build) and falls back to `index.html` for client-side routing.
 - DB is SQLite via `sql.js` (WASM, no native modules). Drizzle ORM for schema + queries. Migrations are in `server/src/db/migrations/`.
 - Nightly server-side transcription (optional, `TRANSCRIBE_SERVER=true`) runs the same Parakeet model in a `worker_threads` worker via `onnxruntime-node`; the only native dependency. Everything else stays toolchain-free.
-- Current schema version: `SCHEMA_VERSION = 21` (defined in `server/src/db/version.ts`). There are 24 migration files (`0000` through `0023`). Migrations from `0017` on are hand-written (no drizzle snapshot) — add the journal entry by hand and keep `when` increasing. (`0020` briefly added goals/time blocks; `0021` removes them again and adds `users.pomodoro_settings`; `0023` adds `users.token_version`.)
+- Current schema version: `SCHEMA_VERSION = 22` (defined in `server/src/db/version.ts`). There are 25 migration files (`0000` through `0024`). Migrations from `0017` on are hand-written (no drizzle snapshot) — add the journal entry by hand and keep `when` increasing. (`0020` briefly added goals/time blocks; `0021` removes them again and adds `users.pomodoro_settings`; `0023` adds `users.token_version`; `0024` adds `user_ai_keys`, `ai_jobs`, `ai_daily_usage` and migrates legacy AI keys.)
 
 ### Server startup flow
 
@@ -84,6 +84,7 @@ All business logic lives under `server/src/modules/`, organized by domain:
 | Recordings | `modules/recordings/` | `/api/recordings` | `recordings.routes.ts`, `recordings.service.ts`, `recordings.audio.routes.ts`, `audio.storage.ts`, `playback.token.ts` |
 | Transcription | `modules/transcription/` | `/api/transcription` | `transcription.routes.ts`, `overview.service.ts` (overview page: queue, live progress, ETA), `server/` (nightly run: `scheduler.ts`, `runner.ts`, `engine.ts`, `parakeet.ts`, `decode.ts`, `modelStore.ts`, `segments.ts`, `schedule.ts`, `runlog.ts`, `transcribe.worker.ts`) |
 | Stats | `modules/stats/` | `/api/stats` | `stats.routes.ts`, `range.ts` (shared range/timezone/day-grid + comparison period), `tasks.service.ts`, `meditation.service.ts`, `audio.service.ts` (per-day aggregates + realtime factor; also backs the ETA fallback) |
+| KI | `modules/ai/` | — (intern) | `types.ts`, `keyStore.ts` (per-user encrypted keys), `policy.ts` (GWDG allowlist/routing), `gateway.ts` (GWDG/Gemini/DeepSeek HTTP + error/429 parsing), `tokenBucket.ts`, `queue.ts` (persistent `ai_jobs` queue), `service.ts` (`completeForUser`) |
 | Journal | `modules/journal/` | `/api/journal` | `journal.routes.ts`, `journal.service.ts` |
 | Meditation | `modules/meditation/` | `/api/meditation` | `meditation.routes.ts`, `meditation.service.ts` |
 | Migration | `modules/migration/` | `/api/migration` | `migration.routes.ts` |
@@ -113,11 +114,11 @@ Each module follows a consistent pattern:
 
 ### Schema overview (`server/src/db/schema.ts`)
 
-21 Drizzle tables:
+24 Drizzle tables:
 
 | Table | Purpose |
 |---|---|
-| `users` | User accounts: id, username, email, passwordHash, displayName, isAdmin, profilePicture, capacity, **pomodoroSettings** (JSON: work/short/long minutes, long break every N, sound — see `lib/pomodoro.ts`), confirmHabitCompletion, transcriptionLanguage, **defaultPrivate** (new tasks private by default, default true), **aiProvider** / **aiKeyEncrypted** (encrypted per-user AI key), **tokenVersion** (bumped on password change/logout), createdAt |
+| `users` | User accounts: id, username, email, passwordHash, displayName, isAdmin, profilePicture, capacity, **pomodoroSettings** (JSON: work/short/long minutes, long break every N, sound — see `lib/pomodoro.ts`), confirmHabitCompletion, transcriptionLanguage, **defaultPrivate** (new tasks private by default, default true), **aiProvider** (default provider `gwdg`/`gemini`/`deepseek`), **aiKeyEncrypted** (legacy, emptied by migration 0024), **tokenVersion** (bumped on password change/logout), createdAt |
 | `tasks` | Tasks with 28 columns including: title, description, dueAt, baseDate, lastCompletedAt, isCompleted, completedAt, isImportant, isUrgent, pomodoros, **pomodoroMinutes** (per-task focus length, NULL = user default), urgencyMode, urgencyValue, isPrivate, isHabit, **status** (`next`/`waiting`/`someday`; reference material is no status — the clarify wizard turns it into a note), **duration** (`under_2_min`/`15_min`) and **energy** (`low`/`high`) — kept for existing data, no longer in the UI. Value lists live only in `tasks.schema.ts` (`TASK_STATUSES`/`TASK_DURATIONS`/`TASK_ENERGIES`), German status labels only in `web/src/components/tasks/gtd.ts`, recurrenceType, recurrenceRule, parentId, plannedDate |
 | `task_assignees` | Join table: taskId ↔ userId (composite PK) |
 | `task_categories` | Join table: taskId ↔ categoryId (composite PK) |
@@ -138,6 +139,9 @@ Each module follows a consistent pattern:
 | `meditation_comments` | Comments on a session: sessionId, userId, text, createdAt |
 | `mindmap_boards` | Brainstorming boards: userId, title, nodes (JSON `{ nodes, extraEdges }`) |
 | `app_meta` | Key-value store for app metadata (currently only `schema_version`) |
+| `user_ai_keys` | Encrypted API keys per user + provider (`gwdg`/`gemini`/`deepseek`), composite PK, cascades with user |
+| `ai_jobs` | Persistent KI queue: encrypted prompt/result, provider, purpose, status, attempts, retry timing, errors |
+| `ai_daily_usage` | Local daily provider request budget per user/provider/day |
 
 ### Migration workflow
 
@@ -204,6 +208,17 @@ When changing `server/src/db/schema.ts`:
 - API-Antworten tragen standardmäßig `Cache-Control: no-store`; Avatare setzen ihr öffentliches Cache-Control explizit. Audio-Streams sind `no-store`.
 - Das Löschen eines Tagebucheintrags entfernt jetzt auch Aufnahmen, Jobs, Segmente und Dateien. Fehler beim Datei-Löschen werden nicht mehr verschluckt.
 - **Schutzgrenze:** Host-Root, Docker-Volume, DB-Kopien und Backups sind weiterhin im Klartext und außerhalb des App-Schutzmodells. Details: `docs/adr/0004-sicherheitsgrenze-und-admin-ausschluss.md`.
+
+### KI-Provider und Queue (Phase 2)
+
+- `modules/ai/` kapselt alle KI-Aufrufe. `completeForUser(userId, request)` löst den Standardanbieter des Nutzers (oder einen expliziten Override) auf, prüft den per-Nutzer-Key und schiebt den Auftrag durch die persistente Queue.
+- **Keys:** `user_ai_keys` speichert je Nutzer/Anbieter (`gwdg`/`gemini`/`deepseek`) einen AES-256-GCM-verschlüsselten Key. API-Antworten enthalten nur `aiKeys`-Booleans; `hasAiKey` bleibt als Aggregat. `users.ai_provider` ist der Standardanbieter. Es gibt keine Server-Fallback-Keys (`GEMINI_API_KEY`/`DEEPSEEK_API_KEY` wurden entfernt). Endpunkte: `PUT /api/auth/me/ai-key`, `DELETE /api/auth/me/ai-key?provider=…`, `PUT /api/auth/me/ai-provider`.
+- **GWDG:** `GET /v1/models` wird pro Key 5 min gecacht; die Auswahl erfolgt nur aus `GWDG_ALLOWED_MODELS` (harte statische Liste) und prüft `status === "ready"`, `(External)`/`external`, `bridge/`, Service-IDs und Duplikate. Modelle außerhalb der Liste werden nie angefragt. `GWDG_REFLECTION_FORBIDDEN` sperrt EuroLLM und DeepSeek V4 Flash für Synthese/Reflexion. Kein Arcana/`saia-rag`.
+- **Gemini/DeepSeek:** eigene Adapter; Tools werden für Gemini in `functionDeclarations`/`functionCall` übersetzt. Freie Anbieterwahl gilt auch für Vault/Reflexion (bewusste Nutzerentscheidung, UI-Warnung), ohne automatischen Provider-Fallback. Ein externer Anbieter wird nie still statt des gewählten verwendet.
+- **Queue:** `ai_jobs` persistiert Auftrag (verschlüsselt), Status, Versuche, nächste Ausführung und Fehler. Ein Worker verarbeitet sequenziell; `startAiQueue`/`stopAiQueue` werden in `index.ts` gesteuert. Nach Erfolg/endgültigem Fehler wird der Prompt gelöscht; Ergebnisse und abgeschlossene Jobs werden nach 24 h bereinigt. Beim Start werden hängende `running`-Jobs wieder `pending`.
+- **Kosten/Drosselung:** globales Token-Bucket (`AI_MAX_REQUESTS_PER_SECOND`, Default 1, Kapazität 1) für alle Provider-HTTP-Aufrufe inkl. Modellkatalog; lokales Tagesbudget pro Nutzer+Anbieter (`AI_DAILY_REQUEST_LIMIT`, Default 800) in `ai_daily_usage`. 429 respektiert `Retry-After`, `x-should-retry`, `x-ratelimit-scope`; 5xx/Netzwerk werden bis `AI_MAX_ATTEMPTS` wiederholt, 4xx nicht (GWDG-404 invalidiert den Katalog und darf erneut auflösen). Fehlermeldungen an Clients sind sicher/knapp; `AI_*`-Fehler werden nicht als Stacktrace geloggt.
+- **Bestehende Endpunkte:** `/api/tasks/ai-describe` und `/api/tasks/ai-mindmap` nutzen `modules/ai`; die alte In-Memory-Key-Auflösung und die Server-Fallback-Keys sind entfernt. KI-Fehler tragen `AiFailure` mit `statusCode`/`code`/`retryAfterSec`; der globale Error-Handler übernimmt diese bei 429.
+- **Maintenance-Modus:** Auth bleibt auf alten Schemata (vor 0023/0024) funktionsfähig; `userToResponse` fällt ohne `user_ai_keys` auf die Legacy-Flags zurück, `authGuard`/`getUserAuthState` überspringen den Token-Versionsvergleich, wenn `token_version` noch fehlt. Details/Entscheidungen: `docs/adr/0005-ki-provider-und-job-queue.md`.
 
 ### RRULE recurrence is computed at runtime
 
@@ -321,7 +336,7 @@ When changing `server/src/db/schema.ts`:
   - `PlanningPage` — weekly planning grid.
   - `CategoriesPage` — category management (own categories).
   - `ContextsPage` — GTD context management (own contexts).
-  - `SettingsPage` — general/KI/behavior settings (default-private, encrypted AI key, habit confirmation, transcription language, auto-transcribe, pomodoro lengths + sound).
+  - `SettingsPage` — general/KI/behavior settings (default-private, provider choice + per-provider keys for GWDG/Gemini/DeepSeek, habit confirmation, transcription language, auto-transcribe, pomodoro lengths + sound).
   - `AdminPage` — user management (admin only).
   - `ProfilePage` — avatar, master data, capacity (daily pomodoro budget with focus hours from `pomodoroSettings.workMinutes`), password.
   - `AudioPage` — own audio processing overview: queue, live progress + ETA, recent/failed jobs, retry, stats block; no all-users view.
@@ -356,6 +371,11 @@ All environment variables are live-validated by **zod** at import time. Invalid 
 | `TRANSCRIBE_BUDGET_MINUTES` | `240` | Budget per run |
 | `TRANSCRIBE_JOB_MINUTES` | `120` | Compute limit per recording |
 | `MODEL_DIR` | `<DB_PATH>/models` | Speech model location |
+| `AI_MAX_REQUESTS_PER_SECOND` | `1` | Global token bucket for provider HTTP calls (including GWDG catalog) |
+| `AI_MAX_ATTEMPTS` | `3` | Max attempts per AI job including the first |
+| `AI_DAILY_REQUEST_LIMIT` | `800` | Local daily request budget per user + provider |
+| `AI_MAX_RETRY_AFTER_SEC` | `60` | Max automatic wait for 429/Retry-After; longer waits fail with Retry-After |
+| `AI_REQUEST_TIMEOUT_MS` | `120000` | Per-request provider HTTP timeout |
 | `ADMIN_EMAIL` | `admin@taskmaster.local` | Email for initial admin (read directly from `process.env` in `index.ts`, not via config) |
 | `ADMIN_PASSWORD` | `admin123` | Password for initial admin (read directly from `process.env`). On first production seed, min 12 chars; `admin123`/placeholders are rejected. |
 
@@ -373,8 +393,8 @@ The `.env` file is git-ignored; use `.env.example` as a template.
 - **Framework**: Vitest (`server/package.json` → `"test": "vitest run"`, `"test:watch": "vitest"`).
 - **Database**: In-memory SQLite (`DB_PATH` is `:memory:` when `NODE_ENV=test`).
 - **HTTP**: Tests use Fastify's `inject()` method to call routes without a running server. Each test file builds a fresh app instance via `buildApp()` and seeds the necessary data.
-- **Current coverage**: 274 tests across 21 test files.
-- New modules have their own files: `notes.test.ts` (11), `journal.test.ts` (5), `meditation.test.ts` (3), `stats.test.ts` (15), `transcription-server.test.ts` (20), `audio-overview.test.ts` (30), `security.test.ts` (10), `startup-guards.test.ts` (6).
+- **Current coverage**: 303 tests across 25 test files.
+- New modules have their own files: `notes.test.ts` (11), `journal.test.ts` (5), `meditation.test.ts` (3), `stats.test.ts` (15), `transcription-server.test.ts` (20), `audio-overview.test.ts` (30), `security.test.ts` (10), `startup-guards.test.ts` (6), `ai-policy.test.ts` (10), `ai-gateway.test.ts` (5), `ai-providers.test.ts` (12), `maintenance-auth.test.ts` (1).
 
 ### Test files
 
@@ -383,7 +403,7 @@ The `.env` file is git-ignored; use `.env.example` as a template.
 | `test/tasks.test.ts` | 53 | Task CRUD, filtering, pagination, visibility, subtasks, links, occurrences, urgency |
 | `test/privacy.test.ts` | 12 | Default-private, subtask inheritance/cascade, link/subtask/sibling filtering, creator-only writes, occurrence scoping, `parentId` validation, no admin bypass, habit invisibility |
 | `test/organization.test.ts` | 19 | Per-user categories + name grouping, contexts CRUD/seeding, status/duration/energy filters, inbox (own/assigned only, projects/subtasks excluded), project derivation, computed urgent filter, weekly review, next-step automation, encrypted AI key |
-| `test/migration.test.ts` | 26 | Migration from old schema versions, 0020/0021 (mindmaps, pomodoro settings, goals/time blocks removed), 0023 (user token version), 0019 data conversion (contexts, title prefixes, energy tags, GTD categories, privacy normalization), backup/restore |
+| `test/migration.test.ts` | 27 | Migration from old schema versions, 0020/0021 (mindmaps, pomodoro settings, goals/time blocks removed), 0023 (user token version), 0024 (legacy AI keys → user_ai_keys), 0019 data conversion (contexts, title prefixes, energy tags, GTD categories, privacy normalization), backup/restore |
 | `test/habits.test.ts` | 15 | Habit creation, completion, occurrence tracking, streaks |
 | `test/planning.test.ts` | 12 | Planning grid, draft/confirm, capacity |
 | `test/capacity.test.ts` | 9 | User capacity CRUD, validation |
@@ -398,6 +418,10 @@ The `.env` file is git-ignored; use `.env.example` as a template.
 | `test/audio-overview.test.ts` | 30 | Migration 0018 columns, job timings/engine, overview scoping + owner labels, foreign-run redaction, requeue/retry ownership, audio stats, engine split, device failures, restart-after-migration callback |
 | `test/security.test.ts` | 10 | Admin password-reset rejection, live role/deletion checks, refresh token misuse, token revocation on password change/logout, content isolation, `no-store`, login throttling, playback key separation, journal audio cleanup |
 | `test/startup-guards.test.ts` | 6 | Strong/weak JWT/playback secrets, production guard, initial admin password policy, domain-separated playback key derivation |
+| `test/ai-policy.test.ts` | 10 | GWDG allowlist, `(External)`/external/duplicate/status blocking, purpose routing, reflection exclusions, reasoning payloads, token bucket semantics |
+| `test/ai-gateway.test.ts` | 5 | Tool-call forwarding/translation for GWDG/Gemini, OpenAI/detail/gateway error shapes, 429 headers, rejected-key handling without leakage |
+| `test/ai-providers.test.ts` | 12 | Per-user multi-provider keys + standard selection, per-user key isolation, GWDG/Gemini/DeepSeek through existing task endpoints, model fallback/blocking, 429 Retry-After, no-retry, 5xx retries, daily budget |
+| `test/maintenance-auth.test.ts` | 1 | Admin login and migration status in maintenance mode on a schema without token_version/user_ai_keys |
 
 ### Running tests
 

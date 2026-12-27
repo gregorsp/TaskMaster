@@ -12,16 +12,23 @@ export function errorHandler(error: unknown, request: FastifyRequest, reply: Fas
     });
   }
 
-  const err = error as { statusCode?: number; message?: string; code?: string };
+  const err = error as { statusCode?: number; message?: string; code?: string; retryAfterSec?: number };
 
   if (err.statusCode === 429) {
-    return reply.status(429).send({ error: { code: "RATE_LIMITED", message: "Too many requests" } });
+    if (typeof err.retryAfterSec === "number" && err.retryAfterSec > 0) {
+      reply.header("Retry-After", String(Math.ceil(err.retryAfterSec)));
+    }
+    return reply.status(429).send({
+      error: { code: err.code || "RATE_LIMITED", message: err.message || "Too many requests" },
+    });
   }
 
   const statusCode = err.statusCode || 500;
   // Erwartete Client-Fehler (404, 409 …) sind keine "unhandled errors" und
   // würden sonst bei jedem abgelehnten Schreibversuch das Log fluten.
-  if (statusCode >= 500) console.error("Unhandled error:", error);
+  // KI-Fehler sind erwartbare Upstream-/Konfigurationsfehler und werden dem
+  // Client bereits sicher gemeldet; sie sollen das Log nicht als Stacktrace fluten.
+  if (statusCode >= 500 && !(err.code ?? "").startsWith("AI_")) console.error("Unhandled error:", error);
 
   return reply.status(statusCode).send({
     error: {
