@@ -21,6 +21,7 @@ import {
 import { GraphicEq, Mic, NoteAdd, Search, UploadFile } from "@mui/icons-material";
 import { useTranscriptionRefresh } from "../asr/useTranscriptionRefresh";
 import { createNote, deleteNote, listNotes, type NoteListItem } from "../api/notesApi";
+import { getApiErrorMessage } from "../api/apiError";
 import { AudioRecorder } from "../audio/recorder";
 import { uploadAudioFileAsRecording } from "../audio/recordingStore";
 import { NoteDialog } from "../components/notes/NoteDialog";
@@ -56,6 +57,9 @@ export function NotesPage() {
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
   const [onlyOpen, setOnlyOpen] = useState(false);
+  const [onlyMitschnitte, setOnlyMitschnitte] = useState(false);
+  // Gilt für die nächste Audio-Erstellung (Live-Aufnahme oder Datei-Upload).
+  const [mitschnittForNext, setMitschnittForNext] = useState(false);
   const [openNoteId, setOpenNoteId] = useState<string | null>(null);
   const [textDialogOpen, setTextDialogOpen] = useState(false);
   const [textDraft, setTextDraft] = useState("");
@@ -69,13 +73,18 @@ export function NotesPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const result = await listNotes({ limit: 50, q: query || undefined, filter: onlyOpen ? "open" : "all" });
+      const result = await listNotes({
+        limit: 50,
+        q: query || undefined,
+        filter: onlyOpen ? "open" : "all",
+        mitschnitt: onlyMitschnitte ? true : undefined,
+      });
       setNotes(result.items);
-    } catch {
-      notify("Notizen konnten nicht geladen werden", "error");
+    } catch (err) {
+      notify(getApiErrorMessage(err, "Notizen konnten nicht geladen werden"), "error");
     }
     setLoading(false);
-  }, [query, onlyOpen, notify]);
+  }, [query, onlyOpen, onlyMitschnitte, notify]);
 
   useTranscriptionRefresh(() => {
     void load();
@@ -105,11 +114,15 @@ export function NotesPage() {
   const startRecording = async () => {
     if (uploadingFile) return;
     setRecordError(null);
+    // Vor dem ersten await festhalten; bei Fehlern bleibt die Auswahl erhalten,
+    // damit ein erneuter Versuch ebenfalls als Mitschnitt markiert wird.
+    const markAsMitschnitt = mitschnittForNext;
     let noteId: string | null = null;
     try {
       const note = await createNote({
         kind: "audio",
         title: `Aufnahme ${new Date().toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short" })}`,
+        isMitschnitt: markAsMitschnitt,
       });
       noteId = note.id;
 
@@ -118,6 +131,9 @@ export function NotesPage() {
       recorderRef.current = recorder;
       setRecording({ noteId: note.id, startedAt: Date.now() });
       setElapsed(0);
+      // Erst nach erfolgreichem Start zurücksetzen – bei einem Fehler bleibt
+      // die Markierung für den nächsten Versuch erhalten.
+      setMitschnittForNext(false);
     } catch (error) {
       setRecordError(error instanceof Error ? error.message : String(error));
       if (noteId) await deleteNote(noteId).catch(() => {});
@@ -157,19 +173,28 @@ export function NotesPage() {
   const uploadAudioFile = async (file: File) => {
     if (uploadingFile || recording) return;
     setUploadingFile(true);
+    // Wie bei der Live-Aufnahme: Markierung vor dem Upload festhalten und nur
+    // nach Erfolg zurücksetzen, nicht bei einem Fehler verlieren.
+    const markAsMitschnitt = mitschnittForNext;
     let noteId: string | null = null;
     try {
       const title = file.name.replace(/\.[^.]+$/, "").trim().slice(0, 200) || "Audiodatei";
-      const note = await createNote({ kind: "audio", title });
+      const note = await createNote({
+        kind: "audio",
+        title,
+        isMitschnitt: markAsMitschnitt,
+      });
       noteId = note.id;
       await uploadAudioFileAsRecording({ ownerType: "note", ownerId: note.id, file });
       notify("Audiodatei hochgeladen");
+      setMitschnittForNext(false);
       await load();
       setOpenNoteId(note.id);
     } catch (error) {
       // Leere Notiz möglichst nicht zurücklassen; der Server räumt eine
       // eventuell angefangene Aufnahme beim Löschen der Notiz mit auf.
       if (noteId) await deleteNote(noteId).catch(() => {});
+      await load();
       notify(
         error instanceof Error && error.message
           ? error.message
@@ -203,6 +228,15 @@ export function NotesPage() {
           <FormControlLabel
             control={<Switch checked={onlyOpen} onChange={(event) => setOnlyOpen(event.target.checked)} />}
             label="Nur offene"
+          />
+          <FormControlLabel
+            control={
+              <Switch
+                checked={onlyMitschnitte}
+                onChange={(event) => setOnlyMitschnitte(event.target.checked)}
+              />
+            }
+            label="Mitschnitte"
           />
           <Button startIcon={<NoteAdd />} onClick={() => setTextDialogOpen(true)}>
             Text
@@ -238,6 +272,42 @@ export function NotesPage() {
         </Stack>
       </Stack>
 
+      <Paper
+        variant="outlined"
+        sx={{
+          px: 1.5,
+          py: 0.75,
+          mb: 2,
+          display: "flex",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 1,
+          borderColor: mitschnittForNext ? "primary.main" : "divider",
+          bgcolor: mitschnittForNext ? "action.hover" : undefined,
+        }}
+      >
+        <FormControlLabel
+          control={
+            <Switch
+              checked={mitschnittForNext}
+              onChange={(event) => setMitschnittForNext(event.target.checked)}
+              disabled={Boolean(recording) || uploadingFile}
+              inputProps={{ "aria-label": "Als Mitschnitt markieren" }}
+            />
+          }
+          label="Als Mitschnitt markieren"
+          sx={{ m: 0 }}
+        />
+        <Typography variant="caption" color="text.secondary" sx={{ flex: "1 1 280px", minWidth: 0 }}>
+          {mitschnittForNext
+            ? "Die nächste Aufnahme oder hochgeladene Audiodatei wird als Mitschnitt angelegt und kann danach KI-ausgewertet werden."
+            : "Optional: Die nächste Aufnahme oder Audiodatei als Mitschnitt anlegen, um Transkript, Dossier und To-dos KI-auswerten zu lassen."}
+        </Typography>
+        {mitschnittForNext && (
+          <Chip size="small" color="primary" label="Nächste Audiodatei als Mitschnitt" />
+        )}
+      </Paper>
+
       <TextField
         fullWidth
         size="small"
@@ -254,7 +324,9 @@ export function NotesPage() {
         <Paper variant="outlined" sx={{ p: 4, textAlign: "center" }}>
           <GraphicEq sx={{ fontSize: 40, color: "text.secondary" }} />
           <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
-            Noch keine Notizen. Nimm etwas auf oder schreibe einen Gedanken.
+            {onlyMitschnitte
+              ? "Keine Mitschnitte gefunden. Markiere eine Audio-Notiz beim Erstellen oder nachträglich in der Notiz als Mitschnitt."
+              : "Noch keine Notizen. Nimm etwas auf oder schreibe einen Gedanken."}
           </Typography>
         </Paper>
       )}
@@ -279,6 +351,9 @@ export function NotesPage() {
                 {note.durationMs ? ` · ${formatDuration(note.durationMs)}` : ""}
               </Typography>
             </Box>
+            {note.kind === "audio" && note.isMitschnitt && (
+              <Chip size="small" color="primary" variant="outlined" label="Mitschnitt" />
+            )}
             {note.kind === "audio" && (
               <Chip
                 size="small"

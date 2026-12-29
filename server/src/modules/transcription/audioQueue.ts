@@ -12,9 +12,15 @@ import { getDecryptedAiKey } from "../ai/keyStore.js";
 import { acquireAiProviderRequest } from "../ai/queue.js";
 import { AudioFailure } from "./audioFailure.js";
 import {
+  AUDIO_CHUNK_LENGTH_MS,
+  AUDIO_CHUNK_THRESHOLD_MS,
   mapTrimmedToOriginalMs,
   preprocessAudioFile,
+  splitAudioIntoChunks,
+  trimmedDurationMs,
   type PreprocessResult,
+  type SplitAudioResult,
+  type TrimInterval,
 } from "./audioPreprocess.js";
 import {
   transcribeLocal,
@@ -29,6 +35,8 @@ import { serializeVaultMarkdown } from "../vault/vault.markdown.js";
 import { localDateKey, rawTranscriptPath } from "../vault/vault.paths.js";
 import { writeRaw } from "../vault/vault.store.js";
 import { rebuildVaultIndex } from "../vault/vault.index.js";
+import { createCanonicalTranscriptVersion } from "../knowledge/knowledge.transcripts.js";
+import { maybeAutoEvaluateNote } from "../knowledge/knowledge.jobs.js";
 
 /**
  * Serverseitige Audio-Queue für Remote-Backends (`saia`, `local`).
@@ -49,21 +57,36 @@ import { rebuildVaultIndex } from "../vault/vault.index.js";
 
 export interface AudioQueueRuntime {
   preprocess: (inputPath: string) => Promise<PreprocessResult>;
+  split: (
+    inputPath: string,
+    options: { durationMs: number; chunkLengthMs: number }
+  ) => Promise<SplitAudioResult>;
   saia: (options: SaiaTranscribeOptions) => Promise<AsrResult>;
   local: (options: LocalTranscribeOptions) => Promise<AsrResult>;
   acquire: (userId: string) => Promise<void>;
   maxAttempts: number;
   pollMs: number;
+  /** Ab dieser Dauer der gekürzten ASR-Datei wird blockweise transkribiert. */
+  chunkThresholdMs: number;
+  /** Blocklänge der chunked Transkription. */
+  chunkLengthMs: number;
 }
 
 function defaultRuntime(): AudioQueueRuntime {
   return {
     preprocess: (inputPath) => preprocessAudioFile(inputPath),
+    split: (inputPath, options) =>
+      splitAudioIntoChunks(inputPath, {
+        durationMs: options.durationMs,
+        chunkLengthMs: options.chunkLengthMs,
+      }),
     saia: (options) => transcribeSaia(options),
     local: (options) => transcribeLocal(options),
     acquire: (userId) => acquireAiProviderRequest(userId, "gwdg"),
     maxAttempts: config.audioMaxAttempts,
     pollMs: 1500,
+    chunkThresholdMs: AUDIO_CHUNK_THRESHOLD_MS,
+    chunkLengthMs: AUDIO_CHUNK_LENGTH_MS,
   };
 }
 
@@ -226,6 +249,143 @@ function buildTranscriptMarkdown(input: {
   );
 }
 
+type AudioSettings = ReturnType<typeof getAudioSettings>;
+
+interface MappedSegment {
+  startMs: number;
+  endMs: number;
+  text: string;
+  speaker: string | null;
+}
+
+function mapResultSegments(
+  segments: AsrResult["segments"],
+  trimIntervals: TrimInterval[],
+  offsetMs: number,
+  skipEmpty: boolean
+): MappedSegment[] {
+  const mapped: MappedSegment[] = [];
+  for (const segment of segments) {
+    if (skipEmpty && segment.text.trim().length === 0) continue;
+    const startMs = mapTrimmedToOriginalMs(offsetMs + segment.startMs, trimIntervals);
+    const endMs = Math.max(startMs, mapTrimmedToOriginalMs(offsetMs + segment.endMs, trimIntervals));
+    mapped.push({ startMs, endMs, text: segment.text, speaker: segment.speaker ?? null });
+  }
+  return mapped;
+}
+
+/**
+ * Führt die Ergebnisse der Blöcke zu einem AsrResult zusammen. Leere Blöcke
+ * tragen keinen Text/Segmente bei, wohl aber ihre Dauer und Metadaten.
+ */
+function aggregateChunkResults(results: AsrResult[], backend: "saia" | "local"): AsrResult {
+  const contributing = results.filter(
+    (result) => result.segments.some((segment) => segment.text.trim().length > 0) || result.text.trim().length > 0
+  );
+  const text = contributing
+    .map((result) => result.text.trim())
+    .filter((value) => value.length > 0)
+    .join("\n");
+  const language = results.find((result) => result.language)?.language ?? null;
+  const model = results.find((result) => result.model)?.model ?? results[0]?.model ?? "";
+  const providerRequestId = results.find((result) => result.providerRequestId)?.providerRequestId ?? null;
+  const durations = results
+    .map((result) => result.durationSec)
+    .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+  return {
+    segments: contributing.flatMap((result) => result.segments),
+    text,
+    language,
+    model,
+    providerRequestId,
+    backend,
+    durationSec: durations.length > 0 ? durations.reduce((sum, value) => sum + value, 0) : null,
+  };
+}
+
+/**
+ * Ruft das konfigurierte Backend für genau eine Datei auf (kurze Aufnahme oder
+ * ein Block einer langen Aufnahme) – mit denselben Timeout-/Retry-Optionen.
+ */
+async function transcribePreparedFile(
+  claimed: ClaimedJob & { recording: typeof recordings.$inferSelect },
+  backend: "saia" | "local",
+  settings: AudioSettings,
+  language: string | null,
+  filePath: string,
+  mimeType: string
+): Promise<AsrResult> {
+  if (backend === "saia") {
+    const apiKey = getDecryptedAiKey(claimed.userId, "gwdg");
+    return runtime.saia({
+      apiKey,
+      filePath,
+      mimeType,
+      language,
+      prompt: settings.prompt,
+      diarize: settings.diarize,
+      acquire: () => runtime.acquire(claimed.userId),
+      timeoutMs: config.aiRequestTimeoutMs,
+    });
+  }
+  if (!settings.localEndpoint) {
+    throw new AudioFailure({
+      code: "AUDIO_LOCAL_ENDPOINT_REQUIRED",
+      message: "Für den lokalen Sidecar ist kein Endpunkt konfiguriert.",
+      retryable: false,
+    });
+  }
+  return runtime.local({
+    endpoint: settings.localEndpoint,
+    model: settings.localModel,
+    filePath,
+    mimeType,
+    language,
+    prompt: settings.prompt,
+    timeoutMs: config.aiRequestTimeoutMs,
+  });
+}
+
+function isClaimStillCurrent(
+  claimed: ClaimedJob & { recording: typeof recordings.$inferSelect }
+): boolean {
+  const db = getDb();
+  const currentJob = db.select().from(transcriptionJobs).where(eq(transcriptionJobs.id, claimed.jobId)).get();
+  const currentRecording = db.select().from(recordings).where(eq(recordings.id, claimed.recordingId)).get();
+  return Boolean(
+    currentJob &&
+      currentJob.epoch === claimed.epoch &&
+      currentJob.status === "running" &&
+      currentRecording &&
+      currentRecording.backend === claimed.backend &&
+      currentRecording.privacy === claimed.recording.privacy
+  );
+}
+
+/** Fortschritt (und Lease) während langer, chunked Transkriptionen aktuell halten. */
+function updateRemoteProgress(claimed: ClaimedJob, progressMs: number): void {
+  try {
+    const now = new Date();
+    getDb()
+      .update(transcriptionJobs)
+      .set({
+        progressMs: Math.max(0, Math.round(progressMs)),
+        leaseUntil: new Date(now.getTime() + 120_000),
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(transcriptionJobs.id, claimed.jobId),
+          eq(transcriptionJobs.epoch, claimed.epoch),
+          eq(transcriptionJobs.status, "running")
+        )
+      )
+      .run();
+  } catch {
+    // Fortschritt ist reine Anzeige; ein Fehler darf die Transkription nicht abbrechen.
+  }
+}
+
 async function processClaimedJob(
   claimed: ClaimedJob & { recording: typeof recordings.$inferSelect }
 ): Promise<AudioQueueOutcome> {
@@ -233,6 +393,7 @@ async function processClaimedJob(
   const recording = claimed.recording;
   const backend = claimed.backend;
   let preprocessed: PreprocessResult | null = null;
+  let splitResult: SplitAudioResult | null = null;
 
   try {
     const filePath = resolveRecordingFilePath(claimed.userId, recording);
@@ -255,45 +416,61 @@ async function processClaimedJob(
     preprocessed = await runtime.preprocess(filePath);
     const language = parseLanguage(recording.language);
 
+    // Kurze Aufnahmen laufen unverändert als ein einzelner ASR-Aufruf. Lange
+    // Aufnahmen werden nach der Vorverarbeitung in ~20-Minuten-Blöcke geteilt
+    // und sequenziell transkribiert; die Offsets bilden die Blockzeiten auf
+    // die gekürzte ASR-Datei und darüber auf das Original zurück.
+    const asrDurationMs = trimmedDurationMs(
+      preprocessed.trimIntervals,
+      preprocessed.originalDurationMs || recording.durationMs || 0
+    );
     let result: AsrResult;
-    if (backend === "saia") {
-      const apiKey = getDecryptedAiKey(claimed.userId, "gwdg");
-      result = await runtime.saia({
-        apiKey,
-        filePath: preprocessed.asrPath,
-        mimeType: preprocessed.asrMimeType,
-        language,
-        prompt: settings.prompt,
-        diarize: settings.diarize,
-        acquire: () => runtime.acquire(claimed.userId),
-        timeoutMs: config.aiRequestTimeoutMs,
+    let mappedSegments: MappedSegment[];
+    if (asrDurationMs > runtime.chunkThresholdMs) {
+      splitResult = await runtime.split(preprocessed.asrPath, {
+        durationMs: asrDurationMs,
+        chunkLengthMs: runtime.chunkLengthMs,
       });
-    } else {
-      if (!settings.localEndpoint) {
-        throw new AudioFailure({
-          code: "AUDIO_LOCAL_ENDPOINT_REQUIRED",
-          message: "Für den lokalen Sidecar ist kein Endpunkt konfiguriert.",
-          retryable: false,
-        });
+      const chunkResults: AsrResult[] = [];
+      mappedSegments = [];
+      let progressMs = 0;
+      for (const chunk of splitResult.chunks) {
+        if (!isClaimStillCurrent(claimed)) {
+          return { outcome: "skipped", jobId: claimed.jobId, recordingId: claimed.recordingId };
+        }
+        const chunkResult = await transcribePreparedFile(
+          claimed,
+          backend,
+          settings,
+          language,
+          chunk.path,
+          "audio/flac"
+        );
+        chunkResults.push(chunkResult);
+        mappedSegments.push(
+          ...mapResultSegments(chunkResult.segments, preprocessed.trimIntervals, chunk.offsetMs, true)
+        );
+        progressMs = Math.max(
+          progressMs,
+          mapTrimmedToOriginalMs(chunk.offsetMs + chunk.durationMs, preprocessed.trimIntervals)
+        );
+        updateRemoteProgress(claimed, progressMs);
+        if (!isClaimStillCurrent(claimed)) {
+          return { outcome: "skipped", jobId: claimed.jobId, recordingId: claimed.recordingId };
+        }
       }
-      result = await runtime.local({
-        endpoint: settings.localEndpoint,
-        model: settings.localModel,
-        filePath: preprocessed.asrPath,
-        mimeType: preprocessed.asrMimeType,
+      result = aggregateChunkResults(chunkResults, backend);
+    } else {
+      result = await transcribePreparedFile(
+        claimed,
+        backend,
+        settings,
         language,
-        prompt: settings.prompt,
-        timeoutMs: config.aiRequestTimeoutMs,
-      });
+        preprocessed.asrPath,
+        preprocessed.asrMimeType
+      );
+      mappedSegments = mapResultSegments(result.segments, preprocessed.trimIntervals, 0, false);
     }
-
-    // Zeitstempel der ASR-Datei auf das Original zurückführen.
-    const trimIntervals = preprocessed.trimIntervals;
-    const mappedSegments = result.segments.map((segment) => {
-      const startMs = mapTrimmedToOriginalMs(segment.startMs, trimIntervals);
-      const endMs = Math.max(startMs, mapTrimmedToOriginalMs(segment.endMs, trimIntervals));
-      return { startMs, endMs, text: segment.text, speaker: segment.speaker ?? null };
-    });
     const originalDurationMs = preprocessed.originalDurationMs || recording.durationMs || 0;
 
     // Nach den awaits prüfen, ob der Job noch aktuell ist (Backend-/Privacy-Wechsel).
@@ -371,6 +548,7 @@ async function processClaimedJob(
               startMs: segment.startMs,
               endMs: segment.endMs,
               text: segment.text.trim(),
+              speaker: segment.speaker ?? null,
             }))
           )
           .run();
@@ -399,6 +577,21 @@ async function processClaimedJob(
         .where(eq(transcriptionJobs.id, claimed.jobId))
         .run();
     });
+
+    // Kanonische Transkriptfassung und ggf. automatische Auswertung anstoßen.
+    // Fehler in der Wissensschicht dürfen den Transkriptions-Job nicht kippen.
+    if (recording.ownerType === "note") {
+      try {
+        await createCanonicalTranscriptVersion(claimed.userId, recording.ownerId, "transcription");
+      } catch (error) {
+        console.error("[audio] Kanonisches Transkript konnte nicht erstellt werden:", error);
+      }
+      try {
+        await maybeAutoEvaluateNote(claimed.userId, recording.ownerId);
+      } catch (error) {
+        console.error("[audio] Automatische Auswertung konnte nicht eingereiht werden:", error);
+      }
+    }
 
     try {
       await rebuildVaultIndex(claimed.userId);
@@ -460,6 +653,9 @@ async function processClaimedJob(
       .run();
     return { outcome: "failed", jobId: claimed.jobId, recordingId: claimed.recordingId, error: failure.message };
   } finally {
+    if (splitResult) {
+      await splitResult.cleanup();
+    }
     if (preprocessed) {
       await preprocessed.cleanup();
     }

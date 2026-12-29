@@ -90,8 +90,8 @@ const STORE_NAME = "pendingRecordings";
 
 /** 1 MiB pro Chunk; der Server hängt Chunks in Reihenfolge an die Staging-Datei an. */
 const CHUNK_SIZE = 1024 * 1024;
-/** Serverseitige Obergrenze (`MAX_AUDIO_BYTES` in audio.storage.ts). */
-const MAX_FILE_BYTES = 128 * 1024 * 1024;
+/** Serverseitige Obergrenze (`MAX_AUDIO_BYTES` in audio.storage.ts): 4 Stunden bzw. 512 MiB. */
+const MAX_FILE_BYTES = 512 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Fehler
@@ -688,7 +688,7 @@ export async function uploadAudioFileAsRecording(input: {
   const { file } = input;
   const mimeType = resolveAudioFileMimeType(file);
   if (file.size === 0) throw new Error("Die Audiodatei ist leer.");
-  if (file.size > MAX_FILE_BYTES) throw new Error("Die Audiodatei ist zu groß (maximal 128 MB).");
+  if (file.size > MAX_FILE_BYTES) throw new Error("Die Audiodatei ist zu groß (maximal 512 MB).");
 
   const startedAt = new Date().toISOString();
   return uploadAudioBlobToServer({

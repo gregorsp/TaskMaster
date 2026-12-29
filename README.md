@@ -36,6 +36,7 @@
 - **Task-Agent** – Chat mit Werkzeugen (Aufgabenliste, Tages-Slots/Arbeitslast in Pomodoros, Serienvorschau) auf eigenen/zugewiesenen Aufgaben; Änderungen nur als persistente Vorschläge mit serverseitigem Diff, Fingerprint, Ablauf und Bestätigungskarte; kein Vault-Zugriff, kein Löschen, kein `force`/`cascade`
 - **KI-Entitätserkennung (opt-in)** – ergänzt das Wiki um Personen, Themen, Orte und Organisationen aus Freitext; standardmäßig aus, nur auf dem eigenen Vault und nur mit freigegebenem Anbieter (GWDG oder ausdrücklich Gemini/DeepSeek); `local_only`-Transkripte nur mit separatem Opt-in; Schwellen 80/40, Rückfragen, Ignorierliste und manuelle Korrekturen; KI-Erwähnungen sind mit Anbieter, Modell, Prozentwert und Quelle gekennzeichnet, explizite Marker bleiben autoritativ
 - **Wiki & Reflexion** – deterministischer Wiki-Compiler (keine KI-Aufrufe zur Kompilierzeit) aus den eigenen Raw-Quellen (Themen, Personen, Orte, Organisationen, Ereignisse, Zeitachsen, Muster, Übersicht, Protokoll), optional ergänzt um gespeicherte, gekennzeichnete KI-Entitätsdaten; Prüfkarten statt stillem Überschreiben; Reflexions-/Mentoring-Chat ausschließlich aus dem eigenen Vault mit FTS5-Quellen, geprüften Zitatbezügen `[n]` und write-once gespeicherten Rohreflexionen; Provider-/Modellwahl sichtbar und gespeichert
+- **Mitschnitte & KI-Wissen** – Audio-Notizen können beim Erstellen oder später als Mitschnitt markiert werden (Anlass/Teilnehmende optional, KI-Vorschläge; Upload/Live bis 4 h, best-effort-Sprecher). Freigegebene Quellen werden in versionierte Destillate überführt (Belege mit Segment/Zeit); daraus entstehen Dossier mit Entscheidungen/offenen Punkten/To-do-Vorschlägen (Aufgaben nur nach Bestätigung), KI-Wissensseiten je Entität (Kurzfassung, belegter Fließtext, freier Steckbrief, Quellen) und ein belegter Entitäten-Graph im Wiki. Mausauswahl im KI-Text → Korrekturvorschlag → Bestätigung → dauerhafte Nutzerkorrektur mit Historie; „Fakt ergänzen“ gleichwertig. Standard ist manueller Start „KI auswerten“; Auto-Auswertung und Einbeziehen lokal-only Quellen sind opt-in. Manuelles Löschen räumt die gesamte Ableitungskette auf.
 - **Betrieb & Löschung** – Admin-Kontolöschung entfernt alle Daten des Kontos (Aufgaben, Notizen, Journal, Meditation, Aufnahmen, Vault inkl. Entitäts-Registry, Audio-Staging, Modellwahl- und Entitäts-Einstellungen) transaktional und erhält fremde Daten; Backup-/Restore-/Löschkonzept im Betriebs-Runbook; Multi-Arch-Build und Container-Smoke in CI
 - **Privater Vault** – pro Nutzer getrennter, nur über das eigene Konto erreichbarer Bereich unter `VAULT_DIR`: unveränderliche Rohdaten (Write-once, SHA-256-Manifest), Git-versionierte Wiki-/Review-Gerüste, lokaler FTS5-Suchindex (optional `sqlite-vec`) und ein Migrationszentrum in den Einstellungen für Notizen, Tagebuch und Meditationen
 - **Vault-Audio** – Aufnahmen werden beim Upload-Abschluss write-once unter `raw/audio/YYYY/…` abgelegt (SHA-256, Dedupe/Referenzzählung pro Nutzer), aus dem Vault abgespielt und samt Transkript migriert. Transkription wahlweise über **GWDG SAIA Whisper** (eigener Key, Default mit GWDG-Key), einen **lokalen OpenAI-kompatiblen Sidecar** oder **Parakeet** (lokal, Ogg/WebM); ffmpeg normalisiert auf 16 kHz Mono und entfernt Stille; „Nur lokal“ ist ein harter serverseitiger Deckel; Rohtranskripte bleiben als unveränderliche Vault-Revisionen erhalten. Der Browser nimmt mit MIME-Kaskade (WebM/Opus → WebM → MP4) auf, puffert Aufnahmen zuerst in IndexedDB und lädt sie fortsetzbar hoch; Audiodateien können in den Notizen hochgeladen werden
@@ -543,6 +544,60 @@ nutzt einen strengen Prompt plus serverseitige Validierung. Details:
   laufzeitabhängig. Details:
   [Phase-8-Bericht](docs/plans/phase-8-ki-entitaetserkennung.md),
   [ADR 0011](docs/adr/0011-ki-entitaetserkennung-und-modellwahl.md).
+
+### Mitschnitte, Wissensdestillate, KI-Wiki und Entitäten-Graph (Phase 9)
+
+- **Mitschnitte sind Notizen:** Kein eigener Bereich. Audio-Notizen können beim Erstellen
+  (Haken) oder nachträglich als Mitschnitt markiert werden; Filter „Mitschnitte“ und Badge
+  in der Notizliste. Optionale Felder **Anlass** und **Teilnehmende**; die KI darf beides
+  aus dem Transkript vorschlagen und leere Felder füllen, manuelle Eingaben bleiben.
+  Upload eigener Audiodateien und Live-Aufnahme bis 4 Stunden / 512 MiB; automatische
+  Sprechertrennung ist best effort und pro Segment manuell korrigierbar.
+- **Kein Zwang, kein Auto-Löschen:** Kein Einwilligungs-Hinweis und keine automatische
+  Löschung. Manuelles Löschen einer Notiz entfernt Audio, Rohtranskripte, kanonische
+  Transkriptfassungen, Destillat, Dossier, zitierende KI-Wiki-Seiten/Korrekturen,
+  wartende Jobs und Entitätserwähnungen; Wiki/Graph werden neu berechnet.
+- **Kanonisches Transkript:** Pro Audio-Notiz existiert genau eine kanonische, versionierte
+  Fassung aus den aktuellen (bearbeiteten) Segmenten; Rohtranskripte bleiben Audit.
+  Transkription und Segmentbearbeitung erzeugen eine neue Fassung; Destillate werden
+  dadurch veraltet. Lange Remote-Transkriptionen werden ab 45 Minuten in 20-Minuten-Blöcke
+  geteilt und zeitlich korrekt zurückgemappt.
+- **KI-Auswertung:** Standardmäßig startet „KI auswerten“ die Auswertung nur auf Klick;
+  in den Einstellungen kann „Neue Mitschnitte automatisch auswerten & KI-Seiten aktualisieren“
+  aktiviert werden (vorhandene KI-Wissensseiten betroffener Entitäten werden danach automatisch
+  neu erzeugt; neue Seiten bleiben explizit).
+  Es gibt keinen lokalen Text-LLM; der bestehende Schalter „Lokal-only Quellen
+  einbeziehen“ gilt auch für die Wissens-KI (Default aus, harter Cloud-Schutz bleibt).
+  Destillat, Dossier und Wiki nutzen den vorhandenen Cloud-Anbieter und das gewählte
+  Modell; kein stiller Fallback.
+- **Destillat und Dossier:** Jede auswertbare Quelle (Mitschnitte/Transkripte, Notizen,
+  Tagebuch, Meditation, Dokumente) wird in Wissensbausteine destilliert: Kurzfassung,
+  Fakten, Entscheidungen, offene Fragen, To-dos (Verantwortliche/Fristen) – jeweils mit
+  wörtlichem Beleg und Anker (Segment/Zeit). Das Destillat ist in der Mitschnitt-Ansicht
+  sichtbar und bearbeitbar. Das Dossier zeigt Kurzfassung, Entscheidungen, offene Punkte
+  und To-do-Vorschläge; eine Aufgabe wird erst nach ausdrücklicher Bestätigung angelegt.
+- **KI-Wiki:** Nur Entitätsseiten (Person, Organisation, Ort, Thema) erhalten eine
+  versionierte KI-Schicht über dem unveränderten deterministischen Compiler:
+  Kurzfassung, ausführlicher Fließtext (alle belegten Infos, Batch-für-Batch),
+  freier Steckbrief (kein festes Schema, keine Web-Anreicherung), Widersprüche und
+  Quellenabdeckung. Jeder Block trägt Inline-Belege; Quellen öffnen einen Dialog mit
+  Hervorhebung (bei Transkripten mit Zeit/Sprecher und Sprung zur Notiz). Der
+  deterministische Inhalt bleibt als Quellen-/Erwähnungsanhang erhalten.
+- **Korrekturen:** Text im KI-Wiki mit der Maus innerhalb eines Blocks markieren →
+  Feedback → KI-Vorschlag mit Alt/Neu und Erklärung → Übernehmen/Ablehnen. Übernommene
+  Korrekturen sind dauerhafte Nutzerkorrekturen mit Audit-Historie, werden beim Lesen und
+  bei Neugenerierungen angewendet und in den Prompt gegeben; Raw-Quellen bleiben
+  unverändert. „Fakt ergänzen“ funktioniert gleichwertig mit optionalem Nutzerbeleg.
+- **Graph:** Dritter Wiki-Tab „Graph“. Knoten sind Entitäten (Person, Organisation, Ort,
+  Thema); Kanten sind ungerichtet und ungelabelt („verbunden“) und entstehen aus
+  gemeinsamem Vorkommen in derselben destillierten Aussage – keine KI-Beziehungstypen.
+  Filter nach Typ/Quelle/Zeit, Fokus 1–2 Schritte, Gesamtansicht; Klick auf Knoten öffnet
+  die Wiki-Seite, Klick auf Kante zeigt die Belege.
+- **Ablage/Sicherheit:** Destillate, KI-Seiten und Korrekturen liegen als verstecktes,
+  Git-versioniertes Vault-JSON unter `wiki/.knowledge/` (nicht in Wiki-Liste/Index/Reflexion);
+  alle Routen unter `/api/knowledge` sind strikt owner-only. Details:
+  [Phase-9-Bericht](docs/plans/phase-9-mitschnitte-und-wissen.md),
+  [Beispiel-Screenshots](docs/plans/phase-9-beispiele/README.md).
 
 ### Nächtliche Transkription auf dem Server
 

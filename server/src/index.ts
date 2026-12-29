@@ -21,6 +21,10 @@ import {
   startEntityAnalysisScheduler,
   stopEntityAnalysisScheduler,
 } from "./modules/entities/entity.analysis.js";
+import {
+  startKnowledgeScheduler,
+  stopKnowledgeScheduler,
+} from "./modules/knowledge/knowledge.jobs.js";
 
 const KEYLEN = 64;
 
@@ -112,6 +116,7 @@ async function main() {
     stopAiQueue();
     stopAudioQueue();
     stopEntityAnalysisScheduler();
+    stopKnowledgeScheduler();
     stopVaultAutoMigrationScheduler();
     stopTranscriptionScheduler();
     stopAutoSave();
@@ -127,6 +132,7 @@ async function main() {
     stopAiQueue();
     stopAudioQueue();
     stopEntityAnalysisScheduler();
+    stopKnowledgeScheduler();
     stopVaultAutoMigrationScheduler();
     stopTranscriptionScheduler();
     await app.close();
@@ -147,6 +153,7 @@ async function main() {
       startAiQueue();
       startAudioQueue();
       startEntityAnalysisScheduler();
+      startKnowledgeScheduler();
       startVaultAutoMigrationScheduler();
       startTranscriptionScheduler((message) => console.log(`[transcription] ${message}`));
     }

@@ -12,7 +12,14 @@ import {
   transcriptSegments,
   users,
 } from "../../db/schema.js";
-import { MAX_AUDIO_BYTES, appendAudioChunk, audioFilePath, createAudioFile, deleteAudioFile } from "./audio.storage.js";
+import {
+  MAX_AUDIO_BYTES,
+  MAX_AUDIO_DURATION_MS,
+  appendAudioChunk,
+  audioFilePath,
+  createAudioFile,
+  deleteAudioFile,
+} from "./audio.storage.js";
 import {
   attachRecordingBlob,
   extensionForAudioMimeType,
@@ -21,6 +28,8 @@ import {
   type AudioPrivacy,
 } from "../vault/vault.audio.js";
 import { resolveNewRecordingAudio } from "../transcription/audioSettings.service.js";
+import { createCanonicalTranscriptVersion } from "../knowledge/knowledge.transcripts.js";
+import { maybeAutoEvaluateNote } from "../knowledge/knowledge.jobs.js";
 
 export type RecordingOwnerType = "note" | "journal_entry" | "journal_answer" | "meditation_session";
 
@@ -147,7 +156,7 @@ export function createRecording(
       .select({ language: users.transcriptionLanguage })
       .from(users)
       .where(eq(users.id, userId))
-      .get()?.language ?? "de";
+    .get()?.language ?? "de";
 
   const id = uuid();
   const filename = `${id}.${extensionForMimeType(input.mimeType)}`;
@@ -309,6 +318,12 @@ export function completeRecording(
   if (!recording) {
     throw Object.assign(new Error("Aufnahme nicht gefunden"), { statusCode: 404, code: "NOT_FOUND" });
   }
+  if (!Number.isFinite(durationMs) || durationMs < 0 || durationMs > MAX_AUDIO_DURATION_MS) {
+    throw Object.assign(new Error("Aufnahmen sind maximal 4 Stunden lang"), {
+      statusCode: 400,
+      code: "AUDIO_TOO_LONG",
+    });
+  }
   // Idempotenter Wiederholungsaufruf: die Aufnahme liegt bereits im Vault.
   if (recording.status === "ready" && recording.rawPath) {
     return { id: recordingId, durationMs: recording.durationMs || durationMs, byteSize: recording.byteSize };
@@ -359,9 +374,18 @@ export interface SegmentInput {
   startMs: number;
   endMs: number;
   text: string;
+  speaker?: string | null;
 }
 
-export function replaceSegments(
+export type CanonicalTranscriptOrigin = "transcription" | "edit";
+
+function normalizeSpeaker(speaker: string | null | undefined): string | null {
+  if (typeof speaker !== "string") return null;
+  const trimmed = speaker.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export async function replaceSegments(
   userId: string,
   recordingId: string,
   segments: SegmentInput[],
@@ -371,7 +395,10 @@ export function replaceSegments(
   if (!recording) {
     throw Object.assign(new Error("Aufnahme nicht gefunden"), { statusCode: 404, code: "NOT_FOUND" });
   }
-  return writeSegments(recording, segments, expectedEpoch);
+  // Geräte-/Parakeet-Transkriptionen kommen mit der Job-Revision (epoch) an,
+  // manuelle Bearbeitungen aus der UI nicht.
+  const origin: CanonicalTranscriptOrigin = expectedEpoch !== undefined ? "transcription" : "edit";
+  return writeSegments(recording, segments, expectedEpoch, origin);
 }
 
 /**
@@ -379,7 +406,7 @@ export function replaceSegments(
  * die Jobs aller Nutzer abarbeitet. Die Revision schützt trotzdem davor, dass
  * ein parallel laufender Tab das Ergebnis überschreibt.
  */
-export function replaceSegmentsInternal(
+export async function replaceSegmentsInternal(
   recordingId: string,
   segments: SegmentInput[],
   expectedEpoch?: number
@@ -388,13 +415,15 @@ export function replaceSegmentsInternal(
   if (!recording) {
     throw Object.assign(new Error("Aufnahme nicht gefunden"), { statusCode: 404, code: "NOT_FOUND" });
   }
-  return writeSegments(recording, segments, expectedEpoch);
+  // Serverseitige Parakeet-Transkription ist eine ASR-Fassung, keine Bearbeitung.
+  return writeSegments(recording, segments, expectedEpoch, "transcription");
 }
 
-function writeSegments(
+async function writeSegments(
   recording: typeof recordings.$inferSelect,
   segments: SegmentInput[],
-  expectedEpoch?: number
+  expectedEpoch?: number,
+  canonicalOrigin: CanonicalTranscriptOrigin = "edit"
 ) {
   const db = getDb();
   const job = db.select().from(transcriptionJobs).where(eq(transcriptionJobs.recordingId, recording.id)).get();
@@ -412,6 +441,7 @@ function writeSegments(
           startMs: segment.startMs,
           endMs: segment.endMs,
           text: segment.text.trim(),
+          speaker: normalizeSpeaker(segment.speaker),
         }))
       )
       .run();
@@ -431,12 +461,29 @@ function writeSegments(
     .where(eq(transcriptionJobs.recordingId, recording.id))
     .run();
 
-  return db
+  const rows = db
     .select()
     .from(transcriptSegments)
     .where(eq(transcriptSegments.recordingId, recording.id))
     .all()
     .sort((a, b) => a.idx - b.idx);
+
+  // Audio-Notizen halten automatisch eine kanonische Transkriptfassung fest.
+  // Fehler darin dürfen das Speichern der Segmente nicht verhindern.
+  if (recording.ownerType === "note") {
+    try {
+      await createCanonicalTranscriptVersion(recording.userId, recording.ownerId, canonicalOrigin);
+    } catch (error) {
+      console.error("[recordings] Kanonisches Transkript konnte nicht erstellt werden:", error);
+    }
+    try {
+      await maybeAutoEvaluateNote(recording.userId, recording.ownerId);
+    } catch (error) {
+      console.error("[recordings] Automatische Auswertung konnte nicht eingereiht werden:", error);
+    }
+  }
+
+  return rows;
 }
 
 export function claimJob(userId: string, deviceId: string) {

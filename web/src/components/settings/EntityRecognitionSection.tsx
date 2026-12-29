@@ -186,6 +186,18 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
     void loadSnapshot("manual");
   }, [refreshSignal, loadSnapshot]);
 
+  // Der Schalter „Lokal-only Quellen“ ist mit dem Abschnitt „Wissen & Mitschnitte“
+  // geteilt; Änderungen dort spiegeln sich hier ohne Neuladen der Seite wider.
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent<{ source?: string }>).detail;
+      if (detail?.source === "entity") return;
+      void loadSnapshot("manual");
+    };
+    window.addEventListener("taskmaster:knowledge-settings-changed", handler);
+    return () => window.removeEventListener("taskmaster:knowledge-settings-changed", handler);
+  }, [loadSnapshot]);
+
   const retryLoad = () => {
     initialLoadStartedRef.current = false;
     void loadSnapshot("initial");
@@ -373,16 +385,21 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
 
   /* ------------------------------ Lokal-only ------------------------------- */
 
-  const handleIncludeLocalOnly = (checked: boolean) => {
+  const handleIncludeLocalOnly = async (checked: boolean) => {
     if (!snapshot || busyRef.current !== null) return;
-    void runAction(
+    const next = await runAction(
       "localOnly",
       () => updateEntitySettings({ includeLocalOnly: checked }),
       checked
-        ? "Lokal-only Quellen werden in die Analyse einbezogen."
-        : "Lokal-only Quellen werden von der Analyse ausgeschlossen.",
+        ? "Lokal-only Quellen werden in Analyse und KI-Auswertung einbezogen."
+        : "Lokal-only Quellen werden von Analyse und KI-Auswertung ausgeschlossen.",
       checked ? "warning" : "info"
     );
+    if (next) {
+      window.dispatchEvent(
+        new CustomEvent("taskmaster:knowledge-settings-changed", { detail: { source: "entity" } })
+      );
+    }
   };
 
   /* ------------------------------- Schwellen ------------------------------- */
@@ -943,7 +960,9 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
           control={
             <Switch
               checked={settings.includeLocalOnly}
-              onChange={(event) => handleIncludeLocalOnly(event.target.checked)}
+              onChange={(event) => {
+                void handleIncludeLocalOnly(event.target.checked);
+              }}
               disabled={busy !== null}
             />
           }
@@ -955,23 +974,25 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
           {localExcluded > 0
             ? ` (aktuell ${localExcluded} ${localExcluded === 1 ? "Quelle" : "Quellen"})`
             : ""}
-          .
+          . Die Einstellung gilt auch für die KI-Auswertung von Mitschnitten (Abschnitt
+          „Wissen &amp; Mitschnitte“) – beide Schalter steuern denselben Wert.
         </Typography>
         <Alert severity="warning" variant="outlined">
           <strong>Datenschutz:</strong> Mit dem Einschalten werden auch lokal-only Inhalte an den
-          Analyse-Anbieter übertragen. Diese Einstellung gilt nur für die Entitätserkennung; die
-          Audio-Privatsphäre-Grenze bleibt unberührt.
+          Analyse-Anbieter übertragen. Diese Einstellung gilt für die Entitätserkennung und die
+          KI-Auswertung von Mitschnitten; die Audio-Privatsphäre-Grenze der Transkription bleibt
+          unberührt.
         </Alert>
         {settings.includeLocalOnly &&
           (externalSelected ? (
             <Alert severity="warning" sx={{ mt: 1 }}>
-              Lokal-only Quellen werden jetzt an {providerName(snap.effectiveProvider)} übertragen
-              und verlassen damit dein Homelab.
+              Lokal-only Quellen werden jetzt für Entitätserkennung und KI-Auswertung an{" "}
+              {providerName(snap.effectiveProvider)} übertragen und verlassen damit dein Homelab.
             </Alert>
           ) : (
             <Alert severity="info" sx={{ mt: 1 }}>
-              Lokal-only Quellen werden jetzt in die Analyse einbezogen und an die GWDG Academic
-              Cloud (SAIA) übertragen.
+              Lokal-only Quellen werden jetzt in Analyse und KI-Auswertung einbezogen und an die
+              GWDG Academic Cloud (SAIA) übertragen.
             </Alert>
           ))}
 

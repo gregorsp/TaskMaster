@@ -11,6 +11,7 @@ import { VaultMigrationSection } from "../components/vault/VaultMigrationSection
 import { AudioSettingsSection } from "../components/settings/AudioSettingsSection";
 import { AiModelSelector } from "../components/settings/AiModelSelector";
 import { EntityRecognitionSection } from "../components/settings/EntityRecognitionSection";
+import { KnowledgeSettingsSection } from "../components/settings/KnowledgeSettingsSection";
 import {
   updateDefaultPrivate, updateHabitConfirm, updateTranscriptionLanguage,
   saveAiKey, setAiProvider, clearAiKey, updatePomodoroSettings,
@@ -496,6 +497,8 @@ export function SettingsPage() {
       </Paper>
 
       <EntityRecognitionSection refreshSignal={entityRefreshSignal} />
+
+      <KnowledgeSettingsSection />
 
       <AudioSettingsSection />
 

@@ -38,6 +38,11 @@ const SILENCE_NOISE = "-35dB";
 const SILENCE_MIN_SEC = 0.8;
 const MIN_KEPT_MS = 500;
 
+/** Ab dieser Dauer der gekürzten ASR-Datei wird blockweise transkribiert (~45 Minuten). */
+export const AUDIO_CHUNK_THRESHOLD_MS = 45 * 60_000;
+/** Blocklänge der chunked Remote-Transkription (~20 Minuten). */
+export const AUDIO_CHUNK_LENGTH_MS = 20 * 60_000;
+
 export function parseSilenceDetect(output: string): SilenceInfo {
   let durationSec: number | null = null;
   const durationMatch = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(output);
@@ -117,6 +122,12 @@ export function isTrimmed(intervals: TrimInterval[], durationMs: number): boolea
   return intervals[0].originalStartMs > 10 || intervals[0].originalEndMs < durationMs - 10;
 }
 
+/** Dauer der gekürzten ASR-Datei in Millisekunden. */
+export function trimmedDurationMs(intervals: TrimInterval[], fallbackMs = 0): number {
+  const duration = intervals.reduce((max, interval) => Math.max(max, interval.trimmedEndMs), 0);
+  return duration > 0 ? duration : Math.max(0, fallbackMs);
+}
+
 /** Bildet einen Zeitstempel aus der gekürzten ASR-Datei auf das Original zurück. */
 export function mapTrimmedToOriginalMs(trimmedMs: number, intervals: TrimInterval[]): number {
   if (intervals.length === 0) return Math.max(0, trimmedMs);
@@ -149,6 +160,30 @@ export interface PreprocessOptions {
   timeoutMs?: number;
 }
 
+export interface AudioChunk {
+  index: number;
+  /** Pfad zur abgeleiteten FLAC-Datei dieses Blocks. */
+  path: string;
+  /** Startzeit in der gekürzten ASR-Datei (Millisekunden). */
+  offsetMs: number;
+  /** Dauer dieses Blocks in der gekürzten ASR-Datei (Millisekunden). */
+  durationMs: number;
+}
+
+export interface SplitAudioResult {
+  chunks: AudioChunk[];
+  /** Temporäres Arbeitsverzeichnis aufräumen (immer im finally aufrufen). */
+  cleanup: () => Promise<void>;
+}
+
+export interface SplitAudioOptions {
+  ffmpegPath?: string;
+  timeoutMs?: number;
+  chunkLengthMs?: number;
+  /** Gesamtdauer der Eingabe (ASR-Zeit); ohne Angabe wird sie per ffmpeg ermittelt. */
+  durationMs?: number;
+}
+
 async function runFfmpeg(ffmpegPath: string, args: string[], timeoutMs: number): Promise<string> {
   try {
     const { stderr } = await execFileAsync(ffmpegPath, args, {
@@ -166,6 +201,120 @@ async function runFfmpeg(ffmpegPath: string, args: string[], timeoutMs: number):
         err.code === "ENOENT"
           ? "ffmpeg ist auf dem Server nicht verfügbar (FFMPEG_PATH prüfen)."
           : `Audio-Vorverarbeitung mit ffmpeg fehlgeschlagen${detail ? `: ${detail}` : "."}`,
+      retryable: false,
+    });
+  }
+}
+
+async function probeDurationMs(inputPath: string, ffmpegPath: string, timeoutMs: number): Promise<number> {
+  let stderr = "";
+  try {
+    const result = await execFileAsync(ffmpegPath, ["-hide_banner", "-nostdin", "-i", inputPath], {
+      timeout: timeoutMs,
+      maxBuffer: 16 * 1024 * 1024,
+      windowsHide: true,
+    });
+    stderr = String(result.stderr ?? "");
+  } catch (error) {
+    const err = error as { stderr?: string; code?: string | number };
+    stderr = String(err.stderr ?? "");
+    if (err.code === "ENOENT") {
+      throw new AudioFailure({
+        code: "AUDIO_FFMPEG_MISSING",
+        message: "ffmpeg ist auf dem Server nicht verfügbar (FFMPEG_PATH prüfen).",
+        retryable: false,
+      });
+    }
+  }
+  const info = parseSilenceDetect(stderr);
+  if (info.durationSec === null || !Number.isFinite(info.durationSec) || info.durationSec <= 0) {
+    throw new AudioFailure({
+      code: "AUDIO_FFMPEG_FAILED",
+      message: "Die Dauer der ASR-Datei konnte nicht ermittelt werden.",
+      retryable: false,
+    });
+  }
+  return Math.round(info.durationSec * 1000);
+}
+
+/**
+ * Teilt die gekürzte ASR-Datei (WAV oder FLAC, 16 kHz Mono) in zeitlich
+ * aufeinanderfolgende FLAC-Blöcke. Die Startzeiten sind exakt die Offsets in
+ * der ASR-Datei und werden von der Queue zusammen mit `mapTrimmedToOriginalMs`
+ * auf die Originalaufnahme zurückgeführt.
+ */
+export async function splitAudioIntoChunks(
+  inputPath: string,
+  options: SplitAudioOptions = {}
+): Promise<SplitAudioResult> {
+  const ffmpegPath = options.ffmpegPath ?? config.ffmpegPath;
+  const timeoutMs = options.timeoutMs ?? 10 * 60_000;
+  const chunkLengthMs = Math.max(1, Math.round(options.chunkLengthMs ?? AUDIO_CHUNK_LENGTH_MS));
+  let totalDurationMs =
+    options.durationMs !== undefined && Number.isFinite(options.durationMs)
+      ? Math.max(0, Math.round(options.durationMs))
+      : 0;
+  if (totalDurationMs <= 0) {
+    totalDurationMs = await probeDurationMs(inputPath, ffmpegPath, timeoutMs);
+  }
+
+  const workDir = await mkdtemp(path.join(os.tmpdir(), "taskmaster-asr-chunks-"));
+  const cleanup = async (): Promise<void> => {
+    try {
+      await rm(workDir, { recursive: true, force: true });
+    } catch {
+      // best effort
+    }
+  };
+
+  try {
+    const chunks: AudioChunk[] = [];
+    let index = 0;
+    for (let offsetMs = 0; offsetMs < totalDurationMs; offsetMs += chunkLengthMs, index += 1) {
+      const durationMs = Math.min(chunkLengthMs, totalDurationMs - offsetMs);
+      if (durationMs <= 0) break;
+      const chunkPath = path.join(workDir, `chunk_${String(index).padStart(3, "0")}.flac`);
+      await runFfmpeg(
+        ffmpegPath,
+        [
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-ss",
+          (offsetMs / 1000).toFixed(3),
+          "-i",
+          inputPath,
+          "-t",
+          (durationMs / 1000).toFixed(3),
+          "-vn",
+          "-sn",
+          "-dn",
+          "-ac",
+          "1",
+          "-ar",
+          "16000",
+          "-c:a",
+          "flac",
+          chunkPath,
+        ],
+        timeoutMs
+      );
+      chunks.push({ index, path: chunkPath, offsetMs, durationMs });
+    }
+    if (chunks.length === 0) {
+      throw new AudioFailure({
+        code: "AUDIO_PREPROCESS_FAILED",
+        message: "Die ASR-Datei enthält keinen verwertbaren Abschnitt.",
+        retryable: false,
+      });
+    }
+    return { chunks, cleanup };
+  } catch (error) {
+    await cleanup();
+    if (error instanceof AudioFailure) throw error;
+    throw new AudioFailure({
+      code: "AUDIO_PREPROCESS_FAILED",
+      message: "Audio konnte nicht in Transkriptionsblöcke geteilt werden.",
       retryable: false,
     });
   }

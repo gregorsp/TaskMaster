@@ -17,7 +17,7 @@ verbindliche Betriebsreferenz; die Kurzfassung steht in der [README](../../READM
 | Datum | Ort (Container / Default) | Hinweise |
 |---|---|---|
 | Hauptdatenbank | `DB_PATH` → `/app/data/taskmaster.db` | sql.js hält die DB im Speicher; Auto-Save alle **5 s** und beim Graceful Shutdown. Enthält Nutzer, Aufgaben, Alt-Notizen/-Tagebuch/-Meditation, Aufnahme-Metadaten, KI-Keys (AES-256-GCM), AI-Queue, Task-Agent-Vorschläge, Migrationsstatus. |
-| Privater Vault | `VAULT_DIR` → `/app/data/vault/users/<userId>/` | `raw/` (Notizen, Tagebuch, Meditation, Audio, Transkripte, Reflexionen, Dokumente; write-once + `.manifest.jsonl`), `wiki/` + `reviews/` (abgeleitet, Git-versioniert, inkl. `wiki/.compiler-state.json`), `index/vault-index.sqlite` (FTS5, **rebuildbar**), `.git/`. Pro Nutzer getrennt. |
+| Privater Vault | `VAULT_DIR` → `/app/data/vault/users/<userId>/` | `raw/` (Notizen, Tagebuch, Meditation, Audio, Transkripte, Reflexionen, Dokumente; write-once + `.manifest.jsonl`), `wiki/` + `reviews/` (abgeleitet, Git-versioniert, inkl. `wiki/.compiler-state.json`, `wiki/.entity-registry.json` und `wiki/.knowledge/{distillates,wiki-pages,corrections}.json`), `index/vault-index.sqlite` (FTS5, **rebuildbar**), `.git/`. Pro Nutzer getrennt. |
 | Audio-Staging / Alt-Audio | `AUDIO_DIR` → `/app/data/audio/` | Chunk-Uploads vor Abschluss sowie noch nicht in den Vault migrierte Alt-Aufnahmen (`<recordingId>.<ext>`). Nach Vault-Umzug wird die Staging-Datei entfernt. |
 | Avatare | `<DB_PATH-Verzeichnis>/avatars/` | Profilbilder (`*_original.*`, `*_thumb.*`). |
 | Modell | `MODEL_DIR` → `/app/data/models/` | Optionales Parakeet-Modell (~670 MB), **wiederherstellbar** (erneuter Download), muss nicht zwingend ins Backup. |

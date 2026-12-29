@@ -314,6 +314,12 @@ export const notes = sqliteTable(
     kind: text("kind").notNull(),
     title: text("title").notNull(),
     body: text("body"),
+    /** Audio-Notiz ist als Mitschnitt markiert (Gespräche/Meetings). */
+    isMitschnitt: integer("is_mitschnitt", { mode: "boolean" }).notNull().default(false),
+    /** Optionaler Anlass eines Mitschnitts. */
+    occasion: text("occasion"),
+    /** Optionale Teilnehmernamen als JSON-Array. */
+    participantsJson: text("participants_json").notNull().default("[]"),
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
     updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
   },
@@ -469,8 +475,71 @@ export const transcriptSegments = sqliteTable(
     startMs: integer("start_ms").notNull(),
     endMs: integer("end_ms").notNull(),
     text: text("text").notNull(),
+    /** Best-effort-Sprecherkennzeichnung (z. B. SPEAKER_00), manuell änderbar. */
+    speaker: text("speaker"),
   },
   (table) => [uniqueIndex("idx_transcript_segments_recording_idx").on(table.recordingId, table.idx)]
+);
+
+/**
+ * Kanonische Transkriptfassungen einer Audio-Notiz. Rohtranskripte bleiben als
+ * Audit/Version erhalten; nur die jeweils höchste Version wird destilliert und
+ * in KI-Wiki/Graph verwendet.
+ */
+export const noteTranscriptVersions = sqliteTable(
+  "note_transcript_versions",
+  {
+    id: text("id").primaryKey(),
+    noteId: text("note_id")
+      .notNull()
+      .references(() => notes.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    version: integer("version").notNull(),
+    text: text("text").notNull(),
+    segmentsJson: text("segments_json").notNull(),
+    sha256: text("sha256").notNull(),
+    origin: text("origin").notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [
+    uniqueIndex("idx_note_transcript_versions_note_version").on(table.noteId, table.version),
+    index("idx_note_transcript_versions_user").on(table.userId),
+  ]
+);
+
+/** Schalter der Wissens-KI (Migration 0030). */
+export const userKnowledgeSettings = sqliteTable("user_knowledge_settings", {
+  userId: text("user_id")
+    .primaryKey()
+    .references(() => users.id, { onDelete: "cascade" }),
+  autoEvaluateMitschnitte: integer("auto_evaluate_mitschnitte").notNull().default(0),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+/** Persistente Warteschlange für Destillate und KI-Wiki-Seiten. */
+export const knowledgeJobs = sqliteTable(
+  "knowledge_jobs",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    targetKey: text("target_key").notNull(),
+    status: text("status").notNull().default("pending"),
+    error: text("error"),
+    attempts: integer("attempts").notNull().default(0),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    startedAt: integer("started_at", { mode: "timestamp_ms" }),
+    finishedAt: integer("finished_at", { mode: "timestamp_ms" }),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [
+    index("idx_knowledge_jobs_status_created").on(table.status, table.createdAt),
+    index("idx_knowledge_jobs_user_status").on(table.userId, table.status),
+  ]
 );
 
 export const journalQuestions = sqliteTable(

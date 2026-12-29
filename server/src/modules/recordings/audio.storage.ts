@@ -4,10 +4,13 @@ import { config } from "../../config.js";
 
 /**
  * Harte Obergrenze pro Aufnahme.
- * 128 MB decken bei 128 kbit/s etwa 2,3 Stunden – eine 90-Minuten-Session
- * passt damit bequem hinein.
+ * 512 MB decken bei 128 kbit/s etwa 9 Stunden – das Produktlimit von 4 Stunden
+ * bleibt damit auch bei höheren Bitraten (z. B. MP4/AAC-Uploads) erreichbar.
  */
-export const MAX_AUDIO_BYTES = 128 * 1024 * 1024;
+export const MAX_AUDIO_BYTES = 512 * 1024 * 1024;
+
+/** Produktlimit für einzelne Aufnahmen (Mitschnitte bis 4 Stunden). */
+export const MAX_AUDIO_DURATION_MS = 4 * 60 * 60 * 1000;
 
 export function ensureAudioDir(): void {
   if (!existsSync(config.audioDir)) {

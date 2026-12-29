@@ -42,7 +42,7 @@ export async function notesRoutes(app: FastifyInstance) {
     const user = request.user as { id: string };
     const { id } = request.params as { id: string };
     const patch = updateNoteSchema.parse(request.body ?? {});
-    const note = updateNote(user.id, id, patch);
+    const note = await updateNote(user.id, id, patch);
     if (!note) return notFound(reply);
     return note;
   });
@@ -50,7 +50,7 @@ export async function notesRoutes(app: FastifyInstance) {
   app.delete("/:id", async (request, reply) => {
     const user = request.user as { id: string };
     const { id } = request.params as { id: string };
-    if (!deleteNote(user.id, id)) return notFound(reply);
+    if (!(await deleteNote(user.id, id))) return notFound(reply);
     return { ok: true };
   });
 

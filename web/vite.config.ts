@@ -41,6 +41,10 @@ export default defineConfig({
         // bei Bedarf geladen. Das Modell selbst liegt in OPFS.
         globPatterns: ["**/*.{js,css,html,ico,png,svg,webmanifest,woff2}"],
         globIgnores: ["ort/**"],
+        // Der Phase-9-Wissensbereich (KI-Wiki, Korrekturen, Graph) lässt den
+        // Haupt-Chunk über die Workbox-Standardgrenze von 2 MiB wachsen.
+        // Ohne diese Grenze bricht `vite build` beim Precache-Manifest ab.
+        maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
       },
       manifest: {
         name: "TaskMaster",

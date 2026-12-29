@@ -39,15 +39,14 @@ export function getFirstOccurrence(ruleStr: string, baseDate: Date): Date | null
   } catch { return baseDate; }
 }
 
-export function getEffectiveDueAt(task: TaskLike): Date | null {
+export function getEffectiveDueAt(task: TaskLike, now: Date = new Date()): Date | null {
   if (task.recurrenceType === "rrule" && task.recurrenceRule && task.baseDate) {
-    return getNextOccurrence(task.recurrenceRule, new Date(), task.baseDate);
+    return getNextOccurrence(task.recurrenceRule, now, task.baseDate);
   }
   return task.dueAt;
 }
 
-export function isTaskOverdue(task: TaskLike): boolean {
-  const now = new Date();
+export function isTaskOverdue(task: TaskLike, now: Date = new Date()): boolean {
   if (task.isCompleted) return false;
   if (task.recurrenceType === "rrule" && task.recurrenceRule && task.baseDate) {
     if (!task.lastCompletedAt) {

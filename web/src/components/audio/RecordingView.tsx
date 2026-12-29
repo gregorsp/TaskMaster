@@ -97,6 +97,7 @@ export function RecordingView({ recording, onSaved }: Props) {
   const [mode, setMode] = useState<"text" | "transcript" | "raw">("text");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const [speakerDraft, setSpeakerDraft] = useState("");
   const [saving, setSaving] = useState(false);
   const [segments, setSegments] = useState(recording.segments);
   const [savingSettings, setSavingSettings] = useState(false);
@@ -288,9 +289,10 @@ export function RecordingView({ recording, onSaved }: Props) {
     setCurrentMs(ms);
   };
 
-  const startEdit = (segmentId: string, text: string) => {
+  const startEdit = (segmentId: string, text: string, speaker?: string | null) => {
     setEditingId(segmentId);
     setDraft(text);
+    setSpeakerDraft(speaker ?? "");
   };
 
   const saveEdit = async () => {
@@ -298,11 +300,18 @@ export function RecordingView({ recording, onSaved }: Props) {
     setSaving(true);
     try {
       const next = segments.map((segment) =>
-        segment.id === editingId ? { ...segment, text: draft.trim() } : segment
+        segment.id === editingId
+          ? { ...segment, text: draft.trim(), speaker: speakerDraft.trim() || null }
+          : segment
       );
       const result = await putSegments(
         recording.id,
-        next.map((segment) => ({ startMs: segment.startMs, endMs: segment.endMs, text: segment.text }))
+        next.map((segment) => ({
+          startMs: segment.startMs,
+          endMs: segment.endMs,
+          text: segment.text,
+          speaker: segment.speaker ?? null,
+        }))
       );
       setSegments(result.segments);
       setEditingId(null);
@@ -497,29 +506,47 @@ export function RecordingView({ recording, onSaved }: Props) {
               }}
             >
               {editingId === segment.id ? (
-                <Stack direction="row" spacing={1} alignItems="flex-start">
+                <Stack spacing={1}>
+                  <Stack direction="row" spacing={1} alignItems="flex-start">
+                    <TextField
+                      autoFocus
+                      fullWidth
+                      size="small"
+                      multiline
+                      value={draft}
+                      onChange={(event) => setDraft(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" && !event.shiftKey) {
+                          event.preventDefault();
+                          void saveEdit();
+                        } else if (event.key === "Escape") {
+                          setEditingId(null);
+                        }
+                      }}
+                    />
+                    <IconButton size="small" onClick={() => void saveEdit()} disabled={saving} aria-label="Speichern">
+                      <Check fontSize="small" />
+                    </IconButton>
+                    <IconButton size="small" onClick={() => setEditingId(null)} aria-label="Abbrechen">
+                      <Close fontSize="small" />
+                    </IconButton>
+                  </Stack>
                   <TextField
-                    autoFocus
-                    fullWidth
                     size="small"
-                    multiline
-                    value={draft}
-                    onChange={(event) => setDraft(event.target.value)}
+                    label="Sprecher (optional)"
+                    value={speakerDraft}
+                    onChange={(event) => setSpeakerDraft(event.target.value)}
                     onKeyDown={(event) => {
-                      if (event.key === "Enter" && !event.shiftKey) {
+                      if (event.key === "Enter") {
                         event.preventDefault();
                         void saveEdit();
                       } else if (event.key === "Escape") {
                         setEditingId(null);
                       }
                     }}
+                    sx={{ maxWidth: 280 }}
+                    inputProps={{ maxLength: 120 }}
                   />
-                  <IconButton size="small" onClick={() => void saveEdit()} disabled={saving} aria-label="Speichern">
-                    <Check fontSize="small" />
-                  </IconButton>
-                  <IconButton size="small" onClick={() => setEditingId(null)} aria-label="Abbrechen">
-                    <Close fontSize="small" />
-                  </IconButton>
                 </Stack>
               ) : (
                 <Stack direction="row" spacing={1} alignItems="baseline">
@@ -530,10 +557,26 @@ export function RecordingView({ recording, onSaved }: Props) {
                   >
                     {formatMs(segment.startMs)}
                   </Button>
-                  <Typography variant="body2" sx={{ flex: 1, cursor: "text" }} onClick={() => startEdit(segment.id, segment.text)}>
+                  {segment.speaker?.trim() && (
+                    <Chip
+                      size="small"
+                      variant="outlined"
+                      label={segment.speaker.trim()}
+                      sx={{ height: 20, fontSize: 11, maxWidth: 160 }}
+                    />
+                  )}
+                  <Typography
+                    variant="body2"
+                    sx={{ flex: 1, cursor: "text" }}
+                    onClick={() => startEdit(segment.id, segment.text, segment.speaker)}
+                  >
                     {segment.text}
                   </Typography>
-                  <IconButton size="small" onClick={() => startEdit(segment.id, segment.text)} aria-label="Segment bearbeiten">
+                  <IconButton
+                    size="small"
+                    onClick={() => startEdit(segment.id, segment.text, segment.speaker)}
+                    aria-label="Segment bearbeiten"
+                  >
                     <EditIcon sx={{ fontSize: 16 }} />
                   </IconButton>
                   {index === activeIndex && <Chip size="small" label="läuft" color="primary" variant="outlined" />}

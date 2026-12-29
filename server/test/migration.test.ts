@@ -18,8 +18,28 @@ function hashPassword(password: string, salt: string): Promise<string> {
   });
 }
 
+/** Baut die Wissens-/Mitschnitt-Erweiterungen (0030) zurück. */
+function rollbackKnowledgeV28(): void {
+  getRawDb().run("DROP TABLE IF EXISTS knowledge_jobs");
+  getRawDb().run("DROP TABLE IF EXISTS user_knowledge_settings");
+  getRawDb().run("DROP TABLE IF EXISTS note_transcript_versions");
+  getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1795100000000]);
+  const noteColumns = getRawDb().exec("PRAGMA table_info(notes)")[0]?.values.map((row) => row[1] as string) ?? [];
+  for (const column of ["is_mitschnitt", "occasion", "participants_json"]) {
+    if (noteColumns.includes(column)) {
+      getRawDb().run(`ALTER TABLE notes DROP COLUMN ${column}`);
+    }
+  }
+  const segmentColumns =
+    getRawDb().exec("PRAGMA table_info(transcript_segments)")[0]?.values.map((row) => row[1] as string) ?? [];
+  if (segmentColumns.includes("speaker")) {
+    getRawDb().run("ALTER TABLE transcript_segments DROP COLUMN speaker");
+  }
+}
+
 /** Baut die Phase-4-Audio-Erweiterungen (0026) zurück, ohne Textmigration anzufassen. */
 function rollbackAudioStorageV24(): void {
+  rollbackKnowledgeV28();
   // 0029 (Entitäts-KI/Modellwahl) liegt oberhalb der Audio-Migrationen und wird mit zurückgebaut.
   getRawDb().run("DROP TABLE IF EXISTS user_entity_ai_settings");
   getRawDb().run("DROP TABLE IF EXISTS user_ai_model_settings");
@@ -348,6 +368,7 @@ describe("Migration – runMigration", () => {
     const db = getDb();
     migrate(db, { migrationsFolder: "./src/db/migrations" });
 
+    rollbackKnowledgeV28();
     getRawDb().run("DROP TABLE transcript_revisions");
     getRawDb().run("DROP TABLE user_audio_settings");
     getRawDb().run("DROP TABLE agent_proposal_actions");
@@ -406,6 +427,7 @@ describe("Migration – runMigration", () => {
       createdAt: now,
     }).run();
 
+    rollbackKnowledgeV28();
     getRawDb().run("DROP TABLE agent_proposal_actions");
     getRawDb().run("DROP TABLE agent_proposals");
     getRawDb().run("DROP TABLE user_entity_ai_settings");
@@ -457,6 +479,7 @@ describe("Migration – runMigration", () => {
       createdAt: now,
     }).run();
 
+    rollbackKnowledgeV28();
     getRawDb().run("DROP TABLE user_entity_ai_settings");
     getRawDb().run("DROP TABLE user_ai_model_settings");
     getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1795000000000]);
@@ -495,6 +518,55 @@ describe("Migration – runMigration", () => {
       )[0]
       .values[0];
     expect(entityRow).toEqual([0, "gwdg", 80, 40, 0, "[]"]);
+    expect(getDbState(db, getRawDb()).state).toBe("UP_TO_DATE");
+    closeDb();
+  });
+
+  it("0030: ergänzt Mitschnitt-Felder, Transkriptversionen, Wissens-Einstellungen und Jobs", async () => {
+    await initDb();
+    const db = getDb();
+    migrate(db, { migrationsFolder: "./src/db/migrations" });
+
+    const uid = uuid();
+    const noteId = uuid();
+    const now = new Date();
+    db.insert(users).values({
+      id: uid,
+      username: "knowledge_legacy",
+      email: "knowledge-legacy@test.com",
+      passwordHash: "salt:hash",
+      displayName: "Knowledge Legacy",
+      createdAt: now,
+    }).run();
+    db.insert(notes).values({
+      id: noteId,
+      userId: uid,
+      kind: "audio",
+      title: "Bestandsaufnahme",
+      createdAt: now,
+      updatedAt: now,
+    }).run();
+
+    rollbackKnowledgeV28();
+    getRawDb().run("UPDATE app_meta SET value = '27' WHERE key = 'schema_version'");
+
+    runMigration();
+
+    const tables = getRawDb()
+      .exec(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('note_transcript_versions','user_knowledge_settings','knowledge_jobs') ORDER BY name"
+      )[0]
+      .values.map((row) => row[0] as string);
+    expect(tables).toEqual(["knowledge_jobs", "note_transcript_versions", "user_knowledge_settings"]);
+
+    const noteCols = getRawDb().exec("PRAGMA table_info(notes)")[0].values.map((row) => row[1] as string);
+    expect(noteCols).toEqual(expect.arrayContaining(["is_mitschnitt", "occasion", "participants_json"]));
+    const segmentCols = getRawDb().exec("PRAGMA table_info(transcript_segments)")[0].values.map((row) => row[1] as string);
+    expect(segmentCols).toContain("speaker");
+    const preserved = getRawDb()
+      .exec("SELECT is_mitschnitt, occasion, participants_json FROM notes WHERE id = ?", [noteId])[0]
+      .values[0];
+    expect(preserved).toEqual([0, null, "[]"]);
     expect(getDbState(db, getRawDb()).state).toBe("UP_TO_DATE");
     closeDb();
   });

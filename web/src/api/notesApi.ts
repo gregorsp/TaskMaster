@@ -11,6 +11,12 @@ export interface NoteListItem {
   kind: NoteKind;
   title: string;
   body: string | null;
+  /** Audio-Notiz, die als Mitschnitt markiert ist (nur für kind === "audio"). */
+  isMitschnitt: boolean;
+  /** Optionaler Anlass eines Mitschnitts. */
+  occasion: string | null;
+  /** Optionale Teilnehmende eines Mitschnitts. */
+  participants: string[];
   createdAt: string;
   updatedAt: string;
   recordingCount: number;
@@ -26,6 +32,8 @@ export interface TranscriptSegment {
   startMs: number;
   endMs: number;
   text: string;
+  /** Optionale Sprecherkennzeichnung (z. B. aus der Diarisierung). */
+  speaker?: string | null;
 }
 
 export interface TranscriptionJob {
@@ -62,6 +70,12 @@ export interface NoteDetail {
   kind: NoteKind;
   title: string;
   body: string | null;
+  /** Audio-Notiz, die als Mitschnitt markiert ist (nur für kind === "audio"). */
+  isMitschnitt: boolean;
+  /** Optionaler Anlass eines Mitschnitts. */
+  occasion: string | null;
+  /** Optionale Teilnehmende eines Mitschnitts. */
+  participants: string[];
   createdAt: string;
   updatedAt: string;
   recordings: NoteRecording[];
@@ -72,6 +86,7 @@ export async function listNotes(params: {
   cursor?: number;
   q?: string;
   filter?: "all" | "open";
+  mitschnitt?: boolean;
 }): Promise<{ items: NoteListItem[]; nextCursor: number | null }> {
   const { data } = await client.get("/notes", { params });
   return data;
@@ -81,6 +96,12 @@ export async function createNote(input: {
   kind: NoteKind;
   title?: string;
   body?: string;
+  /** Nur für kind === "audio": Notiz direkt als Mitschnitt anlegen. */
+  isMitschnitt?: boolean;
+  /** Nur für kind === "audio": optionaler Anlass. */
+  occasion?: string | null;
+  /** Nur für kind === "audio": optionale Teilnehmende. */
+  participants?: string[];
 }): Promise<{ id: string; title: string; kind: NoteKind }> {
   const { data } = await client.post("/notes", input);
   return data;
@@ -93,7 +114,16 @@ export async function getNote(id: string): Promise<NoteDetail> {
 
 export async function updateNote(
   id: string,
-  patch: { title?: string; body?: string | null }
+  patch: {
+    title?: string;
+    body?: string | null;
+    /** Nur für Audio-Notizen: Mitschnitt-Markierung setzen/entfernen. */
+    isMitschnitt?: boolean;
+    /** Nur für Audio-Notizen: optionaler Anlass. */
+    occasion?: string | null;
+    /** Nur für Audio-Notizen: optionale Teilnehmende. */
+    participants?: string[];
+  }
 ): Promise<NoteDetail> {
   const { data } = await client.patch(`/notes/${id}`, patch);
   return data;
@@ -179,7 +209,7 @@ export async function getRawTranscript(recordingId: string): Promise<RawTranscri
 
 export async function putSegments(
   recordingId: string,
-  segments: Array<{ startMs: number; endMs: number; text: string }>,
+  segments: Array<{ startMs: number; endMs: number; text: string; speaker?: string | null }>,
   epoch?: number
 ): Promise<{ segments: TranscriptSegment[] }> {
   const { data } = await client.put(`/recordings/${recordingId}/segments`, { segments, epoch });

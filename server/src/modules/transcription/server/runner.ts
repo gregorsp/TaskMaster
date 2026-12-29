@@ -259,7 +259,7 @@ export async function runTranscriptionBatch(options: RunOptions): Promise<RunSum
             jobLimitMs
           );
 
-          replaceSegmentsInternal(takenOver.recording.id, segments, takenOver.job.epoch);
+          await replaceSegmentsInternal(takenOver.recording.id, segments, takenOver.job.epoch);
           processed += 1;
           if (runStatus) {
             runStatus.doneJobs += 1;

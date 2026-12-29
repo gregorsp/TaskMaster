@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
+  Accordion,
+  AccordionDetails,
+  AccordionSummary,
   Alert,
   Box,
   Button,
@@ -24,6 +27,7 @@ import {
   Category as ThemeIcon,
   Checklist as PendingCardsIcon,
   Event as EventIcon,
+  ExpandMore as ExpandMoreIcon,
   History as LogIcon,
   InfoOutlined as InfoIcon,
   MenuBook as MenuBookIcon,
@@ -47,7 +51,18 @@ import {
   type WikiPendingCards,
   type WikiStatus,
 } from "../api/wikiApi";
+import {
+  buildKnowledgeWikiPages,
+  getKnowledgeStatus,
+  syncKnowledge,
+  type KnowledgeStatus,
+} from "../api/knowledgeApi";
+import { getApiErrorMessage } from "../api/apiError";
 import { WikiMarkdown } from "../components/wiki/WikiMarkdown";
+import { EntityAiWikiSection } from "../components/wiki/EntityAiWikiSection";
+import { KnowledgeStatusBar } from "../components/wiki/KnowledgeStatusBar";
+import { WikiGraphPanel } from "../components/wiki/WikiGraphPanel";
+import { isKnowledgeEntityPagePath } from "../components/wiki/knowledgeShared";
 import { EntitiesPanel } from "../components/entities/EntitiesPanel";
 import { useNotify } from "../context/NotifyContext";
 import { formatDateTime, formatDay } from "../utils/format";
@@ -55,6 +70,21 @@ import { formatDateTime, formatDay } from "../utils/format";
 const INDEX_PATH = "wiki/index.md";
 const PENDING_CARDS_PATH = "reviews/pending-cards.md";
 const MAX_WIDTH = 1100;
+const KNOWLEDGE_POLL_INTERVAL_MS = 2500;
+const KNOWLEDGE_POLL_BOOST_MS = 20000;
+
+/** Nur sichere, relative Wiki-/Review-Pfade aus dem `?page=`-Parameter öffnen. */
+function isValidWikiPath(path: string | null | undefined): path is string {
+  if (!path) return false;
+  const trimmed = path.trim();
+  if (trimmed !== path || trimmed.length > 512) return false;
+  if (trimmed.includes("\\") || trimmed.includes("\0")) return false;
+  if (!trimmed.toLowerCase().endsWith(".md")) return false;
+  if (!trimmed.startsWith("wiki/") && !trimmed.startsWith("reviews/")) return false;
+  return trimmed
+    .split("/")
+    .every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
+}
 
 /** Beschriftung der Entitätstypen in Zusammenführungs-Prüfkarten. */
 const WIKI_MERGE_ENTITY_LABELS: Record<WikiMergeEntity, string> = {
@@ -173,14 +203,25 @@ export function WikiPage() {
   const notify = useNotify();
   const [searchParams, setSearchParams] = useSearchParams();
   const tabParam = searchParams.get("tab");
-  const activeTab: "pages" | "entities" =
-    tabParam === "entitaeten" || tabParam === "entities" ? "entities" : "pages";
+  const pageParam = searchParams.get("page");
+  const activeTab: "pages" | "entities" | "graph" =
+    tabParam === "graph"
+      ? "graph"
+      : tabParam === "entitaeten" || tabParam === "entities"
+        ? "entities"
+        : "pages";
 
   const handleTabChange = (_event: unknown, value: unknown) => {
-    const next = new URLSearchParams(searchParams);
-    if (value === "entities") next.set("tab", "entitaeten");
-    else next.delete("tab");
-    setSearchParams(next, { replace: true });
+    setSearchParams(
+      (previous) => {
+        const next = new URLSearchParams(previous);
+        if (value === "entities") next.set("tab", "entitaeten");
+        else if (value === "graph") next.set("tab", "graph");
+        else next.delete("tab");
+        return next;
+      },
+      { replace: true }
+    );
   };
 
   const tabs = (
@@ -192,6 +233,7 @@ export function WikiPage() {
     >
       <Tab value="pages" label="Seiten" />
       <Tab value="entities" label="Entitäten" />
+      <Tab value="graph" label="Graph" />
     </Tabs>
   );
 
@@ -209,6 +251,23 @@ export function WikiPage() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
 
+  // Globale Wissensbasis: Status, Polling und Aktionen (Destillate/KI-Seiten).
+  const [knowledgeStatus, setKnowledgeStatus] = useState<KnowledgeStatus | null>(null);
+  const [knowledgeStatusLoading, setKnowledgeStatusLoading] = useState(true);
+  const [knowledgeStatusError, setKnowledgeStatusError] = useState<string | null>(null);
+  const [knowledgeActionError, setKnowledgeActionError] = useState<string | null>(null);
+  const [syncingKnowledge, setSyncingKnowledge] = useState(false);
+  const [buildingAllPages, setBuildingAllPages] = useState(false);
+  const [knowledgePollBoost, setKnowledgePollBoost] = useState(false);
+  const [aiRefreshSignal, setAiRefreshSignal] = useState(0);
+
+  // Ob die aktuell gewählte Entitätsseite eine KI-Wissensseite hat – steuert,
+  // ob der deterministische Inhalt eingeklappt unter der KI-Seite erscheint.
+  const [aiPagePresence, setAiPagePresence] = useState<{
+    path: string;
+    hasPage: boolean;
+  } | null>(null);
+
   const mountedRef = useRef(true);
   const compilingRef = useRef(false);
   const loadRequestRef = useRef(0);
@@ -216,36 +275,65 @@ export function WikiPage() {
   const detailRequestRef = useRef(0);
   const selectedPathRef = useRef<string | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
+  const initialPageRef = useRef<string | null>(
+    pageParam && isValidWikiPath(pageParam) ? pageParam : null
+  );
+  const knowledgeRequestRef = useRef(0);
+  const syncingKnowledgeRef = useRef(false);
+  const buildingAllRef = useRef(false);
 
-  const clearDetail = useCallback(() => {
-    detailRequestRef.current += 1;
-    selectedPathRef.current = null;
-    setSelectedPath(null);
-    setDetail(null);
-    setDetailError(null);
-    setDetailLoading(false);
-  }, []);
+  const setPageParam = useCallback(
+    (path: string | null) => {
+      setSearchParams(
+        (previous) => {
+          const next = new URLSearchParams(previous);
+          if (path) next.set("page", path);
+          else next.delete("page");
+          return next;
+        },
+        { replace: true }
+      );
+    },
+    [setSearchParams]
+  );
 
-  const openPage = useCallback(async (path: string) => {
-    const requestId = ++detailRequestRef.current;
-    selectedPathRef.current = path;
-    setSelectedPath(path);
-    setDetail(null);
-    setDetailError(null);
-    setDetailLoading(true);
-    try {
-      const page = await getWikiPage(path);
-      if (!mountedRef.current || requestId !== detailRequestRef.current) return;
-      setDetail(page);
-    } catch (err) {
-      if (!mountedRef.current || requestId !== detailRequestRef.current) return;
-      setDetailError(getWikiApiErrorMessage(err, "Die Wiki-Seite konnte nicht geladen werden."));
-    } finally {
-      if (mountedRef.current && requestId === detailRequestRef.current) {
-        setDetailLoading(false);
+  const clearDetail = useCallback(
+    (options?: { syncUrl?: boolean }) => {
+      detailRequestRef.current += 1;
+      selectedPathRef.current = null;
+      setSelectedPath(null);
+      setDetail(null);
+      setDetailError(null);
+      setDetailLoading(false);
+      if (options?.syncUrl !== false) setPageParam(null);
+    },
+    [setPageParam]
+  );
+
+  const openPage = useCallback(
+    async (path: string, options?: { syncUrl?: boolean }) => {
+      const requestId = ++detailRequestRef.current;
+      selectedPathRef.current = path;
+      setSelectedPath(path);
+      setDetail(null);
+      setDetailError(null);
+      setDetailLoading(true);
+      if (options?.syncUrl !== false) setPageParam(path);
+      try {
+        const page = await getWikiPage(path);
+        if (!mountedRef.current || requestId !== detailRequestRef.current) return;
+        setDetail(page);
+      } catch (err) {
+        if (!mountedRef.current || requestId !== detailRequestRef.current) return;
+        setDetailError(getWikiApiErrorMessage(err, "Die Wiki-Seite konnte nicht geladen werden."));
+      } finally {
+        if (mountedRef.current && requestId === detailRequestRef.current) {
+          setDetailLoading(false);
+        }
       }
-    }
-  }, []);
+    },
+    [setPageParam]
+  );
 
   const loadAll = useCallback(async () => {
     const requestId = ++loadRequestRef.current;
@@ -266,6 +354,8 @@ export function WikiPage() {
 
   const loadInitial = useCallback(async () => {
     const runId = ++initialRunRef.current;
+    const requestedPage = initialPageRef.current;
+    initialPageRef.current = null;
     setInitialLoading(true);
     setLoadError(null);
     const result = await loadAll();
@@ -273,11 +363,15 @@ export function WikiPage() {
     if (result) {
       const current = selectedPathRef.current;
       if (current && result.pages.some((page) => page.path === current)) {
-        void openPage(current);
+        void openPage(current, { syncUrl: false });
+      } else if (requestedPage) {
+        // Deep-Link `?page=…`: auch öffnen, wenn die Seitenliste die Seite (noch)
+        // nicht enthält – der Server entscheidet und meldet ggf. einen Fehler.
+        void openPage(requestedPage, { syncUrl: false });
       } else if (result.pages.some((page) => page.path === INDEX_PATH)) {
-        void openPage(INDEX_PATH);
+        void openPage(INDEX_PATH, { syncUrl: false });
       } else {
-        clearDetail();
+        clearDetail({ syncUrl: false });
       }
     }
     if (mountedRef.current && runId === initialRunRef.current) {
@@ -293,8 +387,165 @@ export function WikiPage() {
       initialRunRef.current += 1;
       loadRequestRef.current += 1;
       detailRequestRef.current += 1;
+      knowledgeRequestRef.current += 1;
     };
   }, [loadInitial]);
+
+  // Externe Navigation (z. B. geteilter Link mit `?page=…` oder Zurück/Vor):
+  // eine abweichende Seitenangabe aus der URL öffnen.
+  useEffect(() => {
+    if (initialLoading) return;
+    if (!pageParam || !isValidWikiPath(pageParam)) return;
+    if (selectedPathRef.current === pageParam) return;
+    void openPage(pageParam, { syncUrl: false });
+  }, [initialLoading, openPage, pageParam]);
+
+  /* --------------------------- Wissensbasis-Status ------------------------- */
+
+  const loadKnowledgeStatus = useCallback(async (kind: "initial" | "silent" = "silent") => {
+    const requestId = ++knowledgeRequestRef.current;
+    if (kind === "initial") setKnowledgeStatusLoading(true);
+    try {
+      const next = await getKnowledgeStatus();
+      if (!mountedRef.current || requestId !== knowledgeRequestRef.current) return;
+      setKnowledgeStatus(next);
+      setKnowledgeStatusError(null);
+    } catch (err) {
+      if (!mountedRef.current || requestId !== knowledgeRequestRef.current) return;
+      setKnowledgeStatusError(
+        getApiErrorMessage(err, "Der Status der Wissensbasis konnte nicht geladen werden.")
+      );
+    } finally {
+      if (mountedRef.current && requestId === knowledgeRequestRef.current && kind === "initial") {
+        setKnowledgeStatusLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadKnowledgeStatus("initial");
+  }, [loadKnowledgeStatus]);
+
+  const knowledgePollActive = Boolean(
+    knowledgeStatus &&
+      (knowledgeStatus.pending > 0 ||
+        knowledgeStatus.running > 0 ||
+        (knowledgeStatus.jobs?.pending ?? 0) > 0 ||
+        (knowledgeStatus.jobs?.running ?? 0) > 0)
+  );
+  const shouldPollKnowledge = knowledgePollBoost || knowledgePollActive;
+
+  useEffect(() => {
+    if (!shouldPollKnowledge) return;
+    const timer = window.setInterval(() => {
+      void loadKnowledgeStatus("silent");
+    }, KNOWLEDGE_POLL_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [shouldPollKnowledge, loadKnowledgeStatus]);
+
+  useEffect(() => {
+    if (!knowledgePollBoost) return;
+    const timer = window.setTimeout(() => setKnowledgePollBoost(false), KNOWLEDGE_POLL_BOOST_MS);
+    return () => window.clearTimeout(timer);
+  }, [knowledgePollBoost]);
+
+  const triggerKnowledgePoll = useCallback(() => {
+    setKnowledgePollBoost(true);
+  }, []);
+
+  const handleSyncKnowledge = useCallback(async () => {
+    if (syncingKnowledgeRef.current) return;
+    syncingKnowledgeRef.current = true;
+    setSyncingKnowledge(true);
+    setKnowledgeActionError(null);
+    try {
+      const result = await syncKnowledge();
+      if (!mountedRef.current) return;
+      const parts: string[] = [];
+      if (result.queued > 0) {
+        parts.push(
+          `${result.queued} Quelle${result.queued === 1 ? "" : "n"} zur Auswertung eingereiht`
+        );
+      }
+      if (result.alreadyDone > 0) {
+        parts.push(`${result.alreadyDone} bereits aktuell`);
+      }
+      if (result.skippedLocalOnly > 0) {
+        parts.push(
+          `${result.skippedLocalOnly} lokal-only Quelle${result.skippedLocalOnly === 1 ? "" : "n"} übersprungen`
+        );
+      }
+      notify(
+        parts.length > 0
+          ? `Wissensbasis: ${parts.join(" · ")}.`
+          : "Wissensbasis ist aktuell – nichts zu tun.",
+        result.queued > 0 ? "info" : "success"
+      );
+      if (result.queued > 0) triggerKnowledgePoll();
+      await loadKnowledgeStatus("silent");
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const message = getApiErrorMessage(
+        err,
+        "Die Wissensbasis konnte nicht aktualisiert werden."
+      );
+      setKnowledgeActionError(message);
+      notify(message, "error");
+    } finally {
+      syncingKnowledgeRef.current = false;
+      if (mountedRef.current) setSyncingKnowledge(false);
+    }
+  }, [loadKnowledgeStatus, notify, triggerKnowledgePoll]);
+
+  const handleBuildAllPages = useCallback(async () => {
+    if (buildingAllRef.current) return;
+    buildingAllRef.current = true;
+    setBuildingAllPages(true);
+    setKnowledgeActionError(null);
+    try {
+      const result = await buildKnowledgeWikiPages({ all: true });
+      if (!mountedRef.current) return;
+      if (result.queued > 0) {
+        notify(
+          `${result.queued} KI-Wissensseite${result.queued === 1 ? "" : "n"} werden erzeugt bzw. aktualisiert – das kann einen Moment dauern.`,
+          "info"
+        );
+      } else {
+        notify(
+          result.pagePaths.length > 0
+            ? "Alle KI-Wissensseiten sind bereits in der Warteschlange oder aktuell."
+            : "Keine Entitätsseiten vorhanden – es gibt nichts zu aktualisieren.",
+          "info"
+        );
+      }
+      if (result.queued > 0 || result.pagePaths.length > 0) {
+        triggerKnowledgePoll();
+        setAiRefreshSignal((value) => value + 1);
+      }
+      await loadKnowledgeStatus("silent");
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const message = getApiErrorMessage(
+        err,
+        "Die KI-Wissensseiten konnten nicht aktualisiert werden."
+      );
+      setKnowledgeActionError(message);
+      notify(message, "error");
+    } finally {
+      buildingAllRef.current = false;
+      if (mountedRef.current) setBuildingAllPages(false);
+    }
+  }, [loadKnowledgeStatus, notify, triggerKnowledgePoll]);
+
+  const refreshKnowledgeStatus = useCallback(() => {
+    void loadKnowledgeStatus("silent");
+  }, [loadKnowledgeStatus]);
+
+  const handleAiPagePresenceChange = useCallback((hasPage: boolean) => {
+    const path = selectedPathRef.current;
+    if (!path) return;
+    setAiPagePresence({ path, hasPage });
+  }, []);
 
   const scrollToContent = useCallback(() => {
     if (typeof window === "undefined") return;
@@ -311,6 +562,29 @@ export function WikiPage() {
       scrollToContent();
     },
     [openPage, scrollToContent]
+  );
+
+  // Knoten-Klick im Graph: zurück zu „Seiten“, Seite auswählen und `?page=` setzen.
+  // Der deterministische Wiki-Inhalt wird auch dann geöffnet, wenn (noch) keine
+  // KI-Wissensseite existiert.
+  const handleOpenGraphPage = useCallback(
+    (path: string) => {
+      if (compilingRef.current) return;
+      setSearchParams(
+        (previous) => {
+          const next = new URLSearchParams(previous);
+          next.delete("tab");
+          next.set("page", path);
+          return next;
+        },
+        { replace: true }
+      );
+      void openPage(path, { syncUrl: false });
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => scrollToContent());
+      });
+    },
+    [openPage, scrollToContent, setSearchParams]
   );
 
   const handleLinkIssue = useCallback(
@@ -355,8 +629,15 @@ export function WikiPage() {
       else if (indexAvailable) target = INDEX_PATH;
       else if (previousStillThere) target = previousSelected;
 
-      if (target) await openPage(target);
-      else clearDetail();
+      if (target) {
+        await openPage(target, { syncUrl: false });
+        // URL an das Kompilier-Ergebnis angleichen (z. B. wenn die zuvor
+        // gewählte Seite entfernt wurde oder der Index neu geöffnet wird).
+        setPageParam(target);
+      } else {
+        clearDetail({ syncUrl: false });
+        setPageParam(null);
+      }
     } catch (err) {
       if (!mountedRef.current) return;
       setCompileError(getWikiApiErrorMessage(err, "Das Wiki konnte nicht kompiliert werden."));
@@ -385,6 +666,17 @@ export function WikiPage() {
   const headingTitle = selectedPath
     ? currentDetail?.title?.trim() || selectedSummary?.title?.trim() || fallbackPageTitle(selectedPath)
     : "";
+  const isEntitySelected = Boolean(selectedPath && isKnowledgeEntityPagePath(selectedPath));
+  const aiHasPage = Boolean(
+    selectedPath && aiPagePresence?.path === selectedPath && aiPagePresence.hasPage
+  );
+  const graphInitialFocus = useMemo(() => {
+    if (selectedPath && isKnowledgeEntityPagePath(selectedPath)) return selectedPath;
+    if (pageParam && isValidWikiPath(pageParam) && isKnowledgeEntityPagePath(pageParam)) {
+      return pageParam;
+    }
+    return null;
+  }, [pageParam, selectedPath]);
 
   const pendingCards = status?.pendingCards ?? null;
   const pendingCardsTotal = pendingCards?.total ?? 0;
@@ -491,7 +783,44 @@ export function WikiPage() {
             Wiki
           </Typography>
           {tabs}
+          <KnowledgeStatusBar
+            status={knowledgeStatus}
+            loading={knowledgeStatusLoading}
+            error={knowledgeStatusError}
+            actionError={knowledgeActionError}
+            syncing={syncingKnowledge}
+            buildingAll={buildingAllPages}
+            onRefresh={() => void loadKnowledgeStatus("initial")}
+            onSync={() => void handleSyncKnowledge()}
+            onBuildAll={() => void handleBuildAllPages()}
+            onDismissActionError={() => setKnowledgeActionError(null)}
+          />
           <EntitiesPanel />
+        </>
+      ) : activeTab === "graph" ? (
+        <>
+          <Typography variant="h4" component="h1" sx={{ mb: 1.5 }}>
+            Wiki
+          </Typography>
+          {tabs}
+          <KnowledgeStatusBar
+            status={knowledgeStatus}
+            loading={knowledgeStatusLoading}
+            error={knowledgeStatusError}
+            actionError={knowledgeActionError}
+            syncing={syncingKnowledge}
+            buildingAll={buildingAllPages}
+            onRefresh={() => void loadKnowledgeStatus("initial")}
+            onSync={() => void handleSyncKnowledge()}
+            onBuildAll={() => void handleBuildAllPages()}
+            onDismissActionError={() => setKnowledgeActionError(null)}
+          />
+          <WikiGraphPanel
+            initialFocusPath={graphInitialFocus}
+            onOpenWikiPage={handleOpenGraphPage}
+            onSyncKnowledge={() => void handleSyncKnowledge()}
+            syncing={syncingKnowledge}
+          />
         </>
       ) : (
         <>
@@ -513,9 +842,11 @@ export function WikiPage() {
             sx={{ mt: 1, maxWidth: 840, lineHeight: 1.6 }}
           >
             Das Wiki ist eine deterministische Wissensbibliothek, die aus deinen eigenen Vault-Quellen –
-            Notizen, Tagebuch, Meditation, Transkripten und Dokumenten – kompiliert wird. Dabei kommt
-            keine KI zum Einsatz. Deine Rohquellen bleiben unverändert; Konflikte werden nicht still
-            überschrieben, sondern als Prüfkarten sichtbar.
+            Notizen, Tagebuch, Meditation, Transkripten und Dokumenten – kompiliert wird. Der Compiler
+            selbst nutzt keine KI; deine Rohquellen bleiben unverändert, und Konflikte werden nicht
+            still überschrieben, sondern als Prüfkarten sichtbar. Für Entitätsseiten kannst du
+            zusätzlich eine KI-Wissensseite aus Destillaten erzeugen – der deterministische Inhalt
+            bleibt als Quellen- und Erwähnungsansicht erhalten.
           </Typography>
         </Box>
         <Stack
@@ -559,6 +890,19 @@ export function WikiPage() {
       </Typography>
 
       {tabs}
+
+      <KnowledgeStatusBar
+        status={knowledgeStatus}
+        loading={knowledgeStatusLoading}
+        error={knowledgeStatusError}
+        actionError={knowledgeActionError}
+        syncing={syncingKnowledge}
+        buildingAll={buildingAllPages}
+        onRefresh={() => void loadKnowledgeStatus("initial")}
+        onSync={() => void handleSyncKnowledge()}
+        onBuildAll={() => void handleBuildAllPages()}
+        onDismissActionError={() => setKnowledgeActionError(null)}
+      />
 
       {compiling && (
         <Box sx={{ mb: 2 }} role="status" aria-live="polite">
@@ -863,6 +1207,20 @@ export function WikiPage() {
                           )}
                         </Stack>
                       </Stack>
+                      {isEntitySelected && selectedPath && (
+                        <EntityAiWikiSection
+                          key={selectedPath}
+                          pagePath={selectedPath}
+                          knowledgeStatus={knowledgeStatus}
+                          knowledgeStatusLoading={knowledgeStatusLoading}
+                          syncing={syncingKnowledge}
+                          onSyncKnowledge={() => void handleSyncKnowledge()}
+                          onRefreshStatus={refreshKnowledgeStatus}
+                          onAiPagePresenceChange={handleAiPagePresenceChange}
+                          refreshSignal={aiRefreshSignal}
+                        />
+                      )}
+
                       <Divider sx={{ mb: 2 }} />
 
                       {detailLoading ? (
@@ -897,12 +1255,80 @@ export function WikiPage() {
                         </Alert>
                       ) : currentDetail ? (
                         currentDetail.body.trim() ? (
-                          <WikiMarkdown
-                            body={currentDetail.body}
-                            currentPath={currentDetail.path}
-                            onNavigate={handleSelectPage}
-                            onLinkIssue={handleLinkIssue}
-                          />
+                          isEntitySelected ? (
+                            aiHasPage ? (
+                              <Accordion
+                                disableGutters
+                                variant="outlined"
+                                sx={{ borderRadius: 2, "&::before": { display: "none" } }}
+                              >
+                                <AccordionSummary
+                                  expandIcon={<ExpandMoreIcon />}
+                                  aria-controls="wiki-deterministic-content"
+                                >
+                                  <Box>
+                                    <Typography
+                                      variant="subtitle2"
+                                      component="div"
+                                      sx={{ fontWeight: 700 }}
+                                    >
+                                      Quellen &amp; Erwähnungen (deterministisch)
+                                    </Typography>
+                                    <Typography
+                                      variant="caption"
+                                      color="text.secondary"
+                                      component="div"
+                                      sx={{ mt: 0.25, lineHeight: 1.5 }}
+                                    >
+                                      Unveränderter Compiler-Inhalt – bleibt auch mit
+                                      KI-Wissensseite erhalten.
+                                    </Typography>
+                                  </Box>
+                                </AccordionSummary>
+                                <AccordionDetails>
+                                  <WikiMarkdown
+                                    body={currentDetail.body}
+                                    currentPath={currentDetail.path}
+                                    onNavigate={handleSelectPage}
+                                    onLinkIssue={handleLinkIssue}
+                                  />
+                                </AccordionDetails>
+                              </Accordion>
+                            ) : (
+                              <Box>
+                                <Typography
+                                  variant="subtitle1"
+                                  component="h3"
+                                  sx={{ fontWeight: 700, mb: 0.5 }}
+                                >
+                                  Quellen &amp; Erwähnungen (deterministisch)
+                                </Typography>
+                                <Typography
+                                  variant="caption"
+                                  color="text.secondary"
+                                  component="p"
+                                  sx={{ mb: 1.5, lineHeight: 1.55 }}
+                                >
+                                  Deterministisch aus deinen Quellen kompiliert – ohne KI. Ergänze
+                                  bei Bedarf oben eine KI-Wissensseite; diese Quellen- und
+                                  Erwähnungsansicht bleibt in jedem Fall erhalten.
+                                </Typography>
+                                <WikiMarkdown
+                                  body={currentDetail.body}
+                                  currentPath={currentDetail.path}
+                                  onNavigate={handleSelectPage}
+                                  onLinkIssue={handleLinkIssue}
+                                />
+                              </Box>
+                            )
+                          ) : (
+                            <WikiMarkdown
+                              body={currentDetail.body}
+                              currentPath={currentDetail.path}
+                              onNavigate={handleSelectPage}
+                              onLinkIssue={handleLinkIssue}
+                            />
+                          )
                         ) : (
                           <Typography variant="body2" color="text.secondary">
                             Diese Seite enthält noch keinen Inhalt.

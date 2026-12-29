@@ -11,9 +11,11 @@ import {
   journalAnswers,
   journalEntries,
   journalQuestions,
+  knowledgeJobs,
   meditationComments,
   meditationSessions,
   mindmapBoards,
+  noteTranscriptVersions,
   notes,
   recordings,
   taskAssignees,
@@ -30,6 +32,7 @@ import {
   userAiModelSettings,
   userAudioSettings,
   userEntityAiSettings,
+  userKnowledgeSettings,
   users,
   vaultAudioBlobs,
   vaultMigrationItems,
@@ -239,6 +242,8 @@ export async function deleteUser(id: string): Promise<boolean> {
     tx.delete(contexts).where(eq(contexts.createdById, id)).run();
 
     // --- Notizen, Aufnahmen, Transkripte ----------------------------------
+    tx.delete(knowledgeJobs).where(eq(knowledgeJobs.userId, id)).run();
+    tx.delete(noteTranscriptVersions).where(eq(noteTranscriptVersions.userId, id)).run();
     tx.delete(notes).where(eq(notes.userId, id)).run();
     if (ownedRecordingIds.length > 0) {
       tx.delete(transcriptRevisions).where(inArray(transcriptRevisions.recordingId, ownedRecordingIds)).run();
@@ -272,6 +277,7 @@ export async function deleteUser(id: string): Promise<boolean> {
     tx.delete(userAiKeys).where(eq(userAiKeys.userId, id)).run();
     tx.delete(userAiModelSettings).where(eq(userAiModelSettings.userId, id)).run();
     tx.delete(userEntityAiSettings).where(eq(userEntityAiSettings.userId, id)).run();
+    tx.delete(userKnowledgeSettings).where(eq(userKnowledgeSettings.userId, id)).run();
     tx.delete(vaultMigrationItems).where(eq(vaultMigrationItems.userId, id)).run();
     tx.delete(vaultMigrationRuns).where(eq(vaultMigrationRuns.userId, id)).run();
     tx.delete(vaultMigrationSettings).where(eq(vaultMigrationSettings.userId, id)).run();

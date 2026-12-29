@@ -9,12 +9,13 @@ import {
   replaceSegments,
 } from "./recordings.service.js";
 import { PLAYBACK_TOKEN_TTL, createPlaybackToken } from "./playback.token.js";
+import { MAX_AUDIO_DURATION_MS } from "./audio.storage.js";
 import { updateRecordingTranscriptionSettings } from "../transcription/audioSettings.service.js";
 import { readRawBuffer } from "../vault/vault.store.js";
 import { parseVaultMarkdown } from "../vault/vault.markdown.js";
 
 const completeSchema = z.object({
-  durationMs: z.number().int().min(0).max(24 * 60 * 60 * 1000),
+  durationMs: z.number().int().min(0).max(MAX_AUDIO_DURATION_MS),
   byteSize: z.number().int().min(0).optional(),
 });
 
@@ -40,6 +41,7 @@ const segmentsSchema = z.object({
           startMs: z.number().int().min(0),
           endMs: z.number().int().min(0),
           text: z.string().max(5000),
+          speaker: z.string().trim().max(120).nullable().optional(),
         })
         .refine((segment) => segment.endMs >= segment.startMs, {
           message: "Segment endet vor seinem Anfang",
@@ -112,7 +114,7 @@ export async function recordingsRoutes(app: FastifyInstance) {
     const user = request.user as { id: string };
     const { id } = request.params as { id: string };
     const input = segmentsSchema.parse(request.body ?? {});
-    const segments = replaceSegments(user.id, id, input.segments, input.epoch);
+    const segments = await replaceSegments(user.id, id, input.segments, input.epoch);
     return { segments };
   });
 

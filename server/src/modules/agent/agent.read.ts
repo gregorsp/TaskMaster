@@ -138,9 +138,10 @@ function toTaskDto(
   task: TaskRow,
   timezone: string,
   projectInfo: ProjectInfo,
-  effectiveDue: Date | null
+  effectiveDue: Date | null,
+  now: Date
 ): AgentTaskDto {
-  const overdue = isTaskOverdue(task);
+  const overdue = isTaskOverdue(task, now);
   return {
     id: task.id,
     title: task.title,
@@ -205,7 +206,7 @@ export function listAgentTasks(
   }
 
   let items = rows.map((task) => ({
-    dto: toTaskDto(task, timezone, projectInfo, getEffectiveDueAt(task)),
+    dto: toTaskDto(task, timezone, projectInfo, getEffectiveDueAt(task, now), now),
   }));
 
   items = items.filter(({ dto }) => {
@@ -374,12 +375,12 @@ export function computeAgentWorkload(
 
   for (const task of openNonHabit) {
     const planned = plannedDateKey(task.plannedDate);
-    const due = getEffectiveDueAt(task);
+    const due = getEffectiveDueAt(task, now);
     const dueKey = due ? localDateKey(due, timezone) : null;
     if (!planned && !due) {
       unscheduledRows.push(task);
     }
-    if (isTaskOverdue(task)) overdueRows.push({ task, due });
+    if (isTaskOverdue(task, now)) overdueRows.push({ task, due });
     const effectiveKey = planned ?? dueKey;
     if (effectiveKey && dayMap.has(effectiveKey)) {
       const day = dayMap.get(effectiveKey)!;
@@ -590,7 +591,7 @@ function describeRecurrence(
     recurrenceRule: task.recurrenceRule,
     baseDate: isoOrNull(task.baseDate),
     dueAt: isoOrNull(task.dueAt),
-    nextDueAt: isoOrNull(getEffectiveDueAt(task)),
+    nextDueAt: isoOrNull(getEffectiveDueAt(task, fromInstant)),
     lastCompletedAt: isoOrNull(task.lastCompletedAt),
     isCompleted: task.isCompleted,
     recurring: task.recurrenceType !== "none",
