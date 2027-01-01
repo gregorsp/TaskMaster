@@ -366,11 +366,24 @@ describe("Migrationszentrum", () => {
     const verify = await app.inject({ method: "POST", url: "/api/vault/verify", headers: headers(ownerToken) });
     expect(verify.json()).toMatchObject({ checked: 4, ok: true, mismatches: [], missing: [] });
 
-    // Alte Ansichten: migrierte Einträge sind ausgeblendet, die Audio-Notiz bleibt.
+    // Notizen bleiben sichtbar: Die migrierte Textnotiz kommt schreibgeschützt
+    // aus dem Vault-Archiv, die noch nicht migrierte Audio-Notiz aus der Alt-Tabelle.
     const notesList = await app.inject({ method: "GET", url: "/api/notes", headers: headers(ownerToken) });
-    expect(notesList.json().items.map((item: { id: string }) => item.id)).toEqual([fx.noteAudioId]);
-    const hiddenNote = await app.inject({ method: "GET", url: `/api/notes/${fx.noteTextId}`, headers: headers(ownerToken) });
-    expect(hiddenNote.statusCode).toBe(404);
+    expect(notesList.json().items.map((item: { id: string }) => item.id)).toEqual([
+      fx.noteAudioId,
+      fx.noteTextId,
+    ]);
+    expect(notesList.json().items[1]).toMatchObject({ id: fx.noteTextId, archived: true });
+    const archivedNote = await app.inject({ method: "GET", url: `/api/notes/${fx.noteTextId}`, headers: headers(ownerToken) });
+    expect(archivedNote.statusCode).toBe(200);
+    expect(archivedNote.json()).toMatchObject({ id: fx.noteTextId, archived: true, title: "Erster Gedanke" });
+    const patchArchived = await app.inject({
+      method: "PATCH",
+      url: `/api/notes/${fx.noteTextId}`,
+      headers: headers(ownerToken),
+      payload: { body: "Versuch" },
+    });
+    expect(patchArchived.statusCode).toBe(404);
     const audioNote = await app.inject({ method: "GET", url: `/api/notes/${fx.noteAudioId}`, headers: headers(ownerToken) });
     expect(audioNote.statusCode).toBe(200);
 
@@ -531,9 +544,14 @@ describe("Migrationszentrum", () => {
     expect(aborted.totals).toMatchObject({ total: 4, inVault: 1, remaining: 3, errors: 0 });
     expect(aborted.vault.entries).toBe(1);
 
-    // Ein migrierter Eintrag ist ausgeblendet, drei sind noch sichtbar.
+    // Der migrierte Eintrag bleibt als Archiv sichtbar; drei sind noch normal bearbeitbar.
     const legacy = await app.inject({ method: "GET", url: "/api/notes", headers: headers(ownerToken) });
-    expect(legacy.json().items).toHaveLength(3);
+    const legacyItems = legacy.json().items as Array<{ id: string; archived: boolean }>;
+    expect(legacyItems).toHaveLength(4);
+    expect(legacyItems.filter((item) => item.archived)).toHaveLength(1);
+    expect(legacyItems.filter((item) => !item.archived).map((item) => item.id).sort()).toEqual(
+      ids.slice(1).sort()
+    );
 
     configureVaultMigrationForTests(null);
     const resume = await app.inject({ method: "POST", url: "/api/vault/migration/run", headers: headers(ownerToken) });
@@ -687,9 +705,12 @@ describe("Migrationszentrum", () => {
     expect(after.run).toMatchObject({ status: "done", total: 2, processed: 2, migrated: 1, failed: 1 });
     expect(after.totals).toMatchObject({ total: 2, inVault: 1, remaining: 1, errors: 1 });
 
-    // Fehlerhafte Alt-Notiz bleibt sichtbar, die erfolgreiche ist ausgeblendet.
+    // Fehlerhafte Alt-Notiz bleibt bearbeitbar; die erfolgreiche ist als Archiv sichtbar.
     const legacy = await app.inject({ method: "GET", url: "/api/notes", headers: headers(ownerToken) });
-    expect(legacy.json().items.map((item: { id: string }) => item.id)).toEqual([ids[0]]);
+    const conflictItems = legacy.json().items as Array<{ id: string; archived: boolean }>;
+    expect(conflictItems.map((item) => item.id).sort()).toEqual([...ids].sort());
+    expect(conflictItems.find((item) => item.id === ids[0])?.archived).toBe(false);
+    expect(conflictItems.find((item) => item.id === ids[1])?.archived).toBe(true);
 
     // Unveränderte Konfliktdatei bleibt erhalten (write-once).
     expect(readFileSync(conflictFile, "utf8")).toBe("Fremder, bereits vorhandener Inhalt\n");

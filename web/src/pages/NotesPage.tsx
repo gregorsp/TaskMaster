@@ -70,8 +70,9 @@ export function NotesPage() {
   const recorderRef = useRef<AudioRecorder | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = options?.silent === true;
+    if (!silent) setLoading(true);
     try {
       const result = await listNotes({
         limit: 50,
@@ -81,9 +82,10 @@ export function NotesPage() {
       });
       setNotes(result.items);
     } catch (err) {
-      notify(getApiErrorMessage(err, "Notizen konnten nicht geladen werden"), "error");
+      if (!silent) notify(getApiErrorMessage(err, "Notizen konnten nicht geladen werden"), "error");
+    } finally {
+      if (!silent) setLoading(false);
     }
-    setLoading(false);
   }, [query, onlyOpen, onlyMitschnitte, notify]);
 
   useTranscriptionRefresh(() => {
@@ -93,6 +95,28 @@ export function NotesPage() {
   useEffect(() => {
     const timeout = window.setTimeout(() => void load(), 200);
     return () => window.clearTimeout(timeout);
+  }, [load]);
+
+  // Notizen können auf einem anderen Gerät (z. B. Handy) entstehen. Die Liste
+  // deshalb beim Zurückkehren in den Tab und in ruhigem Abstand still
+  // nachladen, ohne Spinner oder Fehler-Toasts bei Offline-Zuständen.
+  useEffect(() => {
+    const refresh = () => {
+      if (document.visibilityState === "visible") void load({ silent: true });
+    };
+    const interval = window.setInterval(refresh, 15_000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    window.addEventListener("focus", refresh);
+    window.addEventListener("online", refresh);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("online", refresh);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [load]);
 
   useEffect(() => {
@@ -361,6 +385,9 @@ export function NotesPage() {
                 color={STATE_COLOR[note.transcriptState] ?? "default"}
                 label={STATE_LABEL[note.transcriptState] ?? note.transcriptState}
               />
+            )}
+            {note.archived && (
+              <Chip size="small" variant="outlined" color="info" label="Vault-Archiv" />
             )}
           </Paper>
         ))}

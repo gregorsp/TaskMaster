@@ -23,6 +23,9 @@ export interface NoteListItem {
   durationMs: number;
   transcriptState: TranscriptState;
   progressMs: number;
+  /** Aus dem Vault gelesene, schreibgeschützte Notiz (z. B. nach der Migration). */
+  archived: boolean;
+  rawPath?: string;
 }
 
 export interface TranscriptSegment {
@@ -78,6 +81,9 @@ export interface NoteDetail {
   participants: string[];
   createdAt: string;
   updatedAt: string;
+  /** Aus dem Vault gelesene, schreibgeschützte Notiz (z. B. nach der Migration). */
+  archived: boolean;
+  rawPath?: string;
   recordings: NoteRecording[];
 }
 

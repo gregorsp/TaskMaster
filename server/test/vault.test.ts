@@ -598,7 +598,7 @@ describe("Index, Git und Integrität", () => {
 });
 
 describe("Alt-Daten-Ausblendung (Notizen)", () => {
-  it("blendet migrierte Notizen aus der alten Ansicht aus, lässt den Vault aber unberührt", async () => {
+  it("zeigt migrierte Notizen schreibgeschützt aus dem Vault, lässt den Vault aber unberührt", async () => {
     // Handgefertigter Migrationsnachweis für eine Alt-Notiz, die im Vault liegt.
     const noteId = uuid();
     getDb()
@@ -637,9 +637,17 @@ describe("Alt-Daten-Ausblendung (Notizen)", () => {
       .run();
 
     const after = await app.inject({ method: "GET", url: "/api/notes", headers: headers(ownerToken) });
-    expect(after.json().items).toEqual([]);
+    expect(after.json().items).toHaveLength(1);
+    expect(after.json().items[0]).toMatchObject({
+      id: noteId,
+      archived: true,
+      title: "Alt-Notiz",
+      body: "Alter Inhalt",
+      rawPath,
+    });
     const detail = await app.inject({ method: "GET", url: `/api/notes/${noteId}`, headers: headers(ownerToken) });
-    expect(detail.statusCode).toBe(404);
+    expect(detail.statusCode).toBe(200);
+    expect(detail.json()).toMatchObject({ id: noteId, archived: true, title: "Alt-Notiz", body: "Alter Inhalt" });
     const patch = await app.inject({
       method: "PATCH",
       url: `/api/notes/${noteId}`,

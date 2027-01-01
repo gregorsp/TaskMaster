@@ -80,6 +80,8 @@ function toParagraphs(segments: Array<{ text: string }>): string[] {
 interface Props {
   recording: NoteRecording;
   onSaved?: () => void;
+  /** Schreibgeschützte Archivansicht: nur Abspielen, Lesen und Kopieren. */
+  readOnly?: boolean;
 }
 
 /**
@@ -87,7 +89,7 @@ interface Props {
  * Segment-Korrektur. Notizen und Meditations-Sessions nutzen ihn identisch —
  * nur die Hülle drumherum unterscheidet sich.
  */
-export function RecordingView({ recording, onSaved }: Props) {
+export function RecordingView({ recording, onSaved, readOnly = false }: Props) {
   const notify = useNotify();
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [url, setUrl] = useState<string | null>(null);
@@ -296,7 +298,7 @@ export function RecordingView({ recording, onSaved }: Props) {
   };
 
   const saveEdit = async () => {
-    if (!editingId) return;
+    if (!editingId || readOnly) return;
     setSaving(true);
     try {
       const next = segments.map((segment) =>
@@ -365,7 +367,7 @@ export function RecordingView({ recording, onSaved }: Props) {
               label={privacy === "local_only" ? "Nur lokal" : "Cloud erlaubt"}
             />
           )}
-          {currentBackend && backendOptions.length > 1 && (
+          {!readOnly && currentBackend && backendOptions.length > 1 && (
             <TextField
               select
               size="small"
@@ -382,7 +384,7 @@ export function RecordingView({ recording, onSaved }: Props) {
               ))}
             </TextField>
           )}
-          {privacy === "cloud" && (
+          {!readOnly && privacy === "cloud" && (
             <Tooltip title="„Nur lokal“ ist dauerhaft: Die Aufnahme kann danach nicht mehr an einen Cloud-Anbieter gegeben werden.">
               <span>
                 <Button
@@ -429,7 +431,7 @@ export function RecordingView({ recording, onSaved }: Props) {
         <Alert
           severity="error"
           sx={{ mt: 1 }}
-          action={
+          action={readOnly ? undefined : (
             <Button
               size="small"
               color="inherit"
@@ -442,7 +444,7 @@ export function RecordingView({ recording, onSaved }: Props) {
             >
               Erneut versuchen
             </Button>
-          }
+          )}
         >
           Transkription fehlgeschlagen{recording.job.error ? `: ${recording.job.error}` : ""}
         </Alert>
@@ -567,18 +569,20 @@ export function RecordingView({ recording, onSaved }: Props) {
                   )}
                   <Typography
                     variant="body2"
-                    sx={{ flex: 1, cursor: "text" }}
-                    onClick={() => startEdit(segment.id, segment.text, segment.speaker)}
+                    sx={{ flex: 1, cursor: readOnly ? "default" : "text" }}
+                    onClick={readOnly ? undefined : () => startEdit(segment.id, segment.text, segment.speaker)}
                   >
                     {segment.text}
                   </Typography>
-                  <IconButton
-                    size="small"
-                    onClick={() => startEdit(segment.id, segment.text, segment.speaker)}
-                    aria-label="Segment bearbeiten"
-                  >
-                    <EditIcon sx={{ fontSize: 16 }} />
-                  </IconButton>
+                  {!readOnly && (
+                    <IconButton
+                      size="small"
+                      onClick={() => startEdit(segment.id, segment.text, segment.speaker)}
+                      aria-label="Segment bearbeiten"
+                    >
+                      <EditIcon sx={{ fontSize: 16 }} />
+                    </IconButton>
+                  )}
                   {index === activeIndex && <Chip size="small" label="läuft" color="primary" variant="outlined" />}
                 </Stack>
               )}

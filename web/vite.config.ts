@@ -34,7 +34,9 @@ export default defineConfig({
     tailwindcss(),
     ortWasmAssets(),
     VitePWA({
-      registerType: "autoUpdate",
+      // Prompt-Modus: Ein neuer Service Worker wartet auf Aktivierung, statt sich
+      // still zu aktivieren. UpdateAvailableDialog fragt dann nach einem Reload.
+      registerType: "prompt",
       includeAssets: [],
       workbox: {
         // Die ONNX-Laufzeit (12–25 MB) gehört nicht ins Precache; sie wird

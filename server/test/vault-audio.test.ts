@@ -422,9 +422,36 @@ describe("Migration von Alt-Audio und Transkripten", () => {
     });
     expect(search.json().results.some((result: { kind: string; path: string }) => result.kind === "transcript" && result.path.includes("raw/transcripts/"))).toBe(true);
 
-    // Alte Ansichten sind ausgeblendet; die migrierte Meditation bleibt als
-    // schreibgeschütztes Vault-Archiv mit ihrer Aufnahme sichtbar.
-    expect((await app.inject({ method: "GET", url: "/api/notes", headers: headers(ownerToken) })).json().items).toEqual([]);
+    // Migrierte Notizen bleiben als schreibgeschütztes Vault-Archiv sichtbar;
+    // die Audio-Notiz behält ihre Aufnahme, die Meditation ihre Archiv-Sitzung.
+    const archivedNotes = (
+      await app.inject({ method: "GET", url: "/api/notes", headers: headers(ownerToken) })
+    ).json().items as Array<Record<string, unknown>>;
+    expect(archivedNotes).toHaveLength(2);
+    expect(archivedNotes.find((note) => note.id === audioNoteId)).toMatchObject({
+      archived: true,
+      kind: "audio",
+      title: "Alte Sprachnotiz",
+      recordingCount: 1,
+      transcriptState: "pending",
+    });
+    expect(archivedNotes.find((note) => note.id === textNoteId)).toMatchObject({
+      archived: true,
+      kind: "text",
+      title: "Nur Text",
+      body: "Text ohne Aufnahme.",
+      recordingCount: 0,
+    });
+    const archivedNoteDetail = await app.inject({
+      method: "GET",
+      url: `/api/notes/${audioNoteId}`,
+      headers: headers(ownerToken),
+    });
+    expect(archivedNoteDetail.statusCode).toBe(200);
+    expect(archivedNoteDetail.json()).toMatchObject({ archived: true, id: audioNoteId });
+    expect(
+      archivedNoteDetail.json().recordings.map((recording: { id: string }) => recording.id)
+    ).toEqual([noteRecordingId]);
     const day = await app.inject({ method: "GET", url: "/api/journal/day?date=2026-04-02", headers: headers(ownerToken) });
     expect(day.json().entries).toEqual([]);
     const sourcedSessions = (
@@ -459,6 +486,13 @@ describe("Migration von Alt-Audio und Transkripten", () => {
     expect(archivedAfterCleanup).toHaveLength(1);
     expect(archivedAfterCleanup[0]).toMatchObject({ id: sessionId, archived: true, note: "Ruhige Sitzung." });
     expect(archivedAfterCleanup[0].recordings.map((recording: { id: string }) => recording.id)).toEqual([sessionRecordingId]);
+    // Auch die Notizen bleiben nach dem Cleanup aus dem Vault-Archiv lesbar.
+    const archivedNotesAfterCleanup = (
+      await app.inject({ method: "GET", url: "/api/notes", headers: headers(ownerToken) })
+    ).json().items as Array<Record<string, unknown>>;
+    expect(archivedNotesAfterCleanup.map((note) => note.id).sort()).toEqual([audioNoteId, textNoteId].sort());
+    expect(archivedNotesAfterCleanup.every((note) => note.archived === true)).toBe(true);
+    expect((await app.inject({ method: "GET", url: `/api/notes/${audioNoteId}`, headers: headers(ownerToken) })).statusCode).toBe(200);
 
     // Nach dem Cleanup bleiben die Aufnahmen über die Vault-Dateien abspielbar.
     for (const [recordingId, bytes] of [
@@ -522,7 +556,11 @@ describe("Migration von Alt-Audio und Transkripten", () => {
     expect(recovered.run).toMatchObject({ audioMigrated: 1, audioFailed: 0, total: 1, migrated: 1, failed: 0 });
     expect(recovered.totals).toMatchObject({ inVault: 1, remaining: 0, deferred: 0 });
     expect(recovered.recordings).toMatchObject({ migrated: 1, remaining: 0 });
-    expect((await app.inject({ method: "GET", url: "/api/notes", headers: headers(ownerToken) })).json().items).toEqual([]);
+    const archivedAfterRecovery = (
+      await app.inject({ method: "GET", url: "/api/notes", headers: headers(ownerToken) })
+    ).json().items as Array<{ id: string; archived: boolean }>;
+    expect(archivedAfterRecovery).toHaveLength(1);
+    expect(archivedAfterRecovery[0]).toMatchObject({ id: noteId, archived: true });
   });
 
   it("lässt Aufnahmen ohne Altdatei (direkt im Vault entstanden) bei der Migration unberührt", async () => {

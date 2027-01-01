@@ -115,6 +115,13 @@ interface MigrationCandidate {
 interface ActiveRun {
   runId: string;
   abortRequested: boolean;
+  /**
+   * Nur für automatische Läufe: Es werden ausschließlich Alt-Einträge bis zu
+   * diesem Zeitpunkt erfasst. Neu erstellte Legacy-Einträge (z. B. eine Notiz
+   * vom Handy) dürfen nicht im laufenden Betrieb in den Vault wandern und aus
+   * der gewohnten Ansicht verschwinden.
+   */
+  candidateCutoff?: Date;
 }
 
 const activeRuns = new Map<string, ActiveRun>();
@@ -165,6 +172,15 @@ function buildNoteContent(
   recordingIds: string[]
 ): { rawPath: string; content: string } {
   const rawPath = rawNotePath(note.id, note.createdAt);
+  let participants: string[] = [];
+  try {
+    const parsed = JSON.parse(note.participantsJson ?? "[]") as unknown;
+    if (Array.isArray(parsed)) {
+      participants = parsed.filter((name): name is string => typeof name === "string");
+    }
+  } catch {
+    participants = [];
+  }
   const frontmatter = {
     kind: "note",
     title: note.title,
@@ -174,6 +190,15 @@ function buildNoteContent(
     note_kind: note.kind,
     created_at: note.createdAt.toISOString(),
     updated_at: note.updatedAt.toISOString(),
+    // Damit die schreibgeschützte Archivansicht auch nach dem Cleanup der
+    // Legacy-Zeile die Mitschnitt-Metadaten kennt.
+    ...(note.kind === "audio"
+      ? {
+          is_mitschnitt: note.isMitschnitt,
+          occasion: note.occasion,
+          participants,
+        }
+      : {}),
     ...(recordingIds.length > 0 ? { recordings: recordingIds } : {}),
   };
   return { rawPath, content: serializeVaultMarkdown(frontmatter, note.body ?? "") };
@@ -465,10 +490,35 @@ export function getMigrationMode(userId: string): VaultMigrationMode {
   return row?.mode === "auto" ? "auto" : "manual";
 }
 
+/**
+ * Altbestand-Grenze des Auto-Modus: Beim Aktivieren wird der Zeitpunkt in
+ * `vault_migration_settings.updated_at` festgehalten. Nur Einträge, die zu
+ * diesem Zeitpunkt bereits existierten, werden automatisch migriert. Später
+ * erzeugte Notizen (etwa vom Handy) bleiben in der normalen, bearbeitbaren
+ * Ansicht. Für einen expliziten Lauf über das Migrationszentrum gilt diese
+ * Grenze nicht.
+ */
+function getAutoMigrationCutoff(userId: string): Date | null {
+  const row = getDb().select().from(vaultMigrationSettings).where(eq(vaultMigrationSettings.userId, userId)).get();
+  return row?.mode === "auto" ? row.updatedAt : null;
+}
+
 export async function getVaultMigrationStatus(userId: string): Promise<VaultMigrationStatus> {
   const db = getDb();
-  const candidates = buildLegacyCandidates(userId);
+  const mode = getMigrationMode(userId);
+  const autoCutoff = mode === "auto" ? getAutoMigrationCutoff(userId) : null;
   const items = getItemRows(userId);
+  const alreadyMigratedIds = new Set(
+    items.filter((item) => item.status === "done").map((item) => item.sourceId)
+  );
+  const allCandidates = buildLegacyCandidates(userId);
+  const candidates = autoCutoff
+    ? allCandidates.filter(
+        (candidate) =>
+          candidate.createdAt.getTime() <= autoCutoff.getTime() ||
+          alreadyMigratedIds.has(candidate.sourceId)
+      )
+    : allCandidates;
   const running = activeRuns.has(userId);
   const latestRow = db
     .select()
@@ -527,7 +577,7 @@ export async function getVaultMigrationStatus(userId: string): Promise<VaultMigr
 
   const vaultStats = getRawStats(userId);
   return {
-    mode: getMigrationMode(userId),
+    mode,
     running,
     run,
     domains,
@@ -564,7 +614,7 @@ export async function setVaultMigrationMode(
   return { mode, started: false };
 }
 
-function pendingMigratableCandidates(userId: string): MigrationCandidate[] {
+function pendingMigratableCandidates(userId: string, cutoff?: Date): MigrationCandidate[] {
   const candidates = buildLegacyCandidates(userId);
   const doneKeys = new Set(
     getItemRows(userId)
@@ -586,20 +636,25 @@ function pendingMigratableCandidates(userId: string): MigrationCandidate[] {
   );
   return candidates.filter(
     (candidate) =>
+      (cutoff === undefined || candidate.createdAt.getTime() <= cutoff.getTime()) &&
       !(candidate.domain === "meditation" && activeMeditations.has(candidate.sourceId)) &&
       candidate.recordingsPending.length === 0 && !doneKeys.has(key(candidate.domain, candidate.sourceId))
   );
 }
 
 /** Gibt es Alt-Aufnahmen, deren Original noch nicht im Vault liegt? */
-function hasPendingLegacyAudio(userId: string): boolean {
+function hasPendingLegacyAudio(userId: string, cutoff?: Date): boolean {
   return (
     getDb()
-      .select({ rawPath: recordings.rawPath })
+      .select({ rawPath: recordings.rawPath, createdAt: recordings.createdAt })
       .from(recordings)
       .where(eq(recordings.userId, userId))
       .all()
-      .some((row) => !row.rawPath)
+      .some(
+        (row) =>
+          !row.rawPath &&
+          (cutoff === undefined || row.createdAt.getTime() <= cutoff.getTime())
+      )
   );
 }
 
@@ -607,9 +662,17 @@ function hasPendingLegacyAudio(userId: string): boolean {
  * Überführt alle Alt-Aufnahmen (Original + bestehendes Transkript) in den
  * Vault. Wird am Anfang eines Migrationslaufs ausgeführt und ist idempotent.
  */
-export function migrateLegacyAudio(userId: string): { total: number; migrated: number; failed: number } {
+export function migrateLegacyAudio(
+  userId: string,
+  cutoff?: Date
+): { total: number; migrated: number; failed: number } {
   const db = getDb();
-  const rows = db.select().from(recordings).where(eq(recordings.userId, userId)).all();
+  const rows = db
+    .select()
+    .from(recordings)
+    .where(eq(recordings.userId, userId))
+    .all()
+    .filter((row) => cutoff === undefined || row.createdAt.getTime() <= cutoff.getTime());
   let total = 0;
   let migrated = 0;
   let failed = 0;
@@ -638,11 +701,15 @@ export function migrateLegacyAudio(userId: string): { total: number; migrated: n
   return { total, migrated, failed };
 }
 
-export function startVaultMigration(userId: string): MigrationRunInfo {
+export function startVaultMigration(
+  userId: string,
+  options?: { candidateCutoff?: Date }
+): MigrationRunInfo {
   if (activeRuns.has(userId)) {
     throw new VaultError(409, "VAULT_MIGRATION_RUNNING", "Für diesen Nutzer läuft bereits eine Migration.");
   }
-  const pending = pendingMigratableCandidates(userId);
+  const candidateCutoff = options?.candidateCutoff;
+  const pending = pendingMigratableCandidates(userId, candidateCutoff);
   const now = new Date();
   const runId = uuid();
   getDb()
@@ -661,7 +728,7 @@ export function startVaultMigration(userId: string): MigrationRunInfo {
       finishedAt: null,
     })
     .run();
-  activeRuns.set(userId, { runId, abortRequested: false });
+  activeRuns.set(userId, { runId, abortRequested: false, candidateCutoff });
   const runRow = getDb().select().from(vaultMigrationRuns).where(eq(vaultMigrationRuns.id, runId)).get()!;
   const info = rowToRunInfo(runRow, true);
 
@@ -688,6 +755,7 @@ async function executeMigrationRun(
 ): Promise<void> {
   const db = getDb();
   const active = activeRuns.get(userId);
+  const candidateCutoff = active?.candidateCutoff;
   let migrated = 0;
   let skipped = 0;
   let failed = 0;
@@ -713,11 +781,11 @@ async function executeMigrationRun(
     // 1. Alt-Aufnahmen und -Transkripte in den Vault überführen. Danach können
     //    auch Einträge mit Aufnahmen (Notizen, Tagebuch, Meditation) migriert werden.
     try {
-      audio = migrateLegacyAudio(userId);
+      audio = migrateLegacyAudio(userId, candidateCutoff);
     } catch {
       // Audio-Fehler blockieren die Textmigration nicht; Zähler bleiben 0.
     }
-    const candidates = pendingMigratableCandidates(userId);
+    const candidates = pendingMigratableCandidates(userId, candidateCutoff);
     db.update(vaultMigrationRuns)
       .set({
         total: candidates.length,
@@ -851,9 +919,19 @@ export function abortVaultMigration(userId: string): boolean {
 
 function startAutoMigrationIfPending(userId: string): boolean {
   if (activeRuns.has(userId)) return false;
-  if (pendingMigratableCandidates(userId).length === 0 && !hasPendingLegacyAudio(userId)) return false;
+  // Der Auto-Modus migriert nur den Altbestand, der beim Aktivieren bereits
+  // vorhanden war. Neu erstellte Notizen/Einträge bleiben bearbeitbar und
+  // erscheinen weiterhin in ihrer gewohnten Ansicht.
+  const cutoff = getAutoMigrationCutoff(userId);
+  if (!cutoff) return false;
+  if (
+    pendingMigratableCandidates(userId, cutoff).length === 0 &&
+    !hasPendingLegacyAudio(userId, cutoff)
+  ) {
+    return false;
+  }
   try {
-    startVaultMigration(userId);
+    startVaultMigration(userId, { candidateCutoff: cutoff });
     return true;
   } catch {
     return false;

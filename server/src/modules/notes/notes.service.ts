@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, lt, notInArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { v7 as uuid } from "uuid";
 import { getDb } from "../../db/client.js";
 import {
@@ -14,6 +14,12 @@ import { maybeAutoEvaluateNote } from "../knowledge/knowledge.jobs.js";
 import { releaseRecordingStorage } from "../vault/vault.audio.js";
 import { rebuildVaultIndex } from "../vault/vault.index.js";
 import { getMigratedLegacyIds, isLegacyMigrated } from "../vault/vault.legacy.js";
+import {
+  readArchivedNote,
+  readArchivedNotes,
+  type ArchivedNote,
+  type ArchivedNoteLegacyMeta,
+} from "./notes.archive.js";
 
 export type NoteKind = "text" | "audio";
 export type TranscriptState = "none" | "pending" | "running" | "done" | "failed";
@@ -34,6 +40,12 @@ export interface NotePatch {
   isMitschnitt?: boolean;
   occasion?: string | null;
   participants?: string[];
+}
+
+export interface NoteListRecordings {
+  recordings: Array<typeof recordings.$inferSelect>;
+  jobs: Array<typeof transcriptionJobs.$inferSelect>;
+  segments: Array<typeof transcriptSegments.$inferSelect>;
 }
 
 export interface ListNotesOptions {
@@ -71,6 +83,79 @@ function normalizeParticipants(names: string[] | undefined): string[] {
     .map((name) => name.trim())
     .filter((name) => name.length > 0)
     .slice(0, 50);
+}
+
+function legacyNoteMeta(row: NoteRow): ArchivedNoteLegacyMeta {
+  return {
+    isMitschnitt: row.isMitschnitt,
+    occasion: row.occasion,
+    participants: parseParticipants(row.participantsJson),
+  };
+}
+
+function listPageRecordings(noteIds: string[]): {
+  recordings: Array<typeof recordings.$inferSelect>;
+  jobs: Array<typeof transcriptionJobs.$inferSelect>;
+} {
+  if (noteIds.length === 0) return { recordings: [], jobs: [] };
+  const pageRecordings = getDb()
+    .select()
+    .from(recordings)
+    .where(and(eq(recordings.ownerType, "note"), inArray(recordings.ownerId, noteIds)))
+    .all();
+  const recordingIds = pageRecordings.map((recording) => recording.id);
+  const jobs = recordingIds.length
+    ? getDb().select().from(transcriptionJobs).where(inArray(transcriptionJobs.recordingId, recordingIds)).all()
+    : [];
+  return { recordings: pageRecordings, jobs };
+}
+
+function buildRecordingDetails(
+  userId: string,
+  noteId: string
+): NoteListRecordings {
+  const db = getDb();
+  const owned = db
+    .select()
+    .from(recordings)
+    .where(and(eq(recordings.ownerType, "note"), eq(recordings.ownerId, noteId)))
+    .all()
+    .filter((recording) => recording.userId === userId)
+    .sort((a, b) => a.ordinal - b.ordinal);
+  const recordingIds = owned.map((recording) => recording.id);
+  const segments = recordingIds.length
+    ? db.select().from(transcriptSegments).where(inArray(transcriptSegments.recordingId, recordingIds)).all()
+    : [];
+  const jobs = recordingIds.length
+    ? db.select().from(transcriptionJobs).where(inArray(transcriptionJobs.recordingId, recordingIds)).all()
+    : [];
+  return { recordings: owned, jobs, segments };
+}
+
+function recordingsDto(
+  owned: Array<typeof recordings.$inferSelect>,
+  jobs: Array<typeof transcriptionJobs.$inferSelect>,
+  segments: Array<typeof transcriptSegments.$inferSelect>
+) {
+  return owned.map((recording) => ({
+    id: recording.id,
+    ordinal: recording.ordinal,
+    mimeType: recording.mimeType,
+    byteSize: recording.byteSize,
+    durationMs: recording.durationMs,
+    language: recording.language,
+    status: recording.status,
+    backend: recording.backend,
+    privacy: recording.privacy,
+    transcriptRawPath: recording.transcriptRawPath,
+    backendModel: recording.backendModel,
+    startedAt: recording.startedAt,
+    createdAt: recording.createdAt,
+    job: jobs.find((job) => job.recordingId === recording.id) ?? null,
+    segments: segments
+      .filter((segment) => segment.recordingId === recording.id)
+      .sort((a, b) => a.idx - b.idx),
+  }));
 }
 
 /** API-Form einer Notiz: `participants` als Array statt `participantsJson` als Rohtext. */
@@ -241,87 +326,139 @@ export async function deleteNote(userId: string, noteId: string): Promise<boolea
 export function listNotes(userId: string, options: ListNotesOptions) {
   const db = getDb();
   const limit = options.limit;
-  const conditions = [eq(notes.userId, userId)];
-  const migratedIds = getMigratedLegacyIds(userId, "note");
-  if (migratedIds.length > 0) {
-    conditions.push(notInArray(notes.id, migratedIds));
+  const migratedIds = new Set(getMigratedLegacyIds(userId, "note"));
+  const allLegacyRows = db.select().from(notes).where(eq(notes.userId, userId)).all();
+  const visibleLegacyRows = allLegacyRows.filter((row) => !migratedIds.has(row.id));
+  // Metadaten bereits migrierter Legacy-Zeilen bleiben nutzbar, solange die
+  // Zeile noch nicht aufgeräumt wurde; ältere Raw-Dateien haben sie nicht im
+  // Frontmatter.
+  const archivedMeta = new Map<string, ArchivedNoteLegacyMeta>();
+  for (const row of allLegacyRows) {
+    if (migratedIds.has(row.id)) archivedMeta.set(row.id, legacyNoteMeta(row));
   }
 
-  if (options.cursor !== undefined) {
-    conditions.push(lt(notes.createdAt, new Date(options.cursor)));
-  }
+  const searchTerm = options.q ? options.q.replace(/[%_\\]/g, " ").trim() : "";
+  const searchLower = searchTerm.toLocaleLowerCase("de-DE");
+  const pattern = `%${searchTerm}%`;
 
+  // Transkript-Treffer und Offen-Filter gelten für Legacy- und Archivnotizen
+  // gleichermaßen. Die Aufnahmezuordnung läuft über `owner_type = 'note'`.
+  const transcriptMatchIds = new Set<string>();
   if (options.q) {
-    const term = options.q.replace(/[%_\\]/g, " ").trim();
-    const pattern = `%${term}%`;
-    conditions.push(
-      sql`(${notes.title} LIKE ${pattern} OR ${notes.body} LIKE ${pattern} OR EXISTS (
-        SELECT 1 FROM transcript_segments s
-        JOIN recordings r ON r.id = s.recording_id
-        WHERE r.owner_type = 'note' AND r.owner_id = ${notes.id} AND s.text LIKE ${pattern}
-      ))`
-    );
+    const matches = db
+      .select({ ownerId: recordings.ownerId })
+      .from(transcriptSegments)
+      .innerJoin(recordings, eq(transcriptSegments.recordingId, recordings.id))
+      .where(
+        and(
+          eq(recordings.userId, userId),
+          eq(recordings.ownerType, "note"),
+          sql`${transcriptSegments.text} LIKE ${pattern}`
+        )
+      )
+      .all();
+    for (const match of matches) transcriptMatchIds.add(match.ownerId);
   }
 
+  const notesWithSegments = new Set<string>();
   if (options.filter === "open") {
-    conditions.push(
-      sql`(${notes.kind} = 'audio' AND NOT EXISTS (
-        SELECT 1 FROM transcript_segments s
-        JOIN recordings r ON r.id = s.recording_id
-        WHERE r.owner_type = 'note' AND r.owner_id = ${notes.id}
-      ))`
-    );
+    const withSegments = db
+      .select({ ownerId: recordings.ownerId })
+      .from(transcriptSegments)
+      .innerJoin(recordings, eq(transcriptSegments.recordingId, recordings.id))
+      .where(and(eq(recordings.userId, userId), eq(recordings.ownerType, "note")))
+      .all();
+    for (const entry of withSegments) notesWithSegments.add(entry.ownerId);
   }
 
-  if (options.mitschnitt !== undefined) {
-    conditions.push(eq(notes.isMitschnitt, options.mitschnitt));
-  }
+  const matchesQuery = (id: string, title: string, body: string | null): boolean => {
+    if (!options.q || searchLower.length === 0) return true;
+    const titleLower = title.toLocaleLowerCase("de-DE");
+    const bodyLower = (body ?? "").toLocaleLowerCase("de-DE");
+    return titleLower.includes(searchLower) || bodyLower.includes(searchLower) || transcriptMatchIds.has(id);
+  };
 
-  const rows = db
-    .select()
-    .from(notes)
-    .where(and(...conditions))
-    .orderBy(desc(notes.createdAt))
-    .limit(limit + 1)
-    .all();
+  const visibleLegacy = visibleLegacyRows.filter((row) => {
+    if (options.filter === "open" && !(row.kind === "audio" && !notesWithSegments.has(row.id))) return false;
+    if (options.mitschnitt !== undefined && row.isMitschnitt !== options.mitschnitt) return false;
+    return matchesQuery(row.id, row.title, row.body);
+  });
 
-  const hasMore = rows.length > limit;
-  const page = rows.slice(0, limit);
-  const noteIds = page.map((row) => row.id);
+  const visibleLegacyIds = new Set(visibleLegacy.map((row) => row.id));
+  const archived = readArchivedNotes(userId, archivedMeta).filter((note) => {
+    // Rohdatei und noch sichtbare Legacy-Zeile derselben Notiz nicht doppelt zeigen.
+    if (visibleLegacyIds.has(note.id)) return false;
+    if (options.filter === "open" && !(note.kind === "audio" && !notesWithSegments.has(note.id))) return false;
+    if (options.mitschnitt !== undefined && note.isMitschnitt !== options.mitschnitt) return false;
+    return matchesQuery(note.id, note.title, note.body);
+  });
 
-  const pageRecordings = noteIds.length
-    ? db
-        .select()
-        .from(recordings)
-        .where(and(eq(recordings.ownerType, "note"), inArray(recordings.ownerId, noteIds)))
-        .all()
-    : [];
+  type Candidate =
+    | { kind: "legacy"; id: string; createdAt: Date; row: NoteRow }
+    | { kind: "archived"; id: string; createdAt: Date; note: ArchivedNote };
 
-  const recordingIds = pageRecordings.map((recording) => recording.id);
-  const jobs = recordingIds.length
-    ? db.select().from(transcriptionJobs).where(inArray(transcriptionJobs.recordingId, recordingIds)).all()
-    : [];
+  const candidates: Candidate[] = [
+    ...visibleLegacy.map((row) => ({
+      kind: "legacy" as const,
+      id: row.id,
+      createdAt: row.createdAt,
+      row,
+    })),
+    ...archived.map((note) => ({
+      kind: "archived" as const,
+      id: note.id,
+      createdAt: note.createdAt,
+      note,
+    })),
+  ];
+  candidates.sort(
+    (a, b) => b.createdAt.getTime() - a.createdAt.getTime() || a.id.localeCompare(b.id)
+  );
+  const filtered =
+    options.cursor !== undefined
+      ? candidates.filter((candidate) => candidate.createdAt.getTime() < options.cursor!)
+      : candidates;
+  const hasMore = filtered.length > limit;
+  const page = filtered.slice(0, limit);
+  const { recordings: pageRecordings, jobs } = listPageRecordings(page.map((candidate) => candidate.id));
 
-  const items = page.map((note) => {
-    const own = pageRecordings.filter((recording) => recording.ownerId === note.id);
+  const items = page.map((candidate) => {
+    const own = pageRecordings.filter((recording) => recording.ownerId === candidate.id);
     const ownJobs = own
       .map((recording) => jobs.find((job) => job.recordingId === recording.id))
       .filter((job): job is (typeof jobs)[number] => Boolean(job));
+    const noteFields =
+      candidate.kind === "legacy"
+        ? {
+            kind: candidate.row.kind,
+            title: candidate.row.title,
+            body: candidate.row.body,
+            isMitschnitt: candidate.row.isMitschnitt,
+            occasion: candidate.row.occasion,
+            participants: parseParticipants(candidate.row.participantsJson),
+            createdAt: candidate.row.createdAt,
+            updatedAt: candidate.row.updatedAt,
+          }
+        : {
+            kind: candidate.note.kind,
+            title: candidate.note.title,
+            body: candidate.note.body,
+            isMitschnitt: candidate.note.isMitschnitt,
+            occasion: candidate.note.occasion,
+            participants: candidate.note.participants,
+            createdAt: candidate.note.createdAt,
+            updatedAt: candidate.note.updatedAt,
+          };
 
     return {
-      id: note.id,
-      kind: note.kind,
-      title: note.title,
-      body: note.body,
-      isMitschnitt: note.isMitschnitt,
-      occasion: note.occasion,
-      participants: parseParticipants(note.participantsJson),
-      createdAt: note.createdAt,
-      updatedAt: note.updatedAt,
+      id: candidate.id,
+      ...noteFields,
       recordingCount: own.length,
       durationMs: own.reduce((sum, recording) => sum + recording.durationMs, 0),
       transcriptState: transcriptState(ownJobs.map((job) => job.status)),
       progressMs: ownJobs.reduce((max, job) => Math.max(max, job.progressMs), 0),
+      archived: candidate.kind === "archived",
+      ...(candidate.kind === "archived" ? { rawPath: candidate.note.rawPath } : {}),
     };
   });
 
@@ -332,44 +469,39 @@ export function listNotes(userId: string, options: ListNotesOptions) {
 export function getNoteDetail(userId: string, noteId: string) {
   const db = getDb();
   const note = findNote(userId, noteId);
-  if (!note) return null;
+  if (note) {
+    const { recordings: owned, jobs, segments } = buildRecordingDetails(userId, noteId);
+    return {
+      ...serializeNote(note),
+      archived: false,
+      recordings: recordingsDto(owned, jobs, segments),
+    };
+  }
 
-  const owned = db
+  // Migrierte (oder direkt im Vault angelegte) Notizen kommen schreibgeschützt
+  // aus dem Vault-Archiv. Schreibzugriffe bleiben auf Legacy-Zeilen beschränkt.
+  const legacyRow = db
     .select()
-    .from(recordings)
-    .where(and(eq(recordings.ownerType, "note"), eq(recordings.ownerId, noteId)))
-    .all()
-    .filter((recording) => recording.userId === userId)
-    .sort((a, b) => a.ordinal - b.ordinal);
+    .from(notes)
+    .where(and(eq(notes.id, noteId), eq(notes.userId, userId)))
+    .get();
+  const legacyMeta = legacyRow ? new Map([[legacyRow.id, legacyNoteMeta(legacyRow)]]) : undefined;
+  const archived = readArchivedNote(userId, noteId, legacyMeta);
+  if (!archived) return null;
 
-  const recordingIds = owned.map((recording) => recording.id);
-  const segments = recordingIds.length
-    ? db.select().from(transcriptSegments).where(inArray(transcriptSegments.recordingId, recordingIds)).all()
-    : [];
-  const jobs = recordingIds.length
-    ? db.select().from(transcriptionJobs).where(inArray(transcriptionJobs.recordingId, recordingIds)).all()
-    : [];
-
+  const { recordings: owned, jobs, segments } = buildRecordingDetails(userId, noteId);
   return {
-    ...serializeNote(note),
-    recordings: owned.map((recording) => ({
-      id: recording.id,
-      ordinal: recording.ordinal,
-      mimeType: recording.mimeType,
-      byteSize: recording.byteSize,
-      durationMs: recording.durationMs,
-      language: recording.language,
-      status: recording.status,
-      backend: recording.backend,
-      privacy: recording.privacy,
-      transcriptRawPath: recording.transcriptRawPath,
-      backendModel: recording.backendModel,
-      startedAt: recording.startedAt,
-      createdAt: recording.createdAt,
-      job: jobs.find((job) => job.recordingId === recording.id) ?? null,
-      segments: segments
-        .filter((segment) => segment.recordingId === recording.id)
-        .sort((a, b) => a.idx - b.idx),
-    })),
+    id: archived.id,
+    kind: archived.kind,
+    title: archived.title,
+    body: archived.body,
+    isMitschnitt: archived.isMitschnitt,
+    occasion: archived.occasion,
+    participants: archived.participants,
+    createdAt: archived.createdAt,
+    updatedAt: archived.updatedAt,
+    archived: true,
+    rawPath: archived.rawPath,
+    recordings: recordingsDto(owned, jobs, segments),
   };
 }

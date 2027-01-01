@@ -156,7 +156,7 @@ export function NoteDialog({ noteId, onClose, onChanged }: Props) {
     participantPreview.length > 50 || participantPreview.some((name) => name.length > 120);
 
   const save = async () => {
-    if (!note) return;
+    if (!note || note.archived) return;
     if (note.kind === "audio" && participantsInvalid) {
       notify("Teilnehmende: maximal 50 Namen mit je höchstens 120 Zeichen.", "error");
       return;
@@ -188,7 +188,7 @@ export function NoteDialog({ noteId, onClose, onChanged }: Props) {
   };
 
   const remove = async () => {
-    if (!note) return;
+    if (!note || note.archived) return;
     if (
       !window.confirm(
         "Notiz mit Aufnahme, Transkript und KI-Auswertungen löschen? Dabei werden auch die daraus abgeleiteten Wissensinhalte entfernt."
@@ -252,6 +252,9 @@ export function NoteDialog({ noteId, onClose, onChanged }: Props) {
             {note?.kind === "audio" && note.isMitschnitt && (
               <Chip size="small" color="primary" label="Mitschnitt" />
             )}
+            {note?.archived && (
+              <Chip size="small" color="info" variant="outlined" label="Vault-Archiv" />
+            )}
           </Stack>
           {note?.kind === "audio" && (
             <Chip
@@ -272,7 +275,48 @@ export function NoteDialog({ noteId, onClose, onChanged }: Props) {
         {error && <Typography color="error">{error}</Typography>}
         {!note && !error && <Typography variant="body2">Lädt…</Typography>}
 
-        {note && (
+        {note?.archived && (
+          <Stack spacing={2}>
+            <Alert severity="info">
+              Diese Notiz wurde in den Vault übernommen und ist hier schreibgeschützt. Die
+              unveränderliche Rohdatei bleibt im Archiv erhalten.
+            </Alert>
+            <Box>
+              <Typography variant="h6" fontWeight={600}>
+                {note.title}
+              </Typography>
+              <Typography variant="caption" color="text.secondary">
+                Erstellt am {new Date(note.createdAt).toLocaleString("de-DE")}
+              </Typography>
+            </Box>
+            {note.kind === "text" ? (
+              <Typography
+                component="pre"
+                variant="body1"
+                sx={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", fontFamily: "inherit", m: 0 }}
+              >
+                {note.body || "Kein Text."}
+              </Typography>
+            ) : note.recordings.length === 0 ? (
+              <Typography variant="body2" color="text.secondary">
+                Keine Aufnahme vorhanden.
+              </Typography>
+            ) : (
+              note.recordings.map((recording, index) => (
+                <Box key={recording.id}>
+                  {index > 0 && <Divider sx={{ mb: 2 }} />}
+                  <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1 }}>
+                    <Typography variant="subtitle2">Aufnahme {index + 1}</Typography>
+                    <Chip size="small" variant="outlined" label={recording.status} />
+                  </Stack>
+                  <RecordingView recording={recording} readOnly />
+                </Box>
+              ))
+            )}
+          </Stack>
+        )}
+
+        {note && !note.archived && (
           <Stack spacing={2}>
             <TextField
               label="Titel"
@@ -468,14 +512,23 @@ export function NoteDialog({ noteId, onClose, onChanged }: Props) {
         )}
       </DialogContent>
       <DialogActions>
-        <Button color="error" onClick={() => void remove()} disabled={!note}>
-          Löschen
-        </Button>
-        <Box sx={{ flex: 1 }} />
-        <Button onClick={onClose}>Schließen</Button>
-        <Button variant="contained" onClick={() => void save()} disabled={!note || saving}>
-          Speichern
-        </Button>
+        {note?.archived ? (
+          <>
+            <Box sx={{ flex: 1 }} />
+            <Button onClick={onClose}>Schließen</Button>
+          </>
+        ) : (
+          <>
+            <Button color="error" onClick={() => void remove()} disabled={!note}>
+              Löschen
+            </Button>
+            <Box sx={{ flex: 1 }} />
+            <Button onClick={onClose}>Schließen</Button>
+            <Button variant="contained" onClick={() => void save()} disabled={!note || saving}>
+              Speichern
+            </Button>
+          </>
+        )}
       </DialogActions>
     </Dialog>
   );

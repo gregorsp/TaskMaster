@@ -10,6 +10,7 @@ import { PomodoroProvider } from "./pomodoro/PomodoroContext";
 import { ModalStackRenderer } from "./components/tasks/ModalStackRenderer";
 import { LoadingProvider } from "./context/LoadingContext";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { UpdateAvailableDialog } from "./components/UpdateAvailableDialog";
 import App from "./App";
 import "./index.css";
 
@@ -46,6 +47,7 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
                     <ModalStackProvider>
                       <App />
                       <ModalStackRenderer />
+                      <UpdateAvailableDialog />
                     </ModalStackProvider>
                   </PomodoroProvider>
                 </LoadingProvider>
