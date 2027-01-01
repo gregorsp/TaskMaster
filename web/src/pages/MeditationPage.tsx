@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Link as RouterLink, useSearchParams } from "react-router-dom";
 import {
   Alert,
   Box,
@@ -29,6 +30,7 @@ import {
   type MeditationSession,
   type MeditationStats,
 } from "../api/meditationApi";
+import { getTaskSuggestionCount } from "../api/knowledgeApi";
 import { AudioRecorder, testAudioRecording } from "../audio/recorder";
 import { RecordingView } from "../components/audio/RecordingView";
 import { DictateButton } from "../components/audio/DictateButton";
@@ -88,7 +90,10 @@ function RatingStars({ value, onChange }: { value: number | null; onChange?: (va
 
 export function MeditationPage() {
   const notify = useNotify();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const sessionParam = searchParams.get("session");
   const [sessions, setSessions] = useState<MeditationSession[]>([]);
+  const [sessionsLoaded, setSessionsLoaded] = useState(false);
   const [stats, setStats] = useState<MeditationStats | null>(null);
   const [plannedSec, setPlannedSec] = useState<number | null>(600);
   const [running, setRunning] = useState(false);
@@ -115,12 +120,15 @@ export function MeditationPage() {
   const lastGongRef = useRef(0);
   const finishingRef = useRef(false);
   const preflightOkAtRef = useRef<number | null>(null);
+  /** Merkt sich eine bereits versuchte Tiefenlink-Suche, damit sie nicht in Schleifen läuft. */
+  const deepLinkAttemptRef = useRef<string | null>(null);
 
   const load = useCallback(async () => {
     try {
       const result = await listSessions(100);
       setSessions(result.sessions);
       setStats(result.stats);
+      setSessionsLoaded(true);
     } catch {
       notify("Meditationen konnten nicht geladen werden", "error");
     }
@@ -133,6 +141,71 @@ export function MeditationPage() {
   useTranscriptionRefresh(() => {
     void load();
   });
+
+  /** Hält den `?session=<id>`-Parameter synchron (replace, keine History-Einträge). */
+  const updateSessionParam = useCallback(
+    (id: string | null) => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (id) next.set("session", id);
+          else next.delete("session");
+          return next;
+        },
+        { replace: true }
+      );
+    },
+    [setSearchParams]
+  );
+
+  const openSession = useCallback(
+    (id: string) => {
+      setSelectedId(id);
+      updateSessionParam(id);
+    },
+    [updateSessionParam]
+  );
+
+  const closeSession = useCallback(() => {
+    setSelectedId(null);
+    updateSessionParam(null);
+  }, [updateSessionParam]);
+
+  // Deep-Link `/meditation?session=<id>`: Session-Dialog öffnen, sobald die
+  // Sessionliste geladen ist. Ist die Session nicht unter den ersten 100,
+  // einmalig mit dem API-Maximum (200) nachladen. Erst wenn sie auch dort
+  // fehlt, wird die unbekannte ID aus der URL entfernt.
+  useEffect(() => {
+    if (!sessionsLoaded || !sessionParam) return;
+    if (sessions.some((session) => session.id === sessionParam)) {
+      setSelectedId((current) => (current === sessionParam ? current : sessionParam));
+      return;
+    }
+    if (deepLinkAttemptRef.current === sessionParam) return;
+    deepLinkAttemptRef.current = sessionParam;
+    let cancelled = false;
+    let finished = false;
+    listSessions(200)
+      .then((result) => {
+        finished = true;
+        if (cancelled) return;
+        setSessions(result.sessions);
+        setStats(result.stats);
+        if (result.sessions.some((session) => session.id === sessionParam)) {
+          setSelectedId(sessionParam);
+        } else {
+          updateSessionParam(null);
+        }
+      })
+      .catch(() => {
+        finished = true;
+        // Sessionliste nicht erreichbar: Parameter stehen lassen, kein Fehler-Toast.
+      });
+    return () => {
+      cancelled = true;
+      if (!finished) deepLinkAttemptRef.current = null;
+    };
+  }, [sessionParam, sessions, sessionsLoaded, updateSessionParam]);
 
   const finish = useCallback(
     async (completed: boolean) => {
@@ -502,7 +575,7 @@ export function MeditationPage() {
                 key={session.id}
                 variant="outlined"
                 sx={{ p: 1.5, cursor: "pointer" }}
-                onClick={() => setSelectedId(session.id)}
+                onClick={() => openSession(session.id)}
               >
                 <Stack direction="row" spacing={1} alignItems="flex-start">
                   <Box sx={{ flex: 1, minWidth: 0 }}>
@@ -566,7 +639,7 @@ export function MeditationPage() {
       </Stack>
 
       {selected && (
-        <SessionDialog session={selected} onClose={() => setSelectedId(null)} onChanged={() => void load()} />
+        <SessionDialog session={selected} onClose={closeSession} onChanged={() => void load()} />
       )}
 
       <Dialog open={Boolean(ratingTarget)} onClose={() => setRatingTarget(null)} maxWidth="xs" fullWidth>
@@ -634,7 +707,25 @@ function SessionDialog({ session, onClose, onChanged }: SessionDialogProps) {
   const notify = useNotify();
   const [commentText, setCommentText] = useState("");
   const [busy, setBusy] = useState(false);
+  const [suggestionCount, setSuggestionCount] = useState<number | null>(null);
   const archived = Boolean(session.archived);
+
+  // Link auf offene Aufgaben-Vorschläge zu dieser Meditation (nur beim Öffnen
+  // geladen; Fehler werden bewusst nicht als Toast gemeldet).
+  useEffect(() => {
+    let cancelled = false;
+    setSuggestionCount(null);
+    getTaskSuggestionCount(`meditation:${session.id}`)
+      .then((result) => {
+        if (!cancelled) setSuggestionCount(result.pending);
+      })
+      .catch(() => {
+        if (!cancelled) setSuggestionCount(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session.id]);
 
   const addNewComment = async () => {
     if (archived || !commentText.trim()) return;
@@ -660,6 +751,26 @@ function SessionDialog({ session, onClose, onChanged }: SessionDialogProps) {
         </Stack>
       </DialogTitle>
       <DialogContent>
+        {suggestionCount !== null && suggestionCount > 0 && (
+          <Alert
+            severity="info"
+            sx={{ mb: 2 }}
+            action={
+              <Button
+                color="inherit"
+                size="small"
+                component={RouterLink}
+                to="/task-suggestions"
+              >
+                Vorschläge ansehen
+              </Button>
+            }
+          >
+            {suggestionCount === 1
+              ? "1 Aufgaben-Vorschlag zu dieser Meditation"
+              : `${suggestionCount} Aufgaben-Vorschläge zu dieser Meditation`}
+          </Alert>
+        )}
         {archived && (
           <Alert severity="info" sx={{ mb: 2 }}>
             Diese Meditation wurde in den privaten Vault migriert. Sie bleibt mit Aufnahme, Transkript und Notiz

@@ -48,6 +48,7 @@ import {
   AI_PROVIDER_LABELS,
   type AiProvider,
 } from "../../api/aiModelsApi";
+import { getKnowledgeSettings } from "../../api/knowledgeApi";
 import { useNotify } from "../../context/NotifyContext";
 import { formatDateTime } from "../../utils/format";
 
@@ -124,6 +125,8 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
     next: boolean;
   } | null>(null);
   const [reanalyzeDialogOpen, setReanalyzeDialogOpen] = useState(false);
+  /** „KI-Wiki automatisch pflegen“ aktiviert die Entitäts-KI wirksam (enabled || autoMaintainWiki). */
+  const [wikiAutoMaintain, setWikiAutoMaintain] = useState(false);
 
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
@@ -140,6 +143,25 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
       mountedRef.current = false;
     };
   }, []);
+
+  /**
+   * Lädt den Wiki-Automatik-Schalter aus den Wissens-Einstellungen. Schlägt das
+   * fehl, bleibt das bisherige Verhalten erhalten (nur explizit aktivierte
+   * Entitäts-KI). Der Schalter wird nur als wirksamer Zustand gespiegelt; die
+   * gespeicherte `enabled`-Einstellung bleibt unangetastet.
+   */
+  const loadKnowledgeSettings = useCallback(async () => {
+    try {
+      const knowledge = await getKnowledgeSettings();
+      if (mountedRef.current) setWikiAutoMaintain(Boolean(knowledge.autoMaintainWiki));
+    } catch {
+      // Bei Fehlern bleibt das bisherige Verhalten erhalten.
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadKnowledgeSettings();
+  }, [loadKnowledgeSettings]);
 
   /**
    * Lädt den Snapshot. `poll` wird übersprungen, solange eine Aktion läuft oder
@@ -193,10 +215,11 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
       const detail = (event as CustomEvent<{ source?: string }>).detail;
       if (detail?.source === "entity") return;
       void loadSnapshot("manual");
+      void loadKnowledgeSettings();
     };
     window.addEventListener("taskmaster:knowledge-settings-changed", handler);
     return () => window.removeEventListener("taskmaster:knowledge-settings-changed", handler);
-  }, [loadSnapshot]);
+  }, [loadSnapshot, loadKnowledgeSettings]);
 
   const retryLoad = () => {
     initialLoadStartedRef.current = false;
@@ -208,6 +231,7 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
   const shouldPoll = Boolean(
     snapshot &&
       (snapshot.settings.enabled ||
+        wikiAutoMaintain ||
         snapshot.analysis.active ||
         snapshot.analysis.state === "running" ||
         (snapshot.analysis.state === "paused" && snapshot.analysis.pauseReason === "budget"))
@@ -290,7 +314,7 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
   };
 
   const handleEnableToggle = (checked: boolean) => {
-    if (!snapshot || busyRef.current !== null) return;
+    if (!snapshot || busyRef.current !== null || wikiAutoMaintain) return;
     setActionError(null);
     if (checked) {
       setEnableDialogOpen(true);
@@ -302,7 +326,7 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
       () => updateEntitySettings({ enabled: false }),
       wasRunning
         ? "KI-Entitätserkennung ausgeschaltet – die laufende Analyse pausiert. Bereits Analysiertes bleibt erhalten."
-        : "KI-Entitätserkennung ausgeschaltet. Es werden keine Vault-Inhalte mehr an einen KI-Anbieter gesendet."
+        : "KI-Entitätserkennung ausgeschaltet. Es werden keine Quelleninhalte mehr an einen KI-Anbieter gesendet."
     );
   };
 
@@ -507,11 +531,11 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
 
   /* --------------------------------- Render -------------------------------- */
 
-  const headerEnabled = snapshot?.settings.enabled ?? false;
+  const headerEnabled = Boolean(wikiAutoMaintain || snapshot?.settings.enabled);
 
   const renderContent = (snap: EntitySnapshot) => {
     const { settings, summary, analysis, migration } = snap;
-    const isEnabled = settings.enabled;
+    const isEnabled = settings.enabled || wikiAutoMaintain;
     const running = analysis.state === "running" || analysis.active;
     const isPaused = isEnabled && analysis.state === "paused";
     const pauseReason = isPaused ? analysis.pauseReason : null;
@@ -558,7 +582,7 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
 
     const enableEffort =
       summary.sourcesTotal === 0
-        ? "Es sind aktuell keine Vault-Quellen einbezogen. Beim Aktivieren wird zunächst nichts gesendet; neue Quellen werden künftig automatisch analysiert."
+        ? "Es sind aktuell keine Quellen einbezogen. Beim Aktivieren wird zunächst nichts gesendet; neue Quellen werden künftig automatisch analysiert."
         : summary.pending > 0
           ? `${summary.sourcesTotal} ${totalWord} ${summary.sourcesTotal === 1 ? "ist" : "sind"} einbezogen, davon ${summary.pending} noch nicht analysiert. Für die ausstehenden Quellen fallen voraussichtlich etwa ${summary.pending} KI-Anfragen an (eine pro Quelle; Wiederholungen bei Fehlern nicht eingerechnet).`
           : `Alle ${summary.sourcesTotal} einbezogenen ${totalWord} ${summary.sourcesTotal === 1 ? "ist" : "sind"} bereits analysiert. Beim Aktivieren wird zunächst nichts gesendet; neue oder geänderte Quellen werden künftig automatisch analysiert.`;
@@ -631,10 +655,18 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
 
         {!isEnabled && (
           <Alert severity="info" sx={{ mb: 2 }}>
-            Die KI-Entitätserkennung ist ausgeschaltet. Es werden keine Vault-Inhalte an einen
+            Die KI-Entitätserkennung ist ausgeschaltet. Es werden keine Quelleninhalte an einen
             KI-Anbieter gesendet. Explizite Marker und manuell angelegte Entitäten bleiben im Wiki
             sichtbar. Mit dem Schalter oben aktivierst du die Erkennung; vorher wird der Umfang
             bestätigt.
+          </Alert>
+        )}
+        {wikiAutoMaintain && (
+          <Alert severity="info" sx={{ mb: 2 }}>
+            Die KI-Entitätserkennung ist durch „KI-Wiki automatisch pflegen“ aktiviert und läuft
+            auf allen Quellen (Notizen, Meditationen, Tagebuch und Vault-Dokumente). Anbieter,
+            Modell und Schwellen bleiben wie eingestellt; zum Beenden schaltest du die
+            Wiki-Automatik in den Wissens-Einstellungen aus.
           </Alert>
         )}
 
@@ -946,7 +978,7 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
         </Stack>
         <Alert severity="warning" variant="outlined" sx={{ mt: 1 }}>
           <strong>Externe Freigabe:</strong> Wenn du Google Gemini oder DeepSeek freischaltest und
-          auswählst, werden die einbezogenen Vault-Inhalte zur Entitätserkennung an den jeweiligen
+          auswählst, werden die einbezogenen Quelleninhalte zur Entitätserkennung an den jeweiligen
           Anbieter übertragen und verlassen dein Homelab. Die Freigabe gilt nur für die
           Entitätserkennung; dein Standardanbieter bleibt unverändert.
         </Alert>
@@ -974,13 +1006,13 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
           {localExcluded > 0
             ? ` (aktuell ${localExcluded} ${localExcluded === 1 ? "Quelle" : "Quellen"})`
             : ""}
-          . Die Einstellung gilt auch für die KI-Auswertung von Mitschnitten (Abschnitt
+          . Die Einstellung gilt auch für die Wissens-KI (Auswertung aller Quellen im Abschnitt
           „Wissen &amp; Mitschnitte“) – beide Schalter steuern denselben Wert.
         </Typography>
         <Alert severity="warning" variant="outlined">
           <strong>Datenschutz:</strong> Mit dem Einschalten werden auch lokal-only Inhalte an den
           Analyse-Anbieter übertragen. Diese Einstellung gilt für die Entitätserkennung und die
-          KI-Auswertung von Mitschnitten; die Audio-Privatsphäre-Grenze der Transkription bleibt
+          Wissens-KI (Auswertung aller Quellen); die Audio-Privatsphäre-Grenze der Transkription bleibt
           unberührt.
         </Alert>
         {settings.includeLocalOnly &&
@@ -1092,7 +1124,7 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
           </DialogTitle>
           <DialogContent>
             <DialogContentText>
-              Mit dem Aktivieren werden Vault-Inhalte zur Entitätserkennung an den
+              Mit dem Aktivieren werden Quelleninhalte zur Entitätserkennung an den
               Analyse-Anbieter übertragen.
             </DialogContentText>
             <Typography variant="body2" sx={{ mt: 1.5 }}>
@@ -1133,12 +1165,12 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
               {externalSelected ? (
                 <>
                   Der Anbieter {providerName(snap.effectiveProvider)} ist extern: Die ausgewählten
-                  Vault-Inhalte verlassen dein Homelab und werden an{" "}
+                  Quelleninhalte verlassen dein Homelab und werden an{" "}
                   {providerName(snap.effectiveProvider)} übertragen.
                 </>
               ) : (
                 <>
-                  Die ausgewählten Vault-Inhalte werden an{" "}
+                  Die ausgewählten Quelleninhalte werden an{" "}
                   {providerName(snap.effectiveProvider)} übertragen.
                 </>
               )}{" "}
@@ -1201,7 +1233,7 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
                 {unlockDialog.next ? (
                   <>
                     <Alert severity="warning" sx={{ mb: 1.5 }}>
-                      Nach der Freischaltung und Auswahl werden die einbezogenen Vault-Inhalte zur
+                      Nach der Freischaltung und Auswahl werden die einbezogenen Quelleninhalte zur
                       Entitätserkennung an {providerName(unlockDialog.provider)} übertragen und
                       verlassen dein Homelab.
                     </Alert>
@@ -1334,9 +1366,10 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
             sx={{ mt: 0.75, maxWidth: 620, lineHeight: 1.6 }}
           >
             Optional und standardmäßig aus: TaskMaster lässt Personen, Themen, Orte und
-            Organisationen aus deinen Vault-Quellen mit Konfidenzwerten extrahieren. Explizite
-            Marker und manuell angelegte Entitäten funktionieren unabhängig davon. Ergebnisse
-            erscheinen im Wiki unter „Entitäten“.
+            Organisationen aus deinen Quellen (Notizen, Meditationen, Tagebuch-Einträge/-Antworten
+            und Vault-Dokumente) mit Konfidenzwerten extrahieren. Explizite Marker und manuell
+            angelegte Entitäten funktionieren unabhängig davon. Ergebnisse erscheinen im Wiki
+            unter „Entitäten“.
           </Typography>
         </Box>
         <Stack
@@ -1372,15 +1405,34 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
               <Switch
                 checked={headerEnabled}
                 onChange={(event) => handleEnableToggle(event.target.checked)}
-                disabled={!snapshot || loading || busy !== null}
+                disabled={wikiAutoMaintain || !snapshot || loading || busy !== null}
                 inputProps={{ "aria-label": "KI-Entitätserkennung aktivieren" }}
               />
             }
-            label={headerEnabled ? "Aktiviert" : "Aktivieren"}
+            label={
+              wikiAutoMaintain
+                ? "Aktiviert (KI-Wiki-Automatik)"
+                : headerEnabled
+                  ? "Aktiviert"
+                  : "Aktivieren"
+            }
             sx={{ m: 0 }}
           />
         </Stack>
       </Stack>
+      {wikiAutoMaintain && (
+        <Typography
+          variant="caption"
+          color="text.secondary"
+          display="block"
+          sx={{ mt: 1, textAlign: { xs: "left", sm: "right" } }}
+        >
+          Wird durch „KI-Wiki automatisch pflegen“ aktiviert.{" "}
+          <Link href="#knowledge-settings" underline="hover">
+            Zu den Wissens-Einstellungen
+          </Link>
+        </Typography>
+      )}
 
       {loading && !snapshot ? (
         <Stack direction="row" spacing={1.5} alignItems="center" sx={{ mt: 2 }}>

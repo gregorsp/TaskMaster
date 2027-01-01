@@ -12,6 +12,7 @@ import {
   journalEntries,
   journalQuestions,
   knowledgeJobs,
+  knowledgeTaskSuggestions,
   meditationComments,
   meditationSessions,
   mindmapBoards,
@@ -243,6 +244,7 @@ export async function deleteUser(id: string): Promise<boolean> {
 
     // --- Notizen, Aufnahmen, Transkripte ----------------------------------
     tx.delete(knowledgeJobs).where(eq(knowledgeJobs.userId, id)).run();
+    tx.delete(knowledgeTaskSuggestions).where(eq(knowledgeTaskSuggestions.userId, id)).run();
     tx.delete(noteTranscriptVersions).where(eq(noteTranscriptVersions.userId, id)).run();
     tx.delete(notes).where(eq(notes.userId, id)).run();
     if (ownedRecordingIds.length > 0) {

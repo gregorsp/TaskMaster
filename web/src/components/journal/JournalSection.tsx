@@ -108,7 +108,7 @@ export function JournalSection({ date }: Props) {
   const answeredCount = day?.questions.filter((question) => (question.answer?.text ?? "").trim().length > 0).length;
 
   return (
-    <Paper variant="outlined" sx={{ p: 2, mt: 2 }}>
+    <Paper id="tagebuch" variant="outlined" sx={{ p: 2, mt: 2, scrollMarginTop: "84px" }}>
       <Stack direction="row" alignItems="center" justifyContent="space-between" flexWrap="wrap" gap={1}>
         <Stack direction="row" spacing={1} alignItems="baseline">
           <Typography variant="h6">Tagebuch</Typography>

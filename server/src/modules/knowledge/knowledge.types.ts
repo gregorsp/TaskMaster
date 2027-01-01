@@ -15,7 +15,7 @@ export type DistilledUnitType = (typeof DISTILLED_UNIT_TYPES)[number];
 export const KNOWLEDGE_SOURCE_TYPES = ["note", "journal_entry", "journal_answer", "meditation", "vault"] as const;
 export type KnowledgeSourceType = (typeof KNOWLEDGE_SOURCE_TYPES)[number];
 
-export const KNOWLEDGE_JOB_KINDS = ["distillate", "wiki"] as const;
+export const KNOWLEDGE_JOB_KINDS = ["distillate", "wiki", "task_suggestions"] as const;
 export type KnowledgeJobKind = (typeof KNOWLEDGE_JOB_KINDS)[number];
 
 export const KNOWLEDGE_JOB_STATUSES = ["pending", "running", "done", "failed"] as const;
@@ -174,6 +174,7 @@ export interface StoredKnowledgeCorrection {
 
 export interface KnowledgeSettingsView {
   autoEvaluateMitschnitte: boolean;
+  autoMaintainWiki: boolean;
   includeLocalOnly: boolean;
   aiProvider: AiProvider | null;
   hasAiKey: boolean;
@@ -221,6 +222,14 @@ export interface KnowledgeMitschnittEvaluation {
     openQuestions: DistilledUnit[];
     actionItems: DistilledUnit[];
   };
+  /** To-do-Vorschläge zur Notiz (für Statusanzeige im Dossier). */
+  taskSuggestions: MitschnittTaskSuggestionSummary;
+}
+
+export interface MitschnittTaskSuggestionSummary {
+  pending: number;
+  info: number;
+  byUnit: Record<string, { action: TaskSuggestionAction; status: TaskSuggestionStatus }>;
 }
 
 export interface KnowledgeMitschnittView {
@@ -328,4 +337,80 @@ export interface KnowledgeGraphView {
   focusNodeId: string | null;
   totalNodes: number;
   totalEdges: number;
+}
+
+/* ---------------------------- To-do-Vorschläge ----------------------------- */
+
+export const TASK_SUGGESTION_ACTIONS = ["create_task", "update_task", "comment_task", "no_action"] as const;
+export type TaskSuggestionAction = (typeof TASK_SUGGESTION_ACTIONS)[number];
+
+export const TASK_SUGGESTION_STATUSES = ["pending", "accepted", "rejected", "conflict", "info"] as const;
+export type TaskSuggestionStatus = (typeof TASK_SUGGESTION_STATUSES)[number];
+
+export const TASK_SUGGESTION_INFO_REASONS = ["already_done", "already_exists", "no_action"] as const;
+export type TaskSuggestionInfoReason = (typeof TASK_SUGGESTION_INFO_REASONS)[number];
+
+/**
+ * Vom KI-Abgleich vorgeschlagene Aktionsdaten. Datumsangaben sind lokale
+ * Kalendertage (`YYYY-MM-DD`), damit die Anzeige unabhängig von der
+ * Server-Zeitzone bleibt; erst beim Übernehmen wird ein ISO-Zeitpunkt gesetzt.
+ */
+export interface TaskSuggestionPayload {
+  title?: string;
+  description?: string;
+  dueDate?: string | null;
+  isImportant?: boolean;
+  plannedDate?: string | null;
+  status?: "next" | "waiting" | "someday" | null;
+  categoryIds?: string[];
+  contextIds?: string[];
+  pomodoros?: number | null;
+  pomodoroMinutes?: number | null;
+  descriptionAppend?: string;
+  comment?: string;
+}
+
+export interface TaskSuggestionDto {
+  id: string;
+  sourceKey: string;
+  sourceType: KnowledgeSourceType;
+  sourceKind: string;
+  sourceTitle: string;
+  sourceDate: string | null;
+  /** Relativer Frontend-Pfad zur Quelle (Deep-Link) oder null. */
+  sourcePath: string | null;
+  unitId: string;
+  unitText: string;
+  unitQuote: string;
+  unitOwner: string | null;
+  unitAnchor: KnowledgeAnchor | null;
+  action: TaskSuggestionAction;
+  status: TaskSuggestionStatus;
+  infoReason: TaskSuggestionInfoReason | null;
+  targetTaskId: string | null;
+  targetTaskTitle: string | null;
+  payload: TaskSuggestionPayload;
+  rationale: string | null;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export interface TaskSuggestionFailure {
+  sourceKey: string;
+  sourceTitle: string;
+  sourceDate: string | null;
+  error: string;
+  failedAt: string | null;
+}
+
+export interface TaskSuggestionList {
+  pendingCount: number;
+  infoCount: number;
+  items: TaskSuggestionDto[];
+  failed: TaskSuggestionFailure[];
+}
+
+export interface TaskSuggestionCount {
+  pending: number;
+  info: number;
 }

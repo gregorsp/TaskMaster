@@ -372,6 +372,22 @@ function loadRecordingIndex(userId: string): Map<string, typeof recordings.$infe
   return new Map(rows.map((row) => [row.id, row]));
 }
 
+/**
+ * Nur die nicht-Vault-Wissensquellen: unmigrierte DB-Notizen (Text + Audio über
+ * das kanonische Transkript), Tagebucheinträge/-antworten und Meditationen,
+ * deterministisch nach Source-Key sortiert. Für Wiki-Compiler und Entitäts-KI,
+ * die Vault-Rohquellen mit ihren bestehenden `raw/...`-Pfaden separat einlesen
+ * und die Raw-Enumeration nicht doppelt ausführen wollen.
+ */
+export function listNonVaultKnowledgeSources(userId: string): KnowledgeSource[] {
+  return [
+    ...enumerateNoteSources(userId),
+    ...enumerateJournalEntrySources(userId),
+    ...enumerateJournalAnswerSources(userId),
+    ...enumerateMeditationSources(userId),
+  ].sort((a, b) => a.key.localeCompare(b.key));
+}
+
 /** Alle auswertbaren Quellen inklusive lokal-only, deterministisch sortiert. */
 export function listAllKnowledgeSources(userId: string): KnowledgeSource[] {
   const recordingIndex = loadRecordingIndex(userId);

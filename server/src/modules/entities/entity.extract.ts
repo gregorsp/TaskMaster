@@ -74,6 +74,7 @@ const KIND_LABELS: Record<string, string> = {
   journal_answer: "Tagebuchantwort",
   meditation: "Meditation",
   transcript: "Transkript",
+  audio: "Audio-Notiz (Transkript)",
   document: "Dokument",
 };
 
@@ -116,7 +117,7 @@ export function buildExtractionMessages(input: {
   })).filter((entry) => entry.labels.length > 0);
   const body = truncate(source.body.trim(), MAX_BODY_CHARS);
   const system = [
-    "Du bist ein präziser Entitäten-Extraktor für ein persönliches Wissensarchiv (Wiki). Du analysierst genau einen Vault-Eintrag und lieferst ausschließlich gültiges JSON.",
+    "Du bist ein präziser Entitäten-Extraktor für ein persönliches Wissensarchiv (Wiki). Du analysierst genau eine Wissensquelle (Vault-Eintrag oder Datenbankquelle wie Notiz, Tagebuch, Meditation) und lieferst ausschließlich gültiges JSON.",
     "",
     "Erlaubte Entitätstypen: person (Person), theme (Thema), place (Ort), organization (Organisation).",
     "NICHT extrahieren: Ereignisse, Beziehungen zwischen Entitäten, Tiere, Produkte, Projekte, abstrakte Handlungen, Pronomen, generische Wörter (z. B. „Arbeit“, „Heute“) ohne konkreten Entitätswert.",

@@ -1,6 +1,7 @@
 import { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { authGuard } from "../../middleware/auth.hooks.js";
+import { wakeEntityAnalysis } from "../entities/entity.analysis.js";
 import { isValidIsoDate } from "../vault/vault.paths.js";
 import {
   acceptKnowledgeCorrection,
@@ -19,6 +20,14 @@ import {
   updateDistillateUnit,
   updateKnowledgeSettings,
 } from "./knowledge.service.js";
+import { runAutoProcessSweep } from "./knowledge.jobs.js";
+import {
+  acceptTaskSuggestion,
+  getTaskSuggestionCount,
+  listTaskSuggestions,
+  rejectTaskSuggestion,
+  retryFailedTaskSuggestions,
+} from "./knowledge.suggestions.js";
 import { DISTILLED_UNIT_TYPES } from "./knowledge.types.js";
 
 /**
@@ -35,6 +44,7 @@ const emptyBodySchema = z.object({}).strict();
 const settingsPatchSchema = z
   .object({
     autoEvaluateMitschnitte: z.boolean().optional(),
+    autoMaintainWiki: z.boolean().optional(),
     includeLocalOnly: z.boolean().optional(),
   })
   .strict();
@@ -152,6 +162,40 @@ const graphQuerySchema = z.object({
   to: optionalQueryDate,
 });
 
+/* ---------------------------- To-do-Vorschläge --------------------------- */
+
+const taskSuggestionSourceKeySchema = z.preprocess(
+  (value) => {
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      return trimmed === "" ? undefined : trimmed;
+    }
+    return value;
+  },
+  z.string().min(1).max(1000).optional()
+);
+
+const taskSuggestionCountQuerySchema = z
+  .object({
+    sourceKey: taskSuggestionSourceKeySchema,
+  })
+  .strict();
+
+const taskSuggestionRetrySchema = z
+  .object({
+    sourceKey: taskSuggestionSourceKeySchema,
+  })
+  .strict();
+
+const taskSuggestionAcceptSchema = z
+  .object({
+    fields: z.record(z.unknown()).optional(),
+    comment: z.string().optional(),
+    descriptionAppend: z.string().optional(),
+    dueAt: z.string().nullable().optional(),
+  })
+  .strict();
+
 function userIdOf(request: { user?: unknown }): string {
   return (request.user as { id: string }).id;
 }
@@ -167,7 +211,17 @@ export async function knowledgeRoutes(app: FastifyInstance) {
 
   app.put("/settings", async (request) => {
     const input = settingsPatchSchema.parse(request.body ?? {});
-    return updateKnowledgeSettings(userIdOf(request), input);
+    const userId = userIdOf(request);
+    const updated = updateKnowledgeSettings(userId, input);
+    // Automatik sofort anstoßen, statt bis zum nächsten periodischen Abgleich
+    // zu warten: Bestand nachholen bzw. Entitäts-KI aufwecken.
+    if (input.autoEvaluateMitschnitte === true) {
+      void runAutoProcessSweep({ userId }).catch(() => {});
+    }
+    if (input.autoMaintainWiki === true) {
+      void wakeEntityAnalysis(userId).catch(() => {});
+    }
+    return updated;
   });
 
   /* ----------------------------- Status / Sync ----------------------------- */
@@ -203,6 +257,34 @@ export async function knowledgeRoutes(app: FastifyInstance) {
   app.get("/source", async (request) => {
     const query = sourceQuerySchema.parse(request.query ?? {});
     return getKnowledgeSourceView(userIdOf(request), query.key);
+  });
+
+  /* ----------------------------- To-do-Vorschläge --------------------------- */
+
+  app.get("/task-suggestions", async (request) => {
+    return listTaskSuggestions(userIdOf(request));
+  });
+
+  app.get("/task-suggestions/count", async (request) => {
+    const query = taskSuggestionCountQuerySchema.parse(request.query ?? {});
+    return getTaskSuggestionCount(userIdOf(request), query.sourceKey);
+  });
+
+  app.post("/task-suggestions/retry", async (request) => {
+    const input = taskSuggestionRetrySchema.parse(request.body ?? {});
+    return retryFailedTaskSuggestions(userIdOf(request), input.sourceKey);
+  });
+
+  app.post("/task-suggestions/:id/accept", async (request) => {
+    const input = taskSuggestionAcceptSchema.parse(request.body ?? {});
+    const { id } = request.params as { id: string };
+    return acceptTaskSuggestion(userIdOf(request), id, input);
+  });
+
+  app.post("/task-suggestions/:id/reject", async (request) => {
+    emptyBodySchema.parse(request.body ?? {});
+    const { id } = request.params as { id: string };
+    return rejectTaskSuggestion(userIdOf(request), id);
   });
 
   /* --------------------------------- KI-Wiki -------------------------------- */

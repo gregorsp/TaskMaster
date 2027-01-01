@@ -4,6 +4,7 @@ import { authGuard } from "../../middleware/auth.hooks.js";
 import { createNoteSchema, listNotesQuerySchema, updateNoteSchema } from "./notes.schema.js";
 import { createNote, deleteNote, getNoteDetail, listNotes, updateNote } from "./notes.service.js";
 import { createRecording } from "../recordings/recordings.service.js";
+import { maybeAutoProcessSource } from "../knowledge/knowledge.jobs.js";
 
 const createRecordingSchema = z.object({
   mimeType: z.string().min(1).max(120),
@@ -27,6 +28,8 @@ export async function notesRoutes(app: FastifyInstance) {
     const user = request.user as { id: string };
     const input = createNoteSchema.parse(request.body ?? {});
     const note = createNote(user.id, input);
+    // Automatik-Hook: reiht – falls aktiviert – sofort ein Destillat ein.
+    void maybeAutoProcessSource(user.id, `note:${note.id}`);
     return reply.status(201).send(note);
   });
 

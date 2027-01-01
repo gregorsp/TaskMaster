@@ -1,6 +1,6 @@
 import { eq } from "drizzle-orm";
 import { getDb } from "../../db/client.js";
-import { userEntityAiSettings } from "../../db/schema.js";
+import { userEntityAiSettings, userKnowledgeSettings } from "../../db/schema.js";
 import { isAiProvider, type AiProvider } from "../ai/types.js";
 
 /**
@@ -73,9 +73,39 @@ export function getEntityAiSettings(userId: string): EntityAiSettings {
   }
 }
 
-/** True, wenn die Entitätserkennung aktiviert ist und die Tabelle existiert. */
+/** True, wenn der separate Entitäts-KI-Schalter gespeichert aktiviert ist (roher Wert). */
 export function isEntityAiEnabled(userId: string): boolean {
   return getEntityAiSettings(userId).enabled;
+}
+
+/**
+ * True, wenn die Wiki-Automatik (`user_knowledge_settings.auto_maintain_wiki`)
+ * aktiv ist. Wird bewusst direkt aus der DB gelesen, damit `entity.settings`
+ * nicht vom knowledge-Modul importiert (Zyklusvermeidung).
+ */
+export function isWikiAutoMaintainEnabled(userId: string): boolean {
+  try {
+    const row = getDb()
+      .select({ autoMaintainWiki: userKnowledgeSettings.autoMaintainWiki })
+      .from(userKnowledgeSettings)
+      .where(eq(userKnowledgeSettings.userId, userId))
+      .get();
+    return Boolean(row?.autoMaintainWiki);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Wirksame Aktivierung der Entitäts-KI: eigener Schalter ODER Wiki-Automatik.
+ *
+ * Der gespeicherte `enabled`-Wert bleibt roh und unverändert; alle
+ * wirksamen Prüfungen (Analyse-Loop, Scheduler, Sichtbarkeit im Wiki, Fragen,
+ * manuelle Analyse-Endpunkte) verwenden diese ODER-Logik.
+ */
+export function isEntityAiEffectivelyEnabled(userId: string): boolean {
+  if (isEntityAiEnabled(userId)) return true;
+  return isWikiAutoMaintainEnabled(userId);
 }
 
 export function saveEntityAiSettings(userId: string, next: EntityAiSettings): EntityAiSettings {

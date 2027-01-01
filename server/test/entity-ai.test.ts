@@ -5,10 +5,23 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { v7 as uuid } from "uuid";
+import { eq } from "drizzle-orm";
 import { migrate } from "drizzle-orm/sql-js/migrator";
 import { buildApp } from "../src/app.js";
 import { getDb, initDb } from "../src/db/client.js";
-import { recordings, users } from "../src/db/schema.js";
+import {
+  journalAnswers,
+  journalEntries,
+  journalQuestions,
+  meditationComments,
+  meditationSessions,
+  notes,
+  recordings,
+  transcriptSegments,
+  userKnowledgeSettings,
+  users,
+  vaultMigrationItems,
+} from "../src/db/schema.js";
 import { resetLoginThrottle } from "../src/lib/loginThrottle.js";
 import { configureVaultRootForTests, userVaultDir } from "../src/modules/vault/vault.paths.js";
 import { ensureVaultInitialized } from "../src/modules/vault/vault.git.js";
@@ -23,6 +36,7 @@ import {
   stopEntityAnalysisScheduler,
 } from "../src/modules/entities/entity.analysis.js";
 import { ENTITY_REGISTRY_PATH } from "../src/modules/entities/entity.registry.js";
+import { getEntityAiSettings } from "../src/modules/entities/entity.settings.js";
 
 const PASSWORD = "entityai123456";
 
@@ -164,7 +178,7 @@ function installFetch(): void {
         const userText =
           parsed.messages?.filter((message) => message.role === "user").map((message) => message.content ?? "").join("\n") ??
           "";
-        const match = /Quelle: (raw\/[^\n]+)/.exec(userText);
+        const match = /Quelle: ([^\n]+)/.exec(userText);
         if (match) {
           const gate = net.chatGates.get(match[1]);
           if (gate) await gate;
@@ -180,7 +194,7 @@ function installFetch(): void {
         if (url.includes(":generateContent")) {
           net.chatCalls.push({ url, body: (body ?? {}) as ChatCall["body"] });
           const serialized = JSON.stringify(body ?? {});
-          const match = /Quelle: (raw\/[A-Za-z0-9_\/.\-]+)/.exec(serialized);
+          const match = /Quelle: ([A-Za-z0-9_\/.:\-]+)/.exec(serialized);
           const extraction = match ? net.extractions.get(match[1]) ?? { mentions: [] } : { mentions: [] };
           return jsonResponse({
             candidates: [{ content: { parts: [{ text: JSON.stringify(extraction) }] } }],
@@ -250,6 +264,154 @@ async function writeEntry(userId: string, spec: RawSpec): Promise<{ id: string; 
     createdAt: date ? `${date}T12:00:00.000Z` : undefined,
   });
   return { id, path: rawPath };
+}
+
+function insertTextNote(userId: string, input: { title: string; body: string; createdAt?: Date }): string {
+  const id = uuid();
+  const createdAt = input.createdAt ?? new Date(2026, 11, 10, 12, 0, 0);
+  getDb()
+    .insert(notes)
+    .values({
+      id,
+      userId,
+      kind: "text",
+      title: input.title,
+      body: input.body,
+      isMitschnitt: false,
+      participantsJson: "[]",
+      createdAt,
+      updatedAt: createdAt,
+    })
+    .run();
+  return id;
+}
+
+function insertAudioNote(
+  userId: string,
+  input: { title: string; segments: Array<{ text: string; startMs: number; endMs: number }>; privacy?: "cloud" | "local_only" }
+): { noteId: string; recordingId: string } {
+  const noteId = uuid();
+  const recordingId = uuid();
+  const createdAt = new Date(2026, 11, 12, 12, 0, 0);
+  getDb()
+    .insert(notes)
+    .values({
+      id: noteId,
+      userId,
+      kind: "audio",
+      title: input.title,
+      body: null,
+      isMitschnitt: false,
+      participantsJson: "[]",
+      createdAt,
+      updatedAt: createdAt,
+    })
+    .run();
+  getDb()
+    .insert(recordings)
+    .values({
+      id: recordingId,
+      userId,
+      ownerType: "note",
+      ownerId: noteId,
+      filename: `${recordingId}.webm`,
+      mimeType: "audio/webm",
+      status: "done",
+      privacy: input.privacy ?? "cloud",
+      startedAt: createdAt,
+      createdAt,
+    })
+    .run();
+  input.segments.forEach((segment, index) => {
+    getDb()
+      .insert(transcriptSegments)
+      .values({
+        id: uuid(),
+        recordingId,
+        idx: index,
+        startMs: segment.startMs,
+        endMs: segment.endMs,
+        text: segment.text,
+        speaker: null,
+      })
+      .run();
+  });
+  return { noteId, recordingId };
+}
+
+function insertJournalEntry(userId: string, input: { entryDate: string; text: string }): string {
+  const id = uuid();
+  const createdAt = new Date(2026, 11, 11, 12, 0, 0);
+  getDb()
+    .insert(journalEntries)
+    .values({
+      id,
+      userId,
+      entryDate: input.entryDate,
+      text: input.text,
+      createdAt,
+      updatedAt: createdAt,
+    })
+    .run();
+  return id;
+}
+
+function insertJournalAnswer(
+  userId: string,
+  input: { question: string; answerDate: string; text: string }
+): string {
+  const questionId = uuid();
+  const answerId = uuid();
+  const createdAt = new Date(2026, 11, 11, 18, 0, 0);
+  getDb()
+    .insert(journalQuestions)
+    .values({ id: questionId, userId, text: input.question, position: 0, createdAt })
+    .run();
+  getDb()
+    .insert(journalAnswers)
+    .values({
+      id: answerId,
+      userId,
+      questionId,
+      answerDate: input.answerDate,
+      text: input.text,
+      createdAt,
+      updatedAt: createdAt,
+    })
+    .run();
+  return answerId;
+}
+
+function insertMeditation(
+  userId: string,
+  input: { startedAt: Date; note: string; comment?: string }
+): string {
+  const id = uuid();
+  getDb()
+    .insert(meditationSessions)
+    .values({
+      id,
+      userId,
+      startedAt: input.startedAt,
+      endedAt: new Date(input.startedAt.getTime() + 10 * 60 * 1000),
+      actualDurationSec: 600,
+      note: input.note,
+      createdAt: input.startedAt,
+    })
+    .run();
+  if (input.comment) {
+    getDb()
+      .insert(meditationComments)
+      .values({
+        id: uuid(),
+        userId,
+        sessionId: id,
+        text: input.comment,
+        createdAt: new Date(input.startedAt.getTime() + 15 * 60 * 1000),
+      })
+      .run();
+  }
+  return id;
 }
 
 function typeScores(overrides: Partial<Record<"person" | "theme" | "place" | "organization", number>>): Record<string, number> {
@@ -1050,5 +1212,224 @@ describe("KI-Entitätserkennung – Datenschutz, Automatik & Neu-Analyse", () =>
     const registry = registryFile();
     expect(registry.sources[note.path]).toMatchObject({ status: "done", model: "glm-5.3-flash", reanalysis: true });
     expect(readDerivedFile(ownerId, "wiki/people/mira-s.md")).toContain("KI-erkannt");
+  });
+
+  it("wirkt über die Wiki-Automatik: Entitäts-KI analysiert DB-Quellen und zeigt KI-Entitäten/Fragen trotz ausgeschaltetem Schalter", async () => {
+    const noteId = insertTextNote(ownerId, {
+      title: "Notiz aus der Datenbank",
+      body: "Mira spricht über #Teamarbeit und die Zukunft.",
+    });
+    const journalId = insertJournalEntry(ownerId, { entryDate: "2026-12-11", text: "Tagebuch über Ben." });
+    const answerId = insertJournalAnswer(ownerId, {
+      question: "Was war heute gut?",
+      answerDate: "2026-12-11",
+      text: "Dankbar für Theo.",
+    });
+    const meditationId = insertMeditation(ownerId, {
+      startedAt: new Date(2026, 11, 12, 8, 0, 0),
+      note: "Stille Meditation mit Clara.",
+    });
+    const audio = insertAudioNote(ownerId, {
+      title: "Audio-Notiz mit Transkript",
+      segments: [{ text: "Wir treffen uns mit Anna.", startMs: 0, endMs: 3000 }],
+    });
+    // Migrierte Alt-Notiz: die DB-Zeile ist bereits im Vault archiviert und
+    // darf nicht zusätzlich als DB-Quelle analysiert werden.
+    const migratedNoteId = insertTextNote(ownerId, {
+      title: "Alte migrierte Notiz",
+      body: "Alte Notiz über #Altbestand.",
+    });
+    getDb()
+      .insert(vaultMigrationItems)
+      .values({
+        userId: ownerId,
+        domain: "note",
+        sourceId: migratedNoteId,
+        rawPath: "raw/notes/2026/2026-12-09_120000_migriert.md",
+        sha256: "0".repeat(64),
+        status: "done",
+        migratedAt: new Date(2026, 11, 9, 12, 0, 0),
+      })
+      .run();
+    net.extractions.set(`note:${noteId}`, {
+      mentions: [mention("Mira", "person", 86), mention("Zukunft", "theme", 55)],
+    });
+    net.extractions.set(`journal_entry:${journalId}`, { mentions: [mention("Ben", "person", 84)] });
+    net.extractions.set(`journal_answer:${answerId}`, { mentions: [mention("Theo", "person", 85)] });
+    net.extractions.set(`meditation:${meditationId}`, { mentions: [mention("Clara", "person", 85)] });
+    net.extractions.set(`note:${audio.noteId}`, { mentions: [mention("Anna", "person", 87)] });
+    net.extractions.set(`note:${migratedNoteId}`, { mentions: [mention("Migriert", "person", 90)] });
+
+    // Nur die Wiki-Automatik ist aktiv; der separate Entitäts-KI-Schalter bleibt aus.
+    getDb()
+      .insert(userKnowledgeSettings)
+      .values({ userId: ownerId, autoEvaluateMitschnitte: 0, autoMaintainWiki: 1, updatedAt: new Date() })
+      .run();
+    expect(getEntityAiSettings(ownerId).enabled).toBe(false);
+
+    const started = await runEntityAiTick();
+    expect(started).toContain(ownerId);
+    await waitForEntityAnalysisIdle(ownerId, 8000);
+
+    const snap = await snapshot();
+    expect(snap.settings.enabled).toBe(false);
+    expect(getEntityAiSettings(ownerId).enabled).toBe(false);
+    expect(snap.summary).toMatchObject({
+      sourcesTotal: 5,
+      analyzed: 5,
+      pending: 0,
+      failed: 0,
+      localOnlyExcluded: 0,
+    });
+    expect(snap.entities.map((entity: any) => entity.name).sort()).toEqual([
+      "Anna",
+      "Ben",
+      "Clara",
+      "Mira",
+      "Teamarbeit",
+      "Theo",
+    ]);
+    // 55 % liegt zwischen Rückfrage- und Automatik-Schwelle: offene Frage ist
+    // trotz ausgeschaltetem separatem Schalter sichtbar.
+    expect(snap.questions.map((question: any) => question.surface)).toContain("Zukunft");
+    const teamarbeit = snap.entities.find((entity: any) => entity.name === "Teamarbeit");
+    expect(teamarbeit).toMatchObject({ type: "theme", explicit: true });
+    expect(teamarbeit.sources.map((source: any) => source.path)).toEqual([`note:${noteId}`]);
+
+    // Deterministisches Wiki und Status berücksichtigen die DB-Quellen; KI-Entitäten bleiben sichtbar.
+    expect(readDerivedFile(ownerId, "wiki/people/mira.md")).toContain("KI-erkannt");
+    expect(readDerivedFile(ownerId, "wiki/themes/teamarbeit.md")).toContain(`note:${noteId}`);
+    expect(readDerivedFile(ownerId, "wiki/themes/altbestand.md")).toBeNull();
+    const status = await request("GET", "/api/vault/wiki/status");
+    expect(status.statusCode, JSON.stringify(status.body)).toBe(200);
+    expect(status.body).toMatchObject({ stale: false, sourceCount: 5, compiledSourceCount: 5 });
+    expect(net.chatCalls.some((call) => JSON.stringify(call.body).includes(`note:${noteId}`))).toBe(true);
+    expect(net.chatCalls.some((call) => JSON.stringify(call.body).includes(`journal_answer:${answerId}`))).toBe(true);
+    expect(net.chatCalls.some((call) => JSON.stringify(call.body).includes(`note:${migratedNoteId}`))).toBe(false);
+
+    // Ein PATCH auf den separaten Schalter überschreibt den rohen Wert nicht und
+    // beendet die wirksame Aktivierung über die Wiki-Automatik nicht.
+    const patched = await updateSettings({ enabled: false });
+    expect(patched.statusCode, JSON.stringify(patched.body)).toBe(200);
+    expect(patched.body.settings.enabled).toBe(false);
+    expect(patched.body.entities.map((entity: any) => entity.name)).toEqual(
+      expect.arrayContaining(["Mira", "Anna", "Teamarbeit"])
+    );
+    expect(patched.body.questions.map((question: any) => question.surface)).toContain("Zukunft");
+    expect(readDerivedFile(ownerId, "wiki/people/mira.md")).toContain("KI-erkannt");
+
+    // Manuelle Analyse-Endpunkte nutzen ebenfalls die wirksame Aktivierung.
+    const reanalyze = await request("POST", "/api/vault/entities/analysis/reanalyze");
+    expect(reanalyze.statusCode, JSON.stringify(reanalyze.body)).toBe(200);
+    await waitForEntityAnalysisIdle(ownerId, 8000);
+
+    // Ohne Wiki-Automatik und ohne separaten Schalter ist die Entitäts-KI aus:
+    // KI-Entitäten/Fragen werden ausgeblendet, explizite Marker bleiben.
+    getDb()
+      .update(userKnowledgeSettings)
+      .set({ autoMaintainWiki: 0 })
+      .where(eq(userKnowledgeSettings.userId, ownerId))
+      .run();
+    const off = await snapshot();
+    expect(off.entities.map((entity: any) => entity.name)).toContain("Teamarbeit");
+    expect(off.entities.map((entity: any) => entity.name)).not.toContain("Mira");
+    expect(off.questions).toEqual([]);
+    const blocked = await request("POST", "/api/vault/entities/analysis/reanalyze");
+    expect(blocked.statusCode).toBe(409);
+    expect(blocked.body.error.code).toBe("ENTITY_AI_DISABLED");
+  });
+
+  it("respektiert local_only bei DB-Audio-Notizen und zählt ausgeschlossene Quellen", async () => {
+    const textNoteId = insertTextNote(ownerId, { title: "Text", body: "Mira war da." });
+    const local = insertAudioNote(ownerId, {
+      title: "Lokaler Mitschnitt",
+      privacy: "local_only",
+      segments: [{ text: "Geheimes Gespräch mit Frau Geheim.", startMs: 0, endMs: 3000 }],
+    });
+    const cloud = insertAudioNote(ownerId, {
+      title: "Cloud-Mitschnitt",
+      privacy: "cloud",
+      segments: [{ text: "Offenes Gespräch mit Frau Offen.", startMs: 0, endMs: 3000 }],
+    });
+    net.extractions.set(`note:${textNoteId}`, { mentions: [mention("Mira", "person", 86)] });
+    net.extractions.set(`note:${local.noteId}`, { mentions: [mention("Frau Geheim", "person", 88)] });
+    net.extractions.set(`note:${cloud.noteId}`, { mentions: [mention("Frau Offen", "person", 87)] });
+    getDb()
+      .insert(userKnowledgeSettings)
+      .values({ userId: ownerId, autoEvaluateMitschnitte: 0, autoMaintainWiki: 1, updatedAt: new Date() })
+      .run();
+
+    await runEntityAiTick();
+    await waitForEntityAnalysisIdle(ownerId, 8000);
+    let snap = await snapshot();
+    expect(snap.settings.enabled).toBe(false);
+    expect(snap.summary).toMatchObject({ sourcesTotal: 2, analyzed: 2, pending: 0, localOnlyExcluded: 1 });
+    expect(snap.entities.map((entity: any) => entity.name).sort()).toEqual(["Frau Offen", "Mira"]);
+    expect(net.chatCalls.some((call) => JSON.stringify(call.body).includes("Frau Geheim"))).toBe(false);
+    expect(readDerivedFile(ownerId, "wiki/people/frau-geheim.md")).toBeNull();
+
+    // Opt-in über den gemeinsamen includeLocalOnly-Schalter gibt die lokale
+    // Audio-Notiz (kanonisches Transkript) für die Analyse frei.
+    const withLocal = await updateSettings({ includeLocalOnly: true });
+    expect(withLocal.statusCode, JSON.stringify(withLocal.body)).toBe(200);
+    snap = await snapshot();
+    expect(snap.summary).toMatchObject({ sourcesTotal: 3, analyzed: 3, pending: 0 });
+    expect(snap.entities.map((entity: any) => entity.name).sort()).toEqual(["Frau Geheim", "Frau Offen", "Mira"]);
+    expect(readDerivedFile(ownerId, "wiki/people/frau-geheim.md")).toContain("KI-erkannt");
+
+    // Opt-out blendet die KI-Entität wieder aus; die Registry bewahrt sie.
+    const withoutLocal = await updateSettings({ includeLocalOnly: false });
+    expect(withoutLocal.statusCode, JSON.stringify(withoutLocal.body)).toBe(200);
+    snap = await snapshot();
+    expect(snap.summary).toMatchObject({ sourcesTotal: 2, analyzed: 2, localOnlyExcluded: 1 });
+    expect(snap.entities.map((entity: any) => entity.name).sort()).toEqual(["Frau Offen", "Mira"]);
+    expect(readDerivedFile(ownerId, "wiki/people/frau-geheim.md")).toBeNull();
+    expect(registryFile().entities.some((entity: any) => entity.name === "Frau Geheim")).toBe(true);
+    expect(getEntityAiSettings(ownerId).enabled).toBe(false);
+  });
+
+  it("stoppt die Analyse beim Ausschalten des separaten Schalters nicht, solange die Wiki-Automatik aktiv ist", async () => {
+    const note = await writeEntry(ownerId, { title: "Raw-Notiz", body: "Mira war da." });
+    net.extractions.set(note.path, { mentions: [mention("Mira", "person", 86)] });
+    getDb()
+      .insert(userKnowledgeSettings)
+      .values({ userId: ownerId, autoEvaluateMitschnitte: 0, autoMaintainWiki: 1, updatedAt: new Date() })
+      .run();
+    let snap = await enableAi();
+    expect(snap.settings.enabled).toBe(true);
+    expect(snap.entities.map((entity: any) => entity.name)).toContain("Mira");
+
+    const off = await updateSettings({ enabled: false });
+    expect(off.statusCode, JSON.stringify(off.body)).toBe(200);
+    expect(off.body.settings.enabled).toBe(false);
+    expect(off.body.analysis.error ?? "").not.toContain("ausgeschaltet");
+    expect(off.body.entities.map((entity: any) => entity.name)).toContain("Mira");
+    expect(readDerivedFile(ownerId, "wiki/people/mira.md")).toContain("KI-erkannt");
+
+    // Erst wenn auch die Wiki-Automatik aus ist, ist die Entitäts-KI wirksam aus.
+    getDb()
+      .update(userKnowledgeSettings)
+      .set({ autoMaintainWiki: 0 })
+      .where(eq(userKnowledgeSettings.userId, ownerId))
+      .run();
+    snap = await snapshot();
+    expect(snap.entities.map((entity: any) => entity.name)).not.toContain("Mira");
+    const blocked = await request("POST", "/api/vault/entities/analysis/reanalyze");
+    expect(blocked.statusCode).toBe(409);
+    expect(blocked.body.error.code).toBe("ENTITY_AI_DISABLED");
+
+    // Wiki-Automatik wieder an: der Scheduler nimmt den Nutzer trotz
+    // ausgeschaltetem separatem Schalter wieder mit; die Entität bleibt sichtbar.
+    getDb()
+      .update(userKnowledgeSettings)
+      .set({ autoMaintainWiki: 1 })
+      .where(eq(userKnowledgeSettings.userId, ownerId))
+      .run();
+    const started = await runEntityAiTick();
+    expect(started).toContain(ownerId);
+    await waitForEntityAnalysisIdle(ownerId, 8000);
+    snap = await snapshot();
+    expect(snap.settings.enabled).toBe(false);
+    expect(snap.entities.map((entity: any) => entity.name)).toContain("Mira");
   });
 });

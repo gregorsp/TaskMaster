@@ -5,10 +5,17 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node
 import os from "node:os";
 import path from "node:path";
 import { v7 as uuid } from "uuid";
+import { eq } from "drizzle-orm";
 import { migrate } from "drizzle-orm/sql-js/migrator";
 import { buildApp } from "../src/app.js";
 import { getDb, initDb } from "../src/db/client.js";
-import { users } from "../src/db/schema.js";
+import {
+  journalEntries,
+  meditationComments,
+  meditationSessions,
+  notes,
+  users,
+} from "../src/db/schema.js";
 import { resetLoginThrottle } from "../src/lib/loginThrottle.js";
 import { configureVaultRootForTests, userVaultDir } from "../src/modules/vault/vault.paths.js";
 import { ensureVaultInitialized } from "../src/modules/vault/vault.git.js";
@@ -1021,6 +1028,123 @@ describe("Wiki-Compiler", () => {
     expect(pending).not.toContain("Manuell überschrieben");
     expect(pending).toContain("## Keine offenen Prüfkarten");
     expect(readDerivedFile(ownerId, "wiki/log.md")).toContain("1 Quellen");
+  });
+
+  it("bezieht nicht-Vault-Wissensquellen (Notiz, Tagebuch, Meditation) in Wiki und Status ein", async () => {
+    const raw = await writeRawEntry(ownerId, {
+      date: "2026-12-01",
+      title: "Raw-Notiz",
+      tags: ["Fokus"],
+      people: ["Anna Meyer"],
+      body: "Raw mit #Fokus und [[Anna Meyer]].",
+    });
+    const createdAt = new Date(2026, 11, 2, 12, 0, 0);
+    const noteId = uuid();
+    getDb()
+      .insert(notes)
+      .values({
+        id: noteId,
+        userId: ownerId,
+        kind: "text",
+        title: "DB-Notiz: Planung",
+        body: "DB-Notiz mit #Teamarbeit und [[Anna Meyer]].",
+        createdAt,
+        updatedAt: createdAt,
+      })
+      .run();
+    const entryId = uuid();
+    getDb()
+      .insert(journalEntries)
+      .values({
+        id: entryId,
+        userId: ownerId,
+        entryDate: "2026-12-03",
+        text: "Tagebuch über #Fokus und [[Anna Meyer]].",
+        createdAt: new Date(2026, 11, 3, 12, 0, 0),
+        updatedAt: new Date(2026, 11, 3, 12, 0, 0),
+      })
+      .run();
+    const sessionId = uuid();
+    getDb()
+      .insert(meditationSessions)
+      .values({
+        id: sessionId,
+        userId: ownerId,
+        startedAt: new Date(2026, 11, 4, 12, 0, 0),
+        endedAt: new Date(2026, 11, 4, 12, 10, 0),
+        actualDurationSec: 600,
+        note: "Meditation über #Achtsamkeit.",
+        createdAt: new Date(2026, 11, 4, 12, 0, 0),
+      })
+      .run();
+    getDb()
+      .insert(meditationComments)
+      .values({
+        id: uuid(),
+        userId: ownerId,
+        sessionId,
+        text: "Kommentar zu #Fokus.",
+        createdAt: new Date(2026, 11, 4, 12, 15, 0),
+      })
+      .run();
+    const noteKey = `note:${noteId}`;
+    const journalKey = `journal_entry:${entryId}`;
+    const meditationKey = `meditation:${sessionId}`;
+
+    const before = await statusOf();
+    expect(before).toMatchObject({ compiled: false, stale: true, sourceCount: 4, compiledSourceCount: 0 });
+
+    const result = await compileOk();
+    expect(result.sourceCount).toBe(4);
+    expect(result.counts).toMatchObject({
+      sources: 4,
+      themes: 3,
+      people: 1,
+      events: 1,
+      timeline: 1,
+      patterns: 0,
+    });
+
+    // Deterministische Seiten nutzen dieselben Quellpfade wie die Wissens-KI.
+    const fokus = parseVaultMarkdown(readDerivedFile(ownerId, "wiki/themes/fokus.md") as string);
+    expect(fokus.frontmatter).toMatchObject({
+      slug: "fokus",
+      source_count: 3,
+      sources: [raw.path, journalKey, meditationKey],
+    });
+    expect(fokus.body).toContain(`\`${journalKey}\``);
+    expect(fokus.body).toContain("Tagebucheintrag");
+    expect(fokus.body).toContain("Meditation");
+    const teamarbeit = parseVaultMarkdown(readDerivedFile(ownerId, "wiki/themes/teamarbeit.md") as string);
+    expect(teamarbeit.frontmatter).toMatchObject({ source_count: 1, sources: [noteKey] });
+    expect(teamarbeit.body).toContain("DB-Notiz: Planung");
+    const anna = parseVaultMarkdown(readDerivedFile(ownerId, "wiki/people/anna-meyer.md") as string);
+    expect(anna.frontmatter).toMatchObject({ sources: [raw.path, noteKey, journalKey] });
+
+    const after = await statusOf();
+    expect(after).toMatchObject({
+      compiled: true,
+      stale: false,
+      sourceCount: 4,
+      compiledSourceCount: 4,
+      sourceFingerprint: result.sourceFingerprint,
+    });
+
+    // Eine Änderung an der DB-Notiz macht den Wiki-Stand stale und wird beim
+    // nächsten Lauf berücksichtigt.
+    getDb()
+      .update(notes)
+      .set({
+        body: "DB-Notiz mit #Teamarbeit, #Neues-Thema und [[Anna Meyer]].",
+        updatedAt: new Date(2026, 11, 5, 12, 0, 0),
+      })
+      .where(eq(notes.id, noteId))
+      .run();
+    expect(await statusOf()).toMatchObject({ stale: true, sourceCount: 4, compiledSourceCount: 4 });
+    const second = await compileOk();
+    expect(second.counts).toMatchObject({ sources: 4, themes: 4, people: 1 });
+    expect(readDerivedFile(ownerId, "wiki/themes/neues-thema.md")).toContain(`\`${noteKey}\``);
+    expect(await statusOf()).toMatchObject({ stale: false, sourceCount: 4, compiledSourceCount: 4 });
   });
 
   it("trennt Nutzer-Vaults strikt, verlangt Login und weist ungültige oder fremde Pfade ab", async () => {

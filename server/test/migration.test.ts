@@ -20,6 +20,8 @@ function hashPassword(password: string, salt: string): Promise<string> {
 
 /** Baut die Wissens-/Mitschnitt-Erweiterungen (0030) zurück. */
 function rollbackKnowledgeV28(): void {
+  getRawDb().run("DROP TABLE IF EXISTS knowledge_task_suggestions");
+  getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1795200000000]);
   getRawDb().run("DROP TABLE IF EXISTS knowledge_jobs");
   getRawDb().run("DROP TABLE IF EXISTS user_knowledge_settings");
   getRawDb().run("DROP TABLE IF EXISTS note_transcript_versions");
@@ -568,6 +570,69 @@ describe("Migration – runMigration", () => {
       .values[0];
     expect(preserved).toEqual([0, null, "[]"]);
     expect(getDbState(db, getRawDb()).state).toBe("UP_TO_DATE");
+    closeDb();
+  });
+
+  it("0031: ergänzt Wiki-Automatik-Flag und To-do-Vorschläge-Tabelle", async () => {
+    await initDb();
+    const db = getDb();
+    migrate(db, { migrationsFolder: "./src/db/migrations" });
+    ensureSchemaVersion();
+
+    const uid = uuid();
+    const now = new Date().getTime();
+    db.insert(users).values({
+      id: uid,
+      username: "suggestion_legacy",
+      email: "suggestion-legacy@test.com",
+      passwordHash: "salt:hash",
+      displayName: "Suggestion Legacy",
+      createdAt: new Date(now),
+    }).run();
+    getRawDb().run(
+      "INSERT INTO user_knowledge_settings (user_id, auto_evaluate_mitschnitte, updated_at) VALUES (?, 1, ?)",
+      [uid, now]
+    );
+
+    // Auf Stand 28 zurückbauen (0031 entfernen), dann echte Migration prüfen.
+    getRawDb().run("DROP TABLE IF EXISTS knowledge_task_suggestions");
+    getRawDb().run("ALTER TABLE user_knowledge_settings DROP COLUMN auto_maintain_wiki");
+    getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1795200000000]);
+    getRawDb().run("UPDATE app_meta SET value = '28' WHERE key = 'schema_version'");
+    const before = getRawDb().exec("PRAGMA table_info(user_knowledge_settings)")[0].values.map((row) => row[1] as string);
+    expect(before).not.toContain("auto_maintain_wiki");
+    expect(getDbState(db, getRawDb()).state).toBe("MIGRATION_NEEDED");
+
+    runMigration();
+
+    expect(getDbState(db, getRawDb()).state).toBe("UP_TO_DATE");
+    const cols = getRawDb().exec("PRAGMA table_info(user_knowledge_settings)")[0].values;
+    const wikiColumn = cols.find((col) => col[1] === "auto_maintain_wiki");
+    expect(wikiColumn).toBeDefined();
+    expect(wikiColumn?.[4]).toBe("0");
+    const settingsRow = getRawDb()
+      .exec("SELECT auto_evaluate_mitschnitte, auto_maintain_wiki FROM user_knowledge_settings WHERE user_id = ?", [uid])[0]
+      .values[0];
+    expect(settingsRow).toEqual([1, 0]);
+
+    const tables = getRawDb()
+      .exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'knowledge_task_suggestions'")[0]
+      .values.map((row) => row[0]);
+    expect(tables).toEqual(["knowledge_task_suggestions"]);
+    const suggestionCols = getRawDb()
+      .exec("PRAGMA table_info(knowledge_task_suggestions)")[0]
+      .values.map((row) => row[1] as string);
+    expect(suggestionCols).toEqual(
+      expect.arrayContaining([
+        "source_key",
+        "input_sha256",
+        "unit_id",
+        "action",
+        "status",
+        "target_task_fingerprint",
+        "payload_json",
+      ])
+    );
     closeDb();
   });
 

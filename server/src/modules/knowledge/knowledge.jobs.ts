@@ -1,14 +1,13 @@
 import { and, asc, desc, eq, inArray, isNull, or } from "drizzle-orm";
 import { v7 as uuid } from "uuid";
 import { getDb } from "../../db/client.js";
-import { knowledgeJobs, notes } from "../../db/schema.js";
+import { knowledgeJobs, notes, userKnowledgeSettings } from "../../db/schema.js";
 import { completeForUser } from "../ai/service.js";
 import { AiFailure } from "../ai/types.js";
 import { getEntityAiSettings } from "../entities/entity.settings.js";
 import { normalizeEntityLabel } from "../entities/entity.types.js";
-import { isLegacyMigrated } from "../vault/vault.legacy.js";
 import { VaultError } from "../vault/vault.types.js";
-import { listEffectiveEntityViews } from "../wiki/wiki.compiler.js";
+import { compileVaultWiki, listEffectiveEntityViews } from "../wiki/wiki.compiler.js";
 import {
   KnowledgeAiError,
   applyAcceptedCorrections,
@@ -46,6 +45,11 @@ import {
   type NoteTranscriptOrigin,
   type NoteTranscriptVersionRow,
 } from "./knowledge.transcripts.js";
+import {
+  clearPendingTaskSuggestionsForSource,
+  hasCurrentTaskSuggestions,
+  runTaskSuggestionsJob,
+} from "./knowledge.suggestions.js";
 import {
   KNOWLEDGE_JOB_KINDS,
   type KnowledgeDistillate,
@@ -92,6 +96,7 @@ const SCHEDULER_INTERVAL_MS = 2_000;
 const MAX_JOBS_PER_TICK = 200;
 
 let schedulerTimer: ReturnType<typeof setInterval> | null = null;
+let autoSweepTimer: ReturnType<typeof setInterval> | null = null;
 let queueChain: Promise<unknown> = Promise.resolve();
 
 function enqueueQueueRun<T>(task: () => Promise<T>): Promise<T> {
@@ -198,6 +203,38 @@ export async function enqueueWikiPage(
     throw new VaultError(400, "KNOWLEDGE_WIKI_PATH_INVALID", "Nur Entitätsseiten können KI-generiert werden.");
   }
   return enqueueKnowledgeJob(userId, "wiki", pagePath);
+}
+
+export async function enqueueTaskSuggestions(
+  userId: string,
+  sourceKey: string
+): Promise<EnqueueKnowledgeJobResult> {
+  if (!parseKnowledgeSourceKey(sourceKey)) {
+    throw new VaultError(400, "KNOWLEDGE_SOURCE_KEY_INVALID", "Ungültiger Quellenschlüssel.");
+  }
+  return enqueueKnowledgeJob(userId, "task_suggestions", sourceKey);
+}
+
+const wikiCompileTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+/**
+ * Stößt die deterministische Wiki-Kompilierung gebündelt an: mehrere
+ * Destillate in kurzer Folge lösen nur einen Lauf aus (Debounce).
+ */
+export function scheduleWikiCompile(userId: string, delayMs = 2_500): void {
+  const existing = wikiCompileTimers.get(userId);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    wikiCompileTimers.delete(userId);
+    void compileVaultWiki(userId).catch(() => {});
+  }, delayMs);
+  timer.unref?.();
+  wikiCompileTimers.set(userId, timer);
+}
+
+function clearWikiCompileTimers(): void {
+  for (const timer of wikiCompileTimers.values()) clearTimeout(timer);
+  wikiCompileTimers.clear();
 }
 
 export function getLatestKnowledgeJob(
@@ -326,10 +363,14 @@ function autoFillNoteMetadata(
  * neue Seiten entstehen weiterhin explizit über "KI-Seite erzeugen" bzw.
  * "Alle KI-Seiten aktualisieren".
  */
-async function enqueueAffectedWikiPages(userId: string, distillate: KnowledgeDistillate): Promise<void> {
+async function enqueueAffectedWikiPages(
+  userId: string,
+  distillate: KnowledgeDistillate,
+  options: { includeMissing?: boolean } = {}
+): Promise<void> {
   const pages = readWikiPages(userId);
   const pageEntries = Object.entries(pages);
-  if (pageEntries.length === 0) return;
+  if (pageEntries.length === 0 && !options.includeMissing) return;
   const entities = listEffectiveEntityViews(userId);
   const mentionedIds = new Set<string>();
   for (const unit of distillate.units) {
@@ -353,6 +394,22 @@ async function enqueueAffectedWikiPages(userId: string, distillate: KnowledgeDis
     }
   }
   if (mentionedIds.size === 0) return;
+  if (options.includeMissing) {
+    // Wiki-Automatik: auch fehlende KI-Seiten für betroffene, bereits bekannte
+    // Entitäten erzeugen. Nur Entitäten mit belegten Bausteinen erhalten eine
+    // Seite; der Wiki-Job würde sonst ohne Belege fehlschlagen.
+    for (const target of listEntityPageTargets(userId)) {
+      if (!mentionedIds.has(target.entity.id)) continue;
+      if (pages[target.pagePath]) continue;
+      if (collectRelevantWikiUnits(target.entity, [distillate]).length === 0) continue;
+      try {
+        await enqueueWikiPage(userId, target.pagePath);
+      } catch {
+        // Einzelne Seite darf das erfolgreiche Destillat nicht kippen.
+      }
+    }
+    return;
+  }
   for (const [pagePath, page] of pageEntries) {
     if (!mentionedIds.has(page.entity.id)) continue;
     try {
@@ -463,15 +520,29 @@ async function runDistillateJob(
   } catch {
     // Erneute Enumeration fehlgeschlagen – nächster Sync/Scheduler holt es nach.
   }
-  // Automatikmodus: vorhandene KI-Seiten betroffener Entitäten direkt
-  // aktualisieren, damit "automatisch alles" nicht auf einen manuellen Klick
-  // zur Wiki-Aktualisierung wartet.
+  // Wiki-Automatik: betroffene KI-Seiten (auch fehlende) erzeugen/aktualisieren
+  // und das deterministische Wiki gebündelt nachziehen.
   try {
-    if (getKnowledgeSettings(userId).autoEvaluateMitschnitte) {
-      await enqueueAffectedWikiPages(userId, distillate);
+    const autoMaintainWiki = getKnowledgeSettings(userId).autoMaintainWiki;
+    if (autoMaintainWiki) {
+      await enqueueAffectedWikiPages(userId, distillate, { includeMissing: true });
+      scheduleWikiCompile(userId);
     }
   } catch {
     // Seiten bleiben als veraltet sichtbar; manuelles Aktualisieren funktioniert.
+  }
+  // To-do-Vorschläge entstehen bei jeder Auswertung (automatisch oder manuell)
+  // für alle Quellentypen. Ohne Action-Items werden offene Vorschläge der
+  // Quelle entfernt, damit keine veralteten Vorschläge stehen bleiben.
+  try {
+    const hasActionItems = distillate.units.some((unit) => unit.type === "action_item");
+    if (hasActionItems) {
+      await enqueueTaskSuggestions(userId, sourceKey);
+    } else {
+      clearPendingTaskSuggestionsForSource(userId, sourceKey);
+    }
+  } catch {
+    // Der Vorschlags-Job wird vom periodischen Abgleich nachgeholt.
   }
   return null;
 }
@@ -637,6 +708,8 @@ async function processClaimedJob(job: KnowledgeJobRow): Promise<void> {
       followUp = await runDistillateJob(claimed.userId, claimed.targetKey);
     } else if (claimed.kind === "wiki") {
       await runWikiJob(claimed.userId, claimed.targetKey);
+    } else if (claimed.kind === "task_suggestions") {
+      await runTaskSuggestionsJob(claimed.userId, claimed.targetKey);
     } else {
       throw new KnowledgeJobError("Unbekannter Job-Typ.", "KNOWLEDGE_JOB_INVALID");
     }
@@ -696,6 +769,11 @@ export function startKnowledgeScheduler(options?: { intervalMs?: number }): void
     void runKnowledgeJobsTick().catch(() => {});
   }, interval);
   schedulerTimer.unref?.();
+  if (autoSweepTimer) clearInterval(autoSweepTimer);
+  autoSweepTimer = setInterval(() => {
+    void runAutoProcessSweep().catch(() => {});
+  }, 20_000);
+  autoSweepTimer.unref?.();
   void runKnowledgeJobsTick().catch(() => {});
 }
 
@@ -704,42 +782,160 @@ export function stopKnowledgeScheduler(): void {
     clearInterval(schedulerTimer);
     schedulerTimer = null;
   }
+  if (autoSweepTimer) {
+    clearInterval(autoSweepTimer);
+    autoSweepTimer = null;
+  }
+  clearWikiCompileTimers();
 }
 
 /* --------------------------------- Auto-Hooks ------------------------------- */
 
 /**
- * Prüft die Automatik-Einstellung, Mitschnitt-Status, Transkript, Anbieter und
- * Schlüssel und reiht – nur dann – ein Destillat für die Notiz ein. Wirft nie;
- * ein bereits frisches Destillat wird nicht erneut eingereiht.
+ * Prüft die Automatik-Einstellung, Anbieter und Schlüssel und reiht – nur dann
+ * – ein Destillat (oder bei frischem Destillat fehlende To-do-Vorschläge) für
+ * eine Quelle ein. Wirft nie. Gilt für alle Quellentypen.
  */
-export async function maybeAutoEvaluateNote(
+export async function maybeAutoProcessSource(
   userId: string,
-  noteId: string
+  sourceKey: string
 ): Promise<{ queued: boolean; alreadyQueued?: boolean }> {
   try {
     const settings = getKnowledgeSettings(userId);
     if (!settings.autoEvaluateMitschnitte) return { queued: false };
-    const note = getDb()
-      .select({ id: notes.id, kind: notes.kind, isMitschnitt: notes.isMitschnitt })
-      .from(notes)
-      .where(and(eq(notes.id, noteId), eq(notes.userId, userId)))
-      .get();
-    if (!note || note.kind !== "audio" || !note.isMitschnitt) return { queued: false };
-    if (isLegacyMigrated(userId, "note", noteId)) return { queued: false };
+    if (!settings.aiProvider || !settings.hasAiKey) return { queued: false };
     const includeLocalOnly = getEntityAiSettings(userId).includeLocalOnly;
     const collection = collectKnowledgeSources(userId, includeLocalOnly);
-    const source = collection.sources.find((candidate) => candidate.key === `note:${noteId}`);
-    // Kein (kanonisches) Transkript oder lokal-only und nicht freigegeben.
+    const source = collection.sources.find((candidate) => candidate.key === sourceKey);
+    // Kein auswertbarer Inhalt, kein Transkript oder lokal-only und nicht freigegeben.
     if (!source) return { queued: false };
-    if (!settings.aiProvider || !settings.hasAiKey) return { queued: false };
     const distillate = readDistillates(userId)[source.key];
-    if (distillate && distillate.inputSha256 === source.canonicalHash) return { queued: false };
+    if (distillate && distillate.inputSha256 === source.canonicalHash) {
+      // Frisches Destillat: To-do-Vorschläge werden vom periodischen Abgleich
+      // nachgezogen (auch Altbestand), nicht bei jedem Speichern erneut.
+      return { queued: false };
+    }
     const result = await enqueueDistillate(userId, source.key);
     return { queued: true, alreadyQueued: result.alreadyQueued };
   } catch {
     return { queued: false };
   }
+}
+
+/**
+ * Bisheriger Hook für Notizen (inkl. Audio/Mitschnitt): prüft jetzt alle
+ * Notizen – die Automatik gilt nicht mehr nur für Mitschnitte.
+ */
+export async function maybeAutoEvaluateNote(
+  userId: string,
+  noteId: string
+): Promise<{ queued: boolean; alreadyQueued?: boolean }> {
+  return maybeAutoProcessSource(userId, `note:${noteId}`);
+}
+
+export interface AutoProcessSweepResult {
+  users: number;
+  queuedDistillates: number;
+  queuedSuggestions: number;
+  queuedWikiPages: number;
+}
+
+/**
+ * Periodischer Abgleich für die Vollautomatik (Schalter 1):
+ * - Quellen ohne frisches Destillat werden ausgewertet (Altbestand + Vault-Dateien),
+ * - frische Destillate mit Action-Items erhalten fehlende To-do-Vorschläge,
+ * - bei aktiver Wiki-Automatik werden fehlende KI-Wiki-Seiten betroffener
+ *   Entitäten erzeugt (Entitäts-KI läuft über ihren Scheduler mit).
+ */
+export async function runAutoProcessSweep(options: { userId?: string } = {}): Promise<AutoProcessSweepResult> {
+  const result: AutoProcessSweepResult = {
+    users: 0,
+    queuedDistillates: 0,
+    queuedSuggestions: 0,
+    queuedWikiPages: 0,
+  };
+  let userIds: string[] = [];
+  try {
+    userIds = getDb()
+      .select({ userId: userKnowledgeSettings.userId })
+      .from(userKnowledgeSettings)
+      .where(
+        or(
+          eq(userKnowledgeSettings.autoEvaluateMitschnitte, 1),
+          eq(userKnowledgeSettings.autoMaintainWiki, 1)
+        )
+      )
+      .all()
+      .map((row) => row.userId);
+  } catch {
+    return result;
+  }
+  if (options.userId) userIds = userIds.filter((id) => id === options.userId);
+  for (const userId of userIds) {
+    try {
+      const beforeDistillates = result.queuedDistillates;
+      const beforeSuggestions = result.queuedSuggestions;
+      const settings = getKnowledgeSettings(userId);
+      if (!settings.autoEvaluateMitschnitte && !settings.autoMaintainWiki) continue;
+      // Pause ohne Anbieter/Schlüssel: UI zeigt Hinweis; der nächste Abgleich
+      // läuft automatisch wieder an, sobald Schlüssel/Anbieter da sind.
+      if (!settings.aiProvider || !settings.hasAiKey) continue;
+      result.users += 1;
+      const collection = collectKnowledgeSources(userId, settings.includeLocalOnly);
+      const distillates = readDistillates(userId);
+      if (settings.autoEvaluateMitschnitte) {
+        for (const source of collection.sources) {
+          const distillate = distillates[source.key];
+          const actionItems = distillate?.units.filter((unit) => unit.type === "action_item") ?? [];
+          if (!distillate || distillate.inputSha256 !== source.canonicalHash) {
+            try {
+              const queued = await enqueueDistillate(userId, source.key);
+              if (!queued.alreadyQueued) result.queuedDistillates += 1;
+            } catch {
+              // Quelle wurde zwischenzeitlich entfernt – nächster Lauf prüft erneut.
+            }
+            continue;
+          }
+          if (actionItems.length === 0) {
+            clearPendingTaskSuggestionsForSource(userId, source.key);
+            continue;
+          }
+          if (!hasCurrentTaskSuggestions(userId, source.key, distillate)) {
+            try {
+              const queued = await enqueueTaskSuggestions(userId, source.key);
+              if (!queued.alreadyQueued) result.queuedSuggestions += 1;
+            } catch {
+              // Vorschlags-Job wird beim nächsten Abgleich erneut versucht.
+            }
+          }
+        }
+      }
+      if (settings.autoMaintainWiki) {
+        const pages = readWikiPages(userId);
+        const distillateList = Object.values(distillates);
+        for (const target of listEntityPageTargets(userId)) {
+          if (pages[target.pagePath]) continue;
+          if (collectRelevantWikiUnits(target.entity, distillateList).length === 0) continue;
+          try {
+            const queued = await enqueueWikiPage(userId, target.pagePath);
+            if (!queued.alreadyQueued) result.queuedWikiPages += 1;
+          } catch {
+            // Einzelne Seite wird beim nächsten Abgleich nachgeholt.
+          }
+        }
+        if (
+          result.queuedDistillates > beforeDistillates ||
+          result.queuedSuggestions > beforeSuggestions ||
+          result.queuedWikiPages > 0
+        ) {
+          scheduleWikiCompile(userId);
+        }
+      }
+    } catch {
+      // Ein Nutzer mit Fehlern darf den Abgleich anderer Nutzer nicht stoppen.
+    }
+  }
+  return result;
 }
 
 /**

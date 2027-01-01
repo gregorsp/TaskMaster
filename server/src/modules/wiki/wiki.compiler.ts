@@ -20,13 +20,15 @@ import {
   sha256Hex,
 } from "../vault/vault.markdown.js";
 import { assertDerivedPath, isValidIsoDate } from "../vault/vault.paths.js";
-import { VaultError, type VaultKind } from "../vault/vault.types.js";
+import { VAULT_KINDS, VaultError, type VaultKind } from "../vault/vault.types.js";
+import { listNonVaultKnowledgeSources } from "../knowledge/knowledge.sources.js";
+import type { KnowledgeSource } from "../knowledge/knowledge.types.js";
 import {
   entityIgnoredLabels,
   entityRegistryFingerprint,
   readEntityRegistry,
 } from "../entities/entity.registry.js";
-import { getEntityAiSettings } from "../entities/entity.settings.js";
+import { getEntityAiSettings, isEntityAiEffectivelyEnabled } from "../entities/entity.settings.js";
 import {
   ENTITY_TYPES,
   ENTITY_TYPE_FOLDERS,
@@ -262,8 +264,32 @@ function deriveSourceDate(entry: ReturnType<typeof listRawMarkdown>[number]): st
   return isoDateOf(entry.summary.date) ?? isoDateOf(entry.summary.createdAt) ?? isoDateOf(entry.summary.updatedAt);
 }
 
+const VAULT_KIND_SET = new Set<string>(VAULT_KINDS);
+
+function asVaultKind(kind: string): VaultKind {
+  return VAULT_KIND_SET.has(kind) ? (kind as VaultKind) : "note";
+}
+
+/**
+ * DB-Quellen (Notiz, Audio-Notiz mit kanonischem Transkript, Tagebuch,
+ * Meditation) als Compiler-Quelle. Vault-Quellen bleiben bewusst bei
+ * `listRawMarkdown` und ihren bestehenden `raw/...`-Pfaden, damit Fingerprints
+ * und Konfliktkarten kompatibel bleiben.
+ */
+function compilerSourceFromKnowledgeSource(source: KnowledgeSource): CompilerSource {
+  return {
+    path: source.key,
+    kind: asVaultKind(source.kind),
+    title: source.title,
+    date: source.date,
+    body: source.text,
+    frontmatter: {},
+    sha256: source.canonicalHash,
+  };
+}
+
 function loadCompilerSources(userId: string): CompilerSource[] {
-  return listRawMarkdown(userId)
+  const rawSources: CompilerSource[] = listRawMarkdown(userId)
     .filter((entry) => !EXCLUDED_SOURCE_KINDS.has(entry.summary.kind))
     .map((entry) => ({
       path: entry.summary.rawPath,
@@ -273,7 +299,11 @@ function loadCompilerSources(userId: string): CompilerSource[] {
       body: entry.body,
       frontmatter: entry.frontmatter,
       sha256: entry.summary.sha256,
-    }))
+    }));
+  return [
+    ...rawSources,
+    ...listNonVaultKnowledgeSources(userId).map(compilerSourceFromKnowledgeSource),
+  ]
     .sort((a, b) => a.path.localeCompare(b.path));
 }
 
@@ -354,6 +384,34 @@ export function listEntityAnalysisSources(
       explicitLabels,
     });
   }
+  for (const source of listNonVaultKnowledgeSources(userId)) {
+    if (!includeLocalOnly && source.localOnly) {
+      excludedLocalOnly += 1;
+      continue;
+    }
+    const labelSource = compilerSourceFromKnowledgeSource(source);
+    const explicitLabels = Object.fromEntries(
+      ENTITY_TYPES.map((type) => [
+        type,
+        uniqueStrings(
+          extractExplicitLabels(labelSource, type)
+            .map((label) => cleanEntityLabel(label) ?? "")
+            .filter(Boolean)
+        ),
+      ])
+    ) as Record<EntityType, string[]>;
+    sources.push({
+      path: labelSource.path,
+      kind: labelSource.kind,
+      title: labelSource.title,
+      date: labelSource.date,
+      body: labelSource.body,
+      frontmatter: labelSource.frontmatter,
+      sha256: labelSource.sha256,
+      explicitLabels,
+    });
+  }
+  sources.sort((a, b) => a.path.localeCompare(b.path));
   return { sources, excludedLocalOnly };
 }
 
@@ -1671,7 +1729,7 @@ async function compileUnlocked(userId: string, options: { now?: Date }): Promise
   const fingerprint = sourceFingerprint(sources);
   const registry = readEntityRegistry(userId);
   const entitySettings = getEntityAiSettings(userId);
-  const entityAiEnabled = entitySettings.enabled;
+  const entityAiEnabled = isEntityAiEffectivelyEnabled(userId);
   const aiEligiblePaths = getAiEligibleSourcePaths(userId, entitySettings.includeLocalOnly);
   const entityFingerprint = effectiveEntityFingerprint(registry, entityAiEnabled, aiEligiblePaths);
   const previous = readState(userId);
@@ -1835,7 +1893,7 @@ export function getWikiStatus(userId: string): WikiStatus {
   const currentFingerprint = sourceFingerprint(sources);
   const registry = readEntityRegistry(userId);
   const entitySettings = getEntityAiSettings(userId);
-  const entityAiEnabled = entitySettings.enabled;
+  const entityAiEnabled = isEntityAiEffectivelyEnabled(userId);
   const aiEligiblePaths = getAiEligibleSourcePaths(userId, entitySettings.includeLocalOnly);
   const currentEntityFingerprint = effectiveEntityFingerprint(registry, entityAiEnabled, aiEligiblePaths);
   const state = readState(userId);
@@ -1872,7 +1930,7 @@ export function listEffectiveEntityViews(userId: string): EffectiveEntityView[] 
   const sources = loadCompilerSources(userId);
   const registry = readEntityRegistry(userId);
   const settings = getEntityAiSettings(userId);
-  const enabled = settings.enabled;
+  const enabled = isEntityAiEffectivelyEnabled(userId);
   const aiEligiblePaths = getAiEligibleSourcePaths(userId, settings.includeLocalOnly);
   const { byType } = collectEffectiveEntities(sources, registry, enabled, aiEligiblePaths);
   const result: EffectiveEntityView[] = [];

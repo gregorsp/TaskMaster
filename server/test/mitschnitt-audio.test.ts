@@ -528,10 +528,11 @@ describe("Segmente: Sprecher und kanonische Fassungen", () => {
     expect(dayRecordings[0].segments[0]).toMatchObject({ text: "Tagebuch-Satz.", speaker: "SPEAKER_00" });
   });
 
-  it("stößt die automatische Auswertung beim Markieren und bei Segment-Speichern an", async () => {
+  it("stößt die automatische Auswertung bei jeder Notiz (nicht nur Mitschnitt) und bei Segment-Speichern an", async () => {
     enableAutoEvaluate(ownerId);
 
-    // Noch nicht markierte Notiz: Segment-Speichern legt nur die kanonische Fassung an.
+    // Auch eine noch nicht markierte Notiz wird ausgewertet: die Automatik gilt
+    // seit Phase 10 für alle Notizen, nicht mehr nur für Mitschnitte.
     const note = (await createNoteViaApi(ownerToken, { kind: "audio", title: "Späterer Mitschnitt" })).json();
     const recordingId = await seedRecordingViaApi(ownerToken, note.id, 4000);
     const saved = await putSegmentsViaApi(ownerToken, recordingId, [
@@ -539,12 +540,14 @@ describe("Segmente: Sprecher und kanonische Fassungen", () => {
     ]);
     expect(saved.statusCode).toBe(200);
     expect(canonicalVersions(note.id)).toHaveLength(1);
-    expect(knowledgeJobRows(note.id)).toHaveLength(0);
+    let jobs = knowledgeJobRows(note.id);
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]).toMatchObject({ kind: "distillate", status: "pending", targetKey: `note:${note.id}` });
 
-    // Markieren reiht die automatische Auswertung ein.
+    // Markieren erzeugt keinen Doppel-Job (derselbe Zielschlüssel ist bereits eingereiht).
     const marked = await patchNoteViaApi(ownerToken, note.id, { isMitschnitt: true });
     expect(marked.statusCode).toBe(200);
-    let jobs = knowledgeJobRows(note.id);
+    jobs = knowledgeJobRows(note.id);
     expect(jobs).toHaveLength(1);
     expect(jobs[0]).toMatchObject({ kind: "distillate", status: "pending", targetKey: `note:${note.id}` });
 

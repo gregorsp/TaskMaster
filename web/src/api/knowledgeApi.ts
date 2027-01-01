@@ -30,10 +30,94 @@ export interface DistilledUnit {
 
 export interface KnowledgeSettings {
   autoEvaluateMitschnitte: boolean;
+  autoMaintainWiki: boolean;
   includeLocalOnly: boolean;
   aiProvider: AiProvider | null;
   hasAiKey: boolean;
 }
+
+/* ------------------------------ To-do-Vorschläge --------------------------- */
+
+export type TaskSuggestionAction = "create_task" | "update_task" | "comment_task" | "no_action";
+export type TaskSuggestionStatus = "pending" | "accepted" | "rejected" | "conflict" | "info";
+export type TaskSuggestionInfoReason = "already_done" | "already_exists" | "no_action";
+
+export interface TaskSuggestionPayload {
+  title?: string;
+  description?: string;
+  dueDate?: string | null;
+  isImportant?: boolean;
+  plannedDate?: string | null;
+  status?: "next" | "waiting" | "someday" | null;
+  categoryIds?: string[];
+  contextIds?: string[];
+  pomodoros?: number | null;
+  pomodoroMinutes?: number | null;
+  descriptionAppend?: string;
+  comment?: string;
+}
+
+export interface TaskSuggestion {
+  id: string;
+  sourceKey: string;
+  sourceType: "note" | "journal_entry" | "journal_answer" | "meditation" | "vault";
+  sourceKind: string;
+  sourceTitle: string;
+  sourceDate: string | null;
+  sourcePath: string | null;
+  unitId: string;
+  unitText: string;
+  unitQuote: string;
+  unitOwner: string | null;
+  unitAnchor: KnowledgeAnchor | null;
+  action: TaskSuggestionAction;
+  status: TaskSuggestionStatus;
+  infoReason: TaskSuggestionInfoReason | null;
+  targetTaskId: string | null;
+  targetTaskTitle: string | null;
+  payload: TaskSuggestionPayload;
+  rationale: string | null;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export interface TaskSuggestionFailure {
+  sourceKey: string;
+  sourceTitle: string;
+  sourceDate: string | null;
+  error: string;
+  failedAt: string | null;
+}
+
+export interface TaskSuggestionList {
+  pendingCount: number;
+  infoCount: number;
+  items: TaskSuggestion[];
+  failed: TaskSuggestionFailure[];
+}
+
+export interface TaskSuggestionCount {
+  pending: number;
+  info: number;
+}
+
+export interface AcceptTaskSuggestionCreate {
+  fields: Record<string, unknown>;
+}
+
+export interface AcceptTaskSuggestionUpdate {
+  descriptionAppend?: string;
+  dueAt?: string | null;
+}
+
+export interface AcceptTaskSuggestionComment {
+  comment: string;
+}
+
+export type AcceptTaskSuggestionInput =
+  | AcceptTaskSuggestionCreate
+  | AcceptTaskSuggestionUpdate
+  | AcceptTaskSuggestionComment;
 
 export interface KnowledgeStatus {
   sourcesTotal: number;
@@ -80,6 +164,11 @@ export interface MitschnittEvaluation {
     decisions: DistilledUnit[];
     openQuestions: DistilledUnit[];
     actionItems: DistilledUnit[];
+  };
+  taskSuggestions: {
+    pending: number;
+    info: number;
+    byUnit: Record<string, { action: TaskSuggestionAction; status: TaskSuggestionStatus }>;
   };
 }
 
@@ -222,9 +311,40 @@ export async function getKnowledgeSettings(): Promise<KnowledgeSettings> {
 
 export async function updateKnowledgeSettings(patch: {
   autoEvaluateMitschnitte?: boolean;
+  autoMaintainWiki?: boolean;
   includeLocalOnly?: boolean;
 }): Promise<KnowledgeSettings> {
   const { data } = await client.put<KnowledgeSettings>("/knowledge/settings", patch);
+  return data;
+}
+
+export async function listTaskSuggestions(): Promise<TaskSuggestionList> {
+  const { data } = await client.get<TaskSuggestionList>("/knowledge/task-suggestions");
+  return data;
+}
+
+export async function getTaskSuggestionCount(sourceKey?: string): Promise<TaskSuggestionCount> {
+  const { data } = await client.get<TaskSuggestionCount>("/knowledge/task-suggestions/count", {
+    params: sourceKey ? { sourceKey } : {},
+  });
+  return data;
+}
+
+export async function acceptTaskSuggestion(
+  id: string,
+  input: AcceptTaskSuggestionInput
+): Promise<{ suggestion: TaskSuggestion; task?: { id: string; title: string } }> {
+  const { data } = await client.post(`/knowledge/task-suggestions/${encodeURIComponent(id)}/accept`, input);
+  return data;
+}
+
+export async function rejectTaskSuggestion(id: string): Promise<{ suggestion: TaskSuggestion }> {
+  const { data } = await client.post(`/knowledge/task-suggestions/${encodeURIComponent(id)}/reject`, {});
+  return data;
+}
+
+export async function retryFailedTaskSuggestions(sourceKey?: string): Promise<{ queued: number }> {
+  const { data } = await client.post("/knowledge/task-suggestions/retry", sourceKey ? { sourceKey } : {});
   return data;
 }
 

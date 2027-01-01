@@ -8,6 +8,7 @@ import {
   createQuestion,
   deleteAnswer,
   deleteEntry,
+  findAnswerRecord,
   getDay,
   getQuestionHistory,
   listQuestions,
@@ -15,6 +16,8 @@ import {
   updateEntry,
   updateQuestion,
 } from "./journal.service.js";
+import { maybeAutoProcessSource } from "../knowledge/knowledge.jobs.js";
+import { cleanupKnowledgeForDeletedSource } from "../knowledge/knowledge.cleanup.js";
 
 const questionCreateSchema = z.object({ text: z.string().trim().min(1).max(300) });
 
@@ -90,7 +93,9 @@ export async function journalRoutes(app: FastifyInstance) {
     const user = request.user as { id: string };
     const input = entryCreateSchema.parse(request.body ?? {});
     const date = assertIsoDate(input.date);
-    return reply.status(201).send(createEntry(user.id, date, input.text));
+    const entry = createEntry(user.id, date, input.text);
+    if (input.text.trim()) void maybeAutoProcessSource(user.id, `journal_entry:${entry.id}`);
+    return reply.status(201).send(entry);
   });
 
   app.patch("/entries/:id", async (request, reply) => {
@@ -101,6 +106,7 @@ export async function journalRoutes(app: FastifyInstance) {
     if (!entry) {
       return reply.status(404).send({ error: { code: "NOT_FOUND", message: "Eintrag nicht gefunden" } });
     }
+    void maybeAutoProcessSource(user.id, `journal_entry:${id}`);
     return entry;
   });
 
@@ -110,6 +116,11 @@ export async function journalRoutes(app: FastifyInstance) {
     if (!deleteEntry(user.id, id)) {
       return reply.status(404).send({ error: { code: "NOT_FOUND", message: "Eintrag nicht gefunden" } });
     }
+    try {
+      await cleanupKnowledgeForDeletedSource(user.id, `journal_entry:${id}`);
+    } catch {
+      // Wissens-Cleanup darf das Löschen nicht verhindern.
+    }
     return { ok: true };
   });
 
@@ -117,15 +128,25 @@ export async function journalRoutes(app: FastifyInstance) {
     const user = request.user as { id: string };
     const input = answerSchema.parse(request.body ?? {});
     const date = assertIsoDate(input.date);
-    return { answer: setAnswer(user.id, input.questionId, date, input.text) };
+    const answer = setAnswer(user.id, input.questionId, date, input.text);
+    if (answer?.text?.trim()) void maybeAutoProcessSource(user.id, `journal_answer:${answer.id}`);
+    return { answer };
   });
 
   app.delete("/answers", async (request, reply) => {
     const user = request.user as { id: string };
     const query = request.query as { questionId?: string; date?: string } | undefined;
     const date = assertIsoDate(String(query?.date ?? ""));
+    const existing = findAnswerRecord(user.id, String(query?.questionId ?? ""), date);
     if (!deleteAnswer(user.id, String(query?.questionId ?? ""), date)) {
       return reply.status(404).send({ error: { code: "NOT_FOUND", message: "Antwort nicht gefunden" } });
+    }
+    if (existing) {
+      try {
+        await cleanupKnowledgeForDeletedSource(user.id, `journal_answer:${existing.id}`);
+      } catch {
+        // Wissens-Cleanup darf das Löschen nicht verhindern.
+      }
     }
     return { ok: true };
   });

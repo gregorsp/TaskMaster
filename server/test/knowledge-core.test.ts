@@ -619,6 +619,7 @@ describe("Wissens-KI – Einstellungen, Quellen und Lokal-only", () => {
     expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
     expect(res.body).toEqual({
       autoEvaluateMitschnitte: false,
+      autoMaintainWiki: false,
       includeLocalOnly: false,
       aiProvider: "gwdg",
       hasAiKey: true,
@@ -956,7 +957,9 @@ describe("Wissens-KI – Destillat, Anker, Dossier und Auto-Fill", () => {
     expect(res.statusCode).toBe(200);
     await createCanonicalTranscriptVersion(ownerId, mitschnitt.noteId, "transcription");
     result = await maybeAutoEvaluateNote(ownerId, mitschnitt.noteId);
-    expect(result).toMatchObject({ queued: true, alreadyQueued: false });
+    // Der Settings-PATCH stößt den Bestandsabgleich sofort an; je nach
+    // Zeitpunkt kann der Job daher bereits eingereiht sein.
+    expect(result.queued).toBe(true);
     result = await maybeAutoEvaluateNote(ownerId, mitschnitt.noteId);
     expect(result).toMatchObject({ queued: true, alreadyQueued: true });
     await drainKnowledgeJobs(ownerId);
@@ -1349,6 +1352,19 @@ describe("Wissens-KI – KI-Wiki, Korrekturen und Staleness", () => {
     expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
     expect(res.body.generation.status).toBe("ready");
     expect(res.body.page.stale).toBe(false);
+  });
+
+  it("Wiki-Automatik erzeugt fehlende KI-Seiten betroffener Entitäten automatisch", async () => {
+    await api("PUT", "/api/knowledge/settings", { autoMaintainWiki: true });
+    rawNoteSeed(ownerId);
+    createMitschnittNote(ownerId);
+    await api("POST", "/api/knowledge/sync", {});
+    await drainKnowledgeJobs(ownerId);
+
+    const res = await api("GET", `/api/knowledge/wiki/page?path=${encodeURIComponent("wiki/people/anna.md")}`);
+    expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.generation.status).toBe("ready");
+    expect(res.body.page).not.toBeNull();
   });
 });
 

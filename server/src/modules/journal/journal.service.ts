@@ -296,6 +296,21 @@ export function deleteAnswer(userId: string, questionId: string, date: string): 
   return true;
 }
 
+/** Findet eine Tagebuchantwort (für Cleanup-Hooks, ohne sie zu löschen). */
+export function findAnswerRecord(userId: string, questionId: string, date: string) {
+  return getDb()
+    .select()
+    .from(journalAnswers)
+    .where(
+      and(
+        eq(journalAnswers.userId, userId),
+        eq(journalAnswers.questionId, questionId),
+        eq(journalAnswers.answerDate, date)
+      )
+    )
+    .get();
+}
+
 export function getQuestionHistory(userId: string, questionId: string) {
   const db = getDb();
   const question = db

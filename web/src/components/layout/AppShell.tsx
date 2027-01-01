@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Outlet, useNavigate, useLocation } from "react-router-dom";
 import {
   AppBar,
@@ -25,6 +25,8 @@ import {
   DialogActions,
   Button,
   Tooltip,
+  Snackbar,
+  Alert,
 } from "@mui/material";
 import {
   Menu as MenuIcon,
@@ -57,6 +59,7 @@ import { TranscriptionIndicator } from "../transcription/TranscriptionIndicator"
 import { startTranscriptionRunner, stopTranscriptionRunner } from "../../asr/runner";
 import { QuickCapture } from "../tasks/QuickCapture";
 import { PomodoroWidget } from "../../pomodoro/PomodoroWidget";
+import { getTaskSuggestionCount } from "../../api/knowledgeApi";
 
 const DRAWER_WIDTH = 240;
 
@@ -88,11 +91,59 @@ export function AppShell() {
   const { mode, toggle: toggleTheme } = useThemeMode();
   const [captureOpen, setCaptureOpen] = useState(false);
   const [capturedCount, setCapturedCount] = useState(0);
+  const [suggestionToast, setSuggestionToast] = useState<{ count: number } | null>(null);
+  const lastSuggestionCountRef = useRef<number | null>(null);
 
   useEffect(() => {
     startTranscriptionRunner();
     return () => stopTranscriptionRunner();
   }, []);
+
+  // Globaler Hinweis: Die erste erfolgreiche Abfrage setzt die Baseline (kein Toast).
+  // Erst ein Anstieg der offenen Aufgaben-Vorschläge zeigt einmalig den Toast.
+  useEffect(() => {
+    if (!user) {
+      lastSuggestionCountRef.current = null;
+      setSuggestionToast(null);
+      return;
+    }
+    let cancelled = false;
+    let inFlight = false;
+    lastSuggestionCountRef.current = null;
+    const poll = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const count = await getTaskSuggestionCount();
+        if (cancelled) return;
+        const next = count.pending;
+        const previous = lastSuggestionCountRef.current;
+        lastSuggestionCountRef.current = next;
+        if (previous !== null && next > previous) {
+          setSuggestionToast({ count: next - previous });
+        }
+      } catch {
+        // Stiller Poll: Der nächste Durchlauf versucht es erneut.
+      } finally {
+        inFlight = false;
+      }
+    };
+    void poll();
+    const interval = window.setInterval(() => void poll(), 15_000);
+    const refresh = () => {
+      if (document.visibilityState === "visible") void poll();
+    };
+    window.addEventListener("focus", refresh);
+    window.addEventListener("online", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("online", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [user?.id]);
 
   const navItems: NavItem[] = [
     { path: "/", label: "Aufgaben", icon: <DashboardIcon /> },
@@ -298,6 +349,40 @@ export function AppShell() {
           <Button onClick={() => setCaptureOpen(false)}>Fertig</Button>
         </DialogActions>
       </Dialog>
+
+      <Snackbar
+        open={suggestionToast !== null}
+        autoHideDuration={8000}
+        onClose={() => setSuggestionToast(null)}
+        anchorOrigin={{ vertical: "bottom", horizontal: "center" }}
+      >
+        <Alert
+          severity="info"
+          variant="filled"
+          onClose={() => setSuggestionToast(null)}
+          action={
+            <Button
+              color="inherit"
+              size="small"
+              onClick={() => {
+                setSuggestionToast(null);
+                navigate("/task-suggestions");
+              }}
+            >
+              Ansehen
+            </Button>
+          }
+          sx={{ width: "100%" }}
+        >
+          {suggestionToast
+            ? `${suggestionToast.count} ${
+                suggestionToast.count === 1
+                  ? "neuer Aufgaben-Vorschlag"
+                  : "neue Aufgaben-Vorschläge"
+              }`
+            : ""}
+        </Alert>
+      </Snackbar>
     </Box>
   );
 }

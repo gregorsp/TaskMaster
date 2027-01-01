@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link as RouterLink } from "react-router-dom";
 import {
   Accordion,
@@ -15,9 +15,7 @@ import {
   Typography,
 } from "@mui/material";
 import {
-  AddTask as AddTaskIcon,
   AutoAwesome as AutoAwesomeIcon,
-  CheckCircleOutline as CheckCircleOutlineIcon,
   ExpandMore as ExpandMoreIcon,
   Refresh as RefreshIcon,
   Source as SourceIcon,
@@ -28,13 +26,14 @@ import {
   type DistilledUnit,
   type MitschnittEvaluationStatus,
   type MitschnittView,
+  type TaskSuggestionAction,
+  type TaskSuggestionStatus,
 } from "../../api/knowledgeApi";
 import { getApiErrorMessage } from "../../api/apiError";
 import { useTranscriptionRefresh } from "../../asr/useTranscriptionRefresh";
 import { useNotify } from "../../context/NotifyContext";
 import { formatDateTime, formatDay } from "../../utils/format";
 import { KnowledgeSourceDialog } from "./KnowledgeSourceDialog";
-import { MitschnittTaskDialog } from "./MitschnittTaskDialog";
 import { MitschnittUnitEditor } from "./MitschnittUnitEditor";
 import { formatAnchorLabel } from "./mitschnittUtils";
 
@@ -75,9 +74,46 @@ const STATUS_COLOR: Record<
   failed: "error",
 };
 
+const SUGGESTION_ACTION_LABELS: Record<TaskSuggestionAction, string> = {
+  create_task: "neu anlegen",
+  update_task: "ergänzen",
+  comment_task: "kommentieren",
+  no_action: "keine Aktion",
+};
+
+type SuggestionChipColor = "default" | "warning" | "info" | "success" | "error";
+
+/**
+ * Status eines To-do-Vorschlags aus dem automatischen Aufgaben-Abgleich als
+ * Chip: offen (mit Aktionsart), bereits erledigt/vorhanden, übernommen,
+ * verworfen oder Konflikt.
+ */
+function suggestionChipMeta(suggestion: {
+  action: TaskSuggestionAction;
+  status: TaskSuggestionStatus;
+}): { label: string; color: SuggestionChipColor } {
+  if (suggestion.status === "pending") {
+    return {
+      label: `Vorschlag: ${SUGGESTION_ACTION_LABELS[suggestion.action] ?? "prüfen"}`,
+      color: "warning",
+    };
+  }
+  switch (suggestion.status) {
+    case "info":
+      return { label: "Bereits erledigt/vorhanden", color: "info" };
+    case "accepted":
+      return { label: "Übernommen", color: "success" };
+    case "rejected":
+      return { label: "Verworfen", color: "default" };
+    case "conflict":
+      return { label: "Konflikt", color: "error" };
+    default:
+      return { label: String(suggestion.status), color: "default" };
+  }
+}
+
 interface Props {
   noteId: string;
-  noteTitle?: string;
   /** True, solange eine Transkription für die Notiz wartet oder läuft. */
   transcriptionActive?: boolean;
   /** Erhöht sich z. B. nach Segmentbearbeitung, damit der Status neu geladen wird. */
@@ -88,8 +124,9 @@ interface Props {
 
 /**
  * KI-Auswertung eines Mitschnitts: Status/Start, Dossier mit To-do-Vorschlägen
- * (Aufgaben nur nach Bestätigung), sichtbares und korrigierbares Destillat sowie
- * Quelltext-Dialog mit Zitat-Hervorhebung.
+ * (Status je Einheit aus dem Aufgaben-Abgleich, Übernahme nur auf der
+ * Vorschlagsseite nach Bestätigung), sichtbares und korrigierbares Destillat
+ * sowie Quelltext-Dialog mit Zitat-Hervorhebung.
  *
  * Pollt alle ~2 s, solange ausgewertet wird oder eine Transkription läuft, und
  * aktualisiert zusätzlich bei Transkriptionsereignissen. Es gibt keinen
@@ -97,7 +134,6 @@ interface Props {
  */
 export function MitschnittPanel({
   noteId,
-  noteTitle,
   transcriptionActive = false,
   refreshSignal = 0,
   onNoteChanged,
@@ -112,8 +148,6 @@ export function MitschnittPanel({
   const [evaluating, setEvaluating] = useState(false);
   const [gracePolls, setGracePolls] = useState(0);
   const [sourceDialog, setSourceDialog] = useState<{ quote: string | null } | null>(null);
-  const [taskUnit, setTaskUnit] = useState<DistilledUnit | null>(null);
-  const [createdTasks, setCreatedTasks] = useState<Record<string, boolean>>({});
 
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
@@ -200,8 +234,6 @@ export function MitschnittPanel({
     setPollError(null);
     setActionError(null);
     setGracePolls(0);
-    setCreatedTasks({});
-    setTaskUnit(null);
     setSourceDialog(null);
     void load("initial");
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -285,10 +317,6 @@ export function MitschnittPanel({
     setPollError(null);
   };
 
-  const handleTaskCreated = (unitId: string) => {
-    setCreatedTasks((current) => ({ ...current, [unitId]: true }));
-  };
-
   const dossier = evaluation?.dossier ?? {
     facts: [] as DistilledUnit[],
     decisions: [] as DistilledUnit[],
@@ -299,6 +327,7 @@ export function MitschnittPanel({
     evaluation && Array.isArray(evaluation.units) ? evaluation.units : [];
   const hasResult = status === "done" || status === "stale";
   const autoEvaluate = evaluation?.autoEvaluate ?? false;
+  const taskSuggestionPending = evaluation?.taskSuggestions?.pending ?? 0;
   const rawBlockReason = evaluation?.blockReason?.trim() || null;
   const blockReason = rawBlockReason
     ? BLOCK_REASON_MESSAGES[rawBlockReason] ?? rawBlockReason
@@ -321,14 +350,26 @@ export function MitschnittPanel({
     const owner = unit.owner?.trim() ?? "";
     const dueDate = unit.dueDate?.trim() ?? "";
     const isTodo = unit.type === "action_item";
+    const suggestion = isTodo
+      ? evaluation?.taskSuggestions?.byUnit?.[unit.id] ?? null
+      : null;
+    const suggestionChip = suggestion ? suggestionChipMeta(suggestion) : null;
     return (
       <Paper key={unit.id} variant="outlined" sx={{ p: 1.25 }}>
         <Stack spacing={0.75}>
           <Typography variant="body2" sx={{ lineHeight: 1.65, whiteSpace: "pre-wrap" }}>
             {unit.text}
           </Typography>
-          {(owner || dueDate || anchorLabel || unit.userEdited) && (
+          {(owner || dueDate || anchorLabel || unit.userEdited || suggestionChip) && (
             <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
+              {suggestionChip && (
+                <Chip
+                  size="small"
+                  variant="outlined"
+                  color={suggestionChip.color}
+                  label={suggestionChip.label}
+                />
+              )}
               {owner && (
                 <Chip size="small" variant="outlined" label={`Verantwortlich: ${owner}`} />
               )}
@@ -371,27 +412,6 @@ export function MitschnittPanel({
               </Button>
             </Box>
           )}
-          {isTodo && (
-            <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
-              {createdTasks[unit.id] ? (
-                <Chip
-                  size="small"
-                  color="success"
-                  icon={<CheckCircleOutlineIcon />}
-                  label="Aufgabe angelegt"
-                />
-              ) : (
-                <Button
-                  size="small"
-                  variant="outlined"
-                  startIcon={<AddTaskIcon />}
-                  onClick={() => setTaskUnit(unit)}
-                >
-                  Als Aufgabe anlegen
-                </Button>
-              )}
-            </Stack>
-          )}
         </Stack>
       </Paper>
     );
@@ -400,12 +420,34 @@ export function MitschnittPanel({
   const renderDossierSection = (
     title: string,
     items: DistilledUnit[],
-    emptyText: string
+    emptyText: string,
+    options?: { action?: ReactNode; hint?: string }
   ) => (
     <Box>
-      <Typography variant="subtitle2" fontWeight={600} sx={{ mb: 1 }}>
-        {title}
-      </Typography>
+      <Stack
+        direction={{ xs: "column", sm: "row" }}
+        spacing={0.75}
+        alignItems={{ xs: "flex-start", sm: "center" }}
+        justifyContent="space-between"
+        flexWrap="wrap"
+        useFlexGap
+        sx={{ mb: options?.hint ? 0.5 : 1 }}
+      >
+        <Typography variant="subtitle2" fontWeight={600}>
+          {title}
+        </Typography>
+        {options?.action}
+      </Stack>
+      {options?.hint && (
+        <Typography
+          variant="caption"
+          color="text.secondary"
+          display="block"
+          sx={{ mb: 1 }}
+        >
+          {options.hint}
+        </Typography>
+      )}
       {items.length === 0 ? (
         <Typography variant="body2" color="text.secondary">
           {emptyText}
@@ -511,7 +553,7 @@ export function MitschnittPanel({
             </Typography>
             <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 0.25 }}>
               {autoEvaluate
-                ? "Automatische Auswertung ist aktiv: Neue Transkripte dieses Mitschnitts werden automatisch ausgewertet."
+                ? "Automatische Auswertung ist aktiv: Diese Notiz wird bei Änderungen automatisch ausgewertet (To-do-Vorschläge eingeschlossen)."
                 : "Automatische Auswertung ist ausgeschaltet – starte die Auswertung hier manuell."}{" "}
               <Link component={RouterLink} to="/settings#knowledge-settings" underline="hover">
                 Einstellungen
@@ -656,8 +698,8 @@ export function MitschnittPanel({
                     Dossier
                   </Typography>
                   <Typography variant="caption" color="text.secondary">
-                    Aufgaben werden erst nach deiner Bestätigung angelegt; alle Einheiten sind im
-                    Destillat korrigierbar.
+                    Aufgaben entstehen erst nach deiner Bestätigung auf der Vorschlagsseite; alle
+                    Einheiten sind im Destillat korrigierbar.
                   </Typography>
                 </Stack>
                 <Stack
@@ -694,7 +736,29 @@ export function MitschnittPanel({
                   {renderDossierSection(
                     "To-dos",
                     dossier.actionItems,
-                    "Keine To-do-Vorschläge erkannt."
+                    "Keine To-do-Vorschläge erkannt.",
+                    {
+                      action: (
+                        <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
+                          {taskSuggestionPending > 0 && (
+                            <Chip
+                              size="small"
+                              color="warning"
+                              label={`${taskSuggestionPending} offen`}
+                            />
+                          )}
+                          <Button
+                            size="small"
+                            variant="outlined"
+                            component={RouterLink}
+                            to="/task-suggestions"
+                          >
+                            Aufgaben-Vorschläge ansehen
+                          </Button>
+                        </Stack>
+                      ),
+                      hint: "Vorschläge werden auf der Vorschlagsseite geprüft und übernommen; Aufgaben entstehen erst nach deiner Bestätigung.",
+                    }
                   )}
                 </Stack>
               </Box>
@@ -756,13 +820,6 @@ export function MitschnittPanel({
         noteId={noteId}
         quote={sourceDialog?.quote ?? null}
         onClose={() => setSourceDialog(null)}
-      />
-      <MitschnittTaskDialog
-        open={taskUnit !== null}
-        unit={taskUnit}
-        noteTitle={noteTitle}
-        onClose={() => setTaskUnit(null)}
-        onCreated={handleTaskCreated}
       />
     </>
   );

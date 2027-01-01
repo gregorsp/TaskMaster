@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Link as RouterLink } from "react-router-dom";
 import {
   Alert,
   Box,
@@ -16,6 +17,7 @@ import {
   Typography,
 } from "@mui/material";
 import { deleteNote, getNote, updateNote, type NoteDetail } from "../../api/notesApi";
+import { getTaskSuggestionCount } from "../../api/knowledgeApi";
 import { getApiErrorMessage } from "../../api/apiError";
 import { RecordingView } from "../audio/RecordingView";
 import { TranscribeControl } from "./TranscribeControl";
@@ -62,6 +64,7 @@ export function NoteDialog({ noteId, onClose, onChanged }: Props) {
   const [participantsDraft, setParticipantsDraft] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [suggestionCount, setSuggestionCount] = useState<number | null>(null);
   // Erhöht sich nach Segment-/Transkriptionsänderungen, damit die KI-Auswertung
   // ihren Status (z. B. „veraltet“) neu lädt.
   const [knowledgeRefreshSignal, setKnowledgeRefreshSignal] = useState(0);
@@ -145,6 +148,27 @@ export function NoteDialog({ noteId, onClose, onChanged }: Props) {
     setKnowledgeRefreshSignal(0);
     void load(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [noteId]);
+
+  // Link auf offene Aufgaben-Vorschläge zu dieser Notiz (Text und Audio) –
+  // nur beim Öffnen geladen; Fehler werden bewusst nicht als Toast gemeldet.
+  useEffect(() => {
+    if (!noteId) {
+      setSuggestionCount(null);
+      return;
+    }
+    let cancelled = false;
+    setSuggestionCount(null);
+    getTaskSuggestionCount(`note:${noteId}`)
+      .then((result) => {
+        if (!cancelled) setSuggestionCount(result.pending);
+      })
+      .catch(() => {
+        if (!cancelled) setSuggestionCount(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [noteId]);
 
   useTranscriptionRefresh(() => {
@@ -274,6 +298,27 @@ export function NoteDialog({ noteId, onClose, onChanged }: Props) {
       <DialogContent>
         {error && <Typography color="error">{error}</Typography>}
         {!note && !error && <Typography variant="body2">Lädt…</Typography>}
+
+        {suggestionCount !== null && suggestionCount > 0 && (
+          <Alert
+            severity="info"
+            sx={{ mb: 2 }}
+            action={
+              <Button
+                color="inherit"
+                size="small"
+                component={RouterLink}
+                to="/task-suggestions"
+              >
+                Vorschläge ansehen
+              </Button>
+            }
+          >
+            {suggestionCount === 1
+              ? "1 Aufgaben-Vorschlag zu dieser Notiz"
+              : `${suggestionCount} Aufgaben-Vorschläge zu dieser Notiz`}
+          </Alert>
+        )}
 
         {note?.archived && (
           <Stack spacing={2}>
@@ -420,10 +465,11 @@ export function NoteDialog({ noteId, onClose, onChanged }: Props) {
                     display="block"
                     sx={{ mb: 1.5 }}
                   >
-                    Mitschnitte können nach der Transkription von der KI ausgewertet werden:
-                    Dossier mit Entscheidungen, offenen Punkten und To-do-Vorschlägen. Markierung
-                    und Felder werden mit „Speichern“ übernommen; Aufgaben entstehen erst nach
-                    deiner Bestätigung.
+                    Notizen werden von der KI ausgewertet: Aus Text-Notizen und Mitschnitten
+                    entstehen To-do-Vorschläge; Mitschnitte erhalten zusätzlich ein Dossier mit
+                    Kurzfassung, Entscheidungen und offenen Punkten. Markierung und Felder werden
+                    mit „Speichern“ übernommen; Aufgaben entstehen erst nach deiner Bestätigung
+                    auf der Vorschlagsseite.
                   </Typography>
 
                   {isMitschnitt ? (
@@ -470,15 +516,15 @@ export function NoteDialog({ noteId, onClose, onChanged }: Props) {
                     </Stack>
                   ) : (
                     <Typography variant="body2" color="text.secondary">
-                      Als Mitschnitt markieren, um Anlass und Teilnehmende zu erfassen und die
-                      KI-Auswertung zu nutzen.
+                      Als Mitschnitt markieren, um Anlass und Teilnehmende zu erfassen und das
+                      KI-Dossier mit Kurzfassung, Entscheidungen und offenen Punkten zu nutzen.
                     </Typography>
                   )}
 
                   {isMitschnitt && !note.isMitschnitt && (
                     <Alert severity="info" sx={{ mt: 1.5 }}>
                       Noch nicht gespeichert: Klicke unten auf „Speichern“, um die Notiz als
-                      Mitschnitt zu markieren. Danach erscheint die KI-Auswertung.
+                      Mitschnitt zu markieren. Danach erscheint das Mitschnitt-Dossier.
                     </Alert>
                   )}
                   {!isMitschnitt && note.isMitschnitt && (
@@ -492,7 +538,6 @@ export function NoteDialog({ noteId, onClose, onChanged }: Props) {
                 {note.isMitschnitt ? (
                   <MitschnittPanel
                     noteId={note.id}
-                    noteTitle={note.title}
                     transcriptionActive={transcriptionActive}
                     refreshSignal={knowledgeRefreshSignal}
                     onNoteChanged={async () => {
@@ -502,8 +547,8 @@ export function NoteDialog({ noteId, onClose, onChanged }: Props) {
                   />
                 ) : (
                   <Typography variant="caption" color="text.secondary" display="block">
-                    Tipp: Mit „Als Mitschnitt markieren“ und „Speichern“ wird die Audio-Notiz für
-                    die KI-Auswertung freigeschaltet.
+                    Tipp: Mit „Als Mitschnitt markieren“ und „Speichern“ wird das KI-Dossier für
+                    diese Audio-Notiz freigeschaltet.
                   </Typography>
                 )}
               </>

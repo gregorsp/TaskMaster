@@ -10,6 +10,8 @@ import {
   listSessions,
   updateSession,
 } from "./meditation.service.js";
+import { maybeAutoProcessSource } from "../knowledge/knowledge.jobs.js";
+import { cleanupKnowledgeForDeletedSource } from "../knowledge/knowledge.cleanup.js";
 
 const concentration = z.number().int().min(1).max(5).nullable().optional();
 
@@ -51,6 +53,7 @@ export async function meditationRoutes(app: FastifyInstance) {
       note: input.note ?? null,
       concentration: input.concentration ?? null,
     });
+    if (input.note?.trim()) void maybeAutoProcessSource(user.id, `meditation:${session.id}`);
     return reply.status(201).send(session);
   });
 
@@ -68,6 +71,8 @@ export async function meditationRoutes(app: FastifyInstance) {
     if (!session) {
       return reply.status(404).send({ error: { code: "NOT_FOUND", message: "Session nicht gefunden" } });
     }
+    // Notiz, Kommentare oder Beenden können die Automatik anstoßen.
+    void maybeAutoProcessSource(user.id, `meditation:${id}`);
     return session;
   });
 
@@ -76,6 +81,11 @@ export async function meditationRoutes(app: FastifyInstance) {
     const { id } = request.params as { id: string };
     if (!deleteSession(user.id, id)) {
       return reply.status(404).send({ error: { code: "NOT_FOUND", message: "Session nicht gefunden" } });
+    }
+    try {
+      await cleanupKnowledgeForDeletedSource(user.id, `meditation:${id}`);
+    } catch {
+      // Wissens-Cleanup darf das Löschen nicht verhindern.
     }
     return { ok: true };
   });
@@ -88,6 +98,7 @@ export async function meditationRoutes(app: FastifyInstance) {
     if (!comment) {
       return reply.status(404).send({ error: { code: "NOT_FOUND", message: "Session nicht gefunden" } });
     }
+    void maybeAutoProcessSource(user.id, `meditation:${id}`);
     return reply.status(201).send(comment);
   });
 
@@ -97,6 +108,7 @@ export async function meditationRoutes(app: FastifyInstance) {
     if (!deleteComment(user.id, id, commentId)) {
       return reply.status(404).send({ error: { code: "NOT_FOUND", message: "Kommentar nicht gefunden" } });
     }
+    void maybeAutoProcessSource(user.id, `meditation:${id}`);
     return { ok: true };
   });
 

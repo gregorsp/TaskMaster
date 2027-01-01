@@ -10,7 +10,7 @@ import {
   transcriptSegments,
 } from "../../db/schema.js";
 import { cleanupKnowledgeForDeletedNote } from "../knowledge/knowledge.cleanup.js";
-import { maybeAutoEvaluateNote } from "../knowledge/knowledge.jobs.js";
+import { maybeAutoProcessSource } from "../knowledge/knowledge.jobs.js";
 import { releaseRecordingStorage } from "../vault/vault.audio.js";
 import { rebuildVaultIndex } from "../vault/vault.index.js";
 import { getMigratedLegacyIds, isLegacyMigrated } from "../vault/vault.legacy.js";
@@ -255,14 +255,12 @@ export async function updateNote(userId: string, noteId: string, patch: NotePatc
   const updated = findNote(userId, noteId);
   if (!updated) return null;
 
-  // Markieren oder Bearbeiten einer Mitschnitt-Notiz kann die automatische
-  // Auswertung anstoßen; der Hook prüft Einstellung, Transkript und KI-Key.
-  if (updated.kind === "audio" && updated.isMitschnitt) {
-    try {
-      await maybeAutoEvaluateNote(userId, noteId);
-    } catch (error) {
-      console.error("[notes] Automatische Auswertung des Mitschnitts konnte nicht eingereiht werden:", error);
-    }
+  // Jede Notiz (Text, Audio, Mitschnitt) kann die automatische Auswertung
+  // anstoßen; der Hook prüft Einstellung, Inhalt, Transkript und KI-Key.
+  try {
+    await maybeAutoProcessSource(userId, `note:${noteId}`);
+  } catch (error) {
+    console.error("[notes] Automatische Auswertung der Notiz konnte nicht eingereiht werden:", error);
   }
   return serializeNote(updated);
 }

@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import { v7 as uuid } from "uuid";
 import { getDb } from "../../db/client.js";
-import { userEntityAiSettings } from "../../db/schema.js";
+import { userEntityAiSettings, userKnowledgeSettings } from "../../db/schema.js";
 import { getDecryptedAiKey, getAiKeyFlags } from "../ai/keyStore.js";
 import { resolveModelForRequest } from "../ai/models.js";
 import { completeForUser } from "../ai/service.js";
@@ -31,6 +31,7 @@ import {
 import {
   effectiveAnalysisProvider,
   getEntityAiSettings,
+  isEntityAiEffectivelyEnabled,
   saveEntityAiSettings,
   type EntityAiSettings,
 } from "./entity.settings.js";
@@ -178,7 +179,22 @@ async function prepareNextSource(userId: string): Promise<RunSnapshot | null> {
     const now = nowIso();
     const registry = readEntityRegistry(userId);
     let settings = getEntityAiSettings(userId);
-    if (!settings.enabled) return null;
+    const effectivelyEnabled = isEntityAiEffectivelyEnabled(userId);
+    if (!effectivelyEnabled) {
+      const analysis = registry.analysis;
+      if (analysis.state === "running" || analysis.run) {
+        analysis.state = "paused";
+        analysis.pauseReason = "cancelled";
+        analysis.error = "KI-Entitätserkennung ausgeschaltet – Analyse angehalten.";
+        analysis.resumeAfter = null;
+        analysis.pauseProvider = null;
+        analysis.pauseModel = null;
+        analysis.lastError = analysis.error;
+        if (analysis.run) analysis.run.cancelRequested = false;
+        writeEntityRegistry(userId, registry);
+      }
+      return null;
+    }
     let changed = false;
 
     // 1. Gesperrter externer Anbieter fällt sichtbar auf GWDG zurück.
@@ -244,6 +260,11 @@ async function prepareNextSource(userId: string): Promise<RunSnapshot | null> {
         autoResume = flags[provider];
       } else if (analysis.pauseReason === "provider") {
         autoResume = analysis.pauseProvider !== provider;
+      } else if (analysis.pauseReason === "cancelled") {
+        // Ein Ausschalten der Entitäts-KI pausiert den Lauf mit „ausgeschaltet“.
+        // Solange die wirksame Aktivierung besteht (z. B. über die Wiki-Automatik),
+        // läuft er wieder an; ein manueller Abbruch bleibt respektiert.
+        autoResume = Boolean(analysis.error?.includes("ausgeschaltet"));
       }
       if (!autoResume) return null;
       clearPause(registry);
@@ -1011,15 +1032,15 @@ async function pauseRunForFailure(
   action: RunFailureAction
 ): Promise<void> {
   await withEntityRegistryLock(userId, () => {
-    const settings = getEntityAiSettings(userId);
     const registry = readEntityRegistry(userId);
     const run = registry.analysis.run;
     if (!run || run.id !== snapshot.runId) return;
-    if (run.cancelRequested || !settings.enabled) {
+    const effectivelyEnabled = isEntityAiEffectivelyEnabled(userId);
+    if (run.cancelRequested || !effectivelyEnabled) {
       failPause(
         registry,
         "cancelled",
-        settings.enabled
+        effectivelyEnabled
           ? "Analyse abgebrochen – bereits verarbeitete Quellen bleiben erhalten."
           : "KI-Entitätserkennung ausgeschaltet – Analyse angehalten.",
         snapshot.provider,
@@ -1113,21 +1134,34 @@ export async function waitForEntityAnalysisIdle(
 
 /** Ein Durchlauf des Schedulers: startet fällige Analysen aller aktivierten Nutzer. */
 export async function runEntityAiTick(): Promise<string[]> {
-  let rows: Array<{ userId: string }> = [];
+  let entityRows: Array<{ userId: string }> = [];
+  let wikiRows: Array<{ userId: string }> = [];
   try {
-    rows = getDb()
+    entityRows = getDb()
       .select({ userId: userEntityAiSettings.userId })
       .from(userEntityAiSettings)
       .where(eq(userEntityAiSettings.enabled, 1))
       .all();
   } catch {
-    return [];
+    entityRows = [];
   }
+  try {
+    // Wiki-Automatik wirkt wie eine Aktivierung der Entitäts-KI – auch ohne
+    // eigene Einstellungszeile und bei ausgeschaltetem separatem Schalter.
+    wikiRows = getDb()
+      .select({ userId: userKnowledgeSettings.userId })
+      .from(userKnowledgeSettings)
+      .where(eq(userKnowledgeSettings.autoMaintainWiki, 1))
+      .all();
+  } catch {
+    wikiRows = [];
+  }
+  const userIds = [...new Set([...entityRows, ...wikiRows].map((row) => row.userId))];
   const started: string[] = [];
-  for (const row of rows) {
-    if (activeLoops.has(row.userId)) continue;
-    void wakeEntityAnalysis(row.userId);
-    started.push(row.userId);
+  for (const userId of userIds) {
+    if (activeLoops.has(userId)) continue;
+    void wakeEntityAnalysis(userId);
+    started.push(userId);
   }
   return started;
 }

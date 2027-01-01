@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   Box, Typography,
   Stack, Button, Pagination, Alert, Paper,
@@ -10,6 +10,7 @@ import { fetchPlanning } from "../../api/planningApi";
 import { listCategories, type Category } from "../../api/categoriesApi";
 import { listContexts, type TaskContext } from "../../api/contextsApi";
 import { listUsersPicker, type UserPickerItem } from "../../api/usersApi";
+import { getTaskSuggestionCount } from "../../api/knowledgeApi";
 import { TaskListView } from "./TaskListView";
 import { TaskForm } from "./TaskForm";
 import { TaskFilterBar, createDefaultTaskFilterState, type TaskFilterState } from "./TaskFilterBar";
@@ -41,14 +42,22 @@ interface TaskListPaneProps {
   showGtdTabs?: boolean;
   /** Zeigt den Weekly-Review-Knopf samt Auswertung. */
   showWeeklyReview?: boolean;
+  /** Zeigt bei Filter „Offen“ einen Hinweis auf offene Aufgaben-Vorschläge (nur Hauptseite). */
+  showTaskSuggestionInfo?: boolean;
 }
 
 /**
  * Gemeinsame Aufgabenansicht für Dashboard und GTD-Seite.
  * Die GTD-Unterknöpfe und der Weekly Review erscheinen nur auf der GTD-Seite.
  */
-export function TaskListPane({ title = "Aufgaben", showGtdTabs = false, showWeeklyReview = false }: TaskListPaneProps) {
+export function TaskListPane({
+  title = "Aufgaben",
+  showGtdTabs = false,
+  showWeeklyReview = false,
+  showTaskSuggestionInfo = false,
+}: TaskListPaneProps) {
   const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
   const [filters, setFilters] = useState<TaskFilterState>(() => ({
     ...createDefaultTaskFilterState(),
     categoryId: searchParams.get("categoryId") || "",
@@ -78,10 +87,51 @@ export function TaskListPane({ title = "Aufgaben", showGtdTabs = false, showWeek
   const [reviewOpen, setReviewOpen] = useState(false);
   const [clarifyOpen, setClarifyOpen] = useState(false);
   const [tabsOpen, setTabsOpen] = useState(false);
+  const [suggestionPendingCount, setSuggestionPendingCount] = useState(0);
 
   const notify = useNotify();
   /** Nur die Antwort der jeweils letzten Anfrage zählt (ältere, langsame Antworten werden verworfen). */
   const latestRequest = useRef(0);
+  const suggestionCountRequest = useRef(0);
+
+  const showTaskSuggestionBanner =
+    showTaskSuggestionInfo && !showGtdTabs && filters.status === "open";
+
+  /** Optionaler Hinweis: Fehler werden still ignoriert und beim nächsten Poll erneut versucht. */
+  const loadSuggestionCount = useCallback(async () => {
+    const requestId = ++suggestionCountRequest.current;
+    try {
+      const count = await getTaskSuggestionCount();
+      if (requestId === suggestionCountRequest.current) {
+        setSuggestionPendingCount(count.pending);
+      }
+    } catch {
+      // Der Info-Hinweis ist optional; die Aufgabenliste bleibt unabhängig davon nutzbar.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!showTaskSuggestionBanner) {
+      suggestionCountRequest.current += 1;
+      setSuggestionPendingCount(0);
+      return;
+    }
+    void loadSuggestionCount();
+    const refresh = () => {
+      if (document.visibilityState === "visible") void loadSuggestionCount();
+    };
+    const interval = window.setInterval(refresh, 20_000);
+    window.addEventListener("focus", refresh);
+    window.addEventListener("online", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      suggestionCountRequest.current += 1;
+      window.clearInterval(interval);
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("online", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [showTaskSuggestionBanner, loadSuggestionCount]);
 
   const selectTab = (next: GtdTab) => { setTab(next); setPage(1); };
 
@@ -240,6 +290,23 @@ export function TaskListPane({ title = "Aufgaben", showGtdTabs = false, showWeek
             </Button>
           </Stack>
         </Paper>
+      )}
+
+      {showTaskSuggestionBanner && suggestionPendingCount > 0 && (
+        <Alert
+          severity="info"
+          sx={{ mb: 2 }}
+          action={
+            <Button color="inherit" size="small" onClick={() => navigate("/task-suggestions")}>
+              Ansehen
+            </Button>
+          }
+        >
+          {suggestionPendingCount}{" "}
+          {suggestionPendingCount === 1 ? "Aufgaben-Vorschlag" : "Aufgaben-Vorschläge"} aus
+          Notizen, Meditationen, Tagebuch &amp; Vault{" "}
+          {suggestionPendingCount === 1 ? "wartet" : "warten"} auf deine Entscheidung.
+        </Alert>
       )}
 
       <TaskFilterBar

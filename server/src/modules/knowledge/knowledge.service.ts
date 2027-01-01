@@ -34,6 +34,7 @@ import {
   getLatestKnowledgeJob,
   type KnowledgeJobRow,
 } from "./knowledge.jobs.js";
+import { getTaskSuggestionSummaryForSource } from "./knowledge.suggestions.js";
 import {
   buildKnowledgeSourceView,
   collectKnowledgeSources,
@@ -384,6 +385,7 @@ export function getMitschnittNoteView(userId: string, noteId: string): Knowledge
       openQuestions: units.filter((unit) => unit.type === "open_question"),
       actionItems: units.filter((unit) => unit.type === "action_item"),
     },
+    taskSuggestions: getTaskSuggestionSummaryForSource(userId, key),
   };
 
   return {

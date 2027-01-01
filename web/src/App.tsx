@@ -25,6 +25,8 @@ import { ProfilePage } from "./pages/ProfilePage";
 import { AudioPage } from "./pages/AudioPage";
 import { StatsPage } from "./pages/StatsPage";
 import { MigrationPage } from "./pages/MigrationPage";
+import { TaskSuggestionsPage } from "./pages/TaskSuggestionsPage";
+import { SourcePage } from "./pages/SourcePage";
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const location = useLocation();
@@ -84,6 +86,8 @@ export default function App() {
           <Route path="categories" element={<CategoriesPage />} />
           <Route path="contexts" element={<ContextsPage />} />
           <Route path="brainstorming" element={<BrainstormingPage />} />
+          <Route path="task-suggestions" element={<TaskSuggestionsPage />} />
+          <Route path="source" element={<SourcePage />} />
           <Route path="gtd" element={<GtdGuidePage />} />
           <Route path="agent" element={<TaskAgentPage />} />
           <Route path="wiki" element={<WikiPage />} />

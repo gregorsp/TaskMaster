@@ -26,6 +26,8 @@ import {
   defaultEntityAiSettings,
   effectiveAnalysisProvider,
   getEntityAiSettings,
+  isEntityAiEffectivelyEnabled,
+  isWikiAutoMaintainEnabled,
   saveEntityAiSettings,
   type EntityAiSettings,
 } from "./entity.settings.js";
@@ -452,6 +454,7 @@ function toQuestionDto(
 
 export async function getEntitySnapshot(userId: string): Promise<EntitySnapshot> {
   const settings = getEntityAiSettings(userId);
+  const effectivelyEnabled = isEntityAiEffectivelyEnabled(userId);
   const effective = effectiveAnalysisProvider(settings);
   const provider = effective.provider;
   const model = resolveModelForRequest(userId, provider, "entity_extraction", false);
@@ -476,7 +479,7 @@ export async function getEntitySnapshot(userId: string): Promise<EntitySnapshot>
   }
   const entities = listEffectiveEntityViews(userId);
   const visibleIds = new Set(entities.map((entity) => entity.id));
-  const questions = (settings.enabled ? registry.questions : [])
+  const questions = (effectivelyEnabled ? registry.questions : [])
     .filter(
       (question) =>
         question.status === "open" &&
@@ -554,7 +557,7 @@ export async function getEntitySnapshot(userId: string): Promise<EntitySnapshot>
       recordingsRemaining,
       hint:
         migrationPending > 0
-          ? `Es gibt noch ${migrationPending} nicht in den Vault übernommene Alt-Daten. Die KI-Erkennung arbeitet ausschließlich auf dem Vault; starte oder aktiviere die Migration im Migrationszentrum.`
+          ? `Es gibt noch ${migrationPending} nicht in den Vault übernommene Alt-Daten. Die Entitäts-KI berücksichtigt unmigrierte Datenbankquellen direkt; die Migration im Migrationszentrum archiviert sie zusätzlich als Vault-Quellen.`
           : null,
     },
   };
@@ -591,6 +594,9 @@ export async function updateEntitySettings(
     const nowString = nowIso(now);
     const current = getEntityAiSettings(userId);
     const enabled = patch.enabled ?? current.enabled;
+    const autoMaintainWiki = isWikiAutoMaintainEnabled(userId);
+    const effectiveBefore = current.enabled || autoMaintainWiki;
+    const effectiveAfter = enabled || autoMaintainWiki;
     const externalProviders =
       patch.externalProviders !== undefined
         ? validateExternalProviders(patch.externalProviders)
@@ -661,7 +667,7 @@ export async function updateEntitySettings(
     const registry = readEntityRegistry(userId);
     const analysis = registry.analysis;
     let registryChanged = false;
-    if (!enabled) {
+    if (!effectiveAfter) {
       if (analysis.run || analysis.state === "running" || analysis.state === "paused") {
         if (analysis.state !== "paused" || analysis.pauseReason !== "cancelled" || !analysis.run) {
           analysis.state = "paused";
@@ -675,7 +681,7 @@ export async function updateEntitySettings(
           registryChanged = true;
         }
       }
-    } else if (fallback && current.enabled && (analysis.state === "running" || analysis.state === "paused")) {
+    } else if (fallback && effectiveBefore && (analysis.state === "running" || analysis.state === "paused")) {
       analysis.state = "paused";
       analysis.pauseReason = "provider";
       analysis.error =
@@ -697,7 +703,7 @@ export async function updateEntitySettings(
       registryChanged = true;
     }
     if (registryChanged) writeEntityRegistry(userId, registry, now);
-    wake = enabled;
+    wake = effectiveAfter;
     compile = true;
   });
   if (compile) await autoCompile(userId);
@@ -1383,7 +1389,7 @@ export async function saveEntityQuestionNote(
     }
 
     const settings = getEntityAiSettings(userId);
-    if (note && settings.enabled) {
+    if (note && isEntityAiEffectivelyEnabled(userId)) {
       const { sources } = listEntityAnalysisSources(userId, settings.includeLocalOnly);
       const eligiblePaths = new Set(sources.map((source) => source.path));
       const paths = [...new Set(related.flatMap((entry) => entry.occurrences.map((occurrence) => occurrence.rawPath)))]
@@ -1453,8 +1459,7 @@ export async function saveEntityQuestionNote(
 /** Manuelle Fortsetzung (auch nach Abbruch, Modell-/Anbieterwechsel oder Budgetpause). */
 export async function continueEntityAnalysis(userId: string): Promise<EntitySnapshot> {
   await withEntityRegistryLock(userId, () => {
-    const settings = getEntityAiSettings(userId);
-    if (!settings.enabled) {
+    if (!isEntityAiEffectivelyEnabled(userId)) {
       throw error(409, "ENTITY_AI_DISABLED", "Die KI-Entitätserkennung ist ausgeschaltet.");
     }
     const registry = readEntityRegistry(userId);
@@ -1512,7 +1517,7 @@ export async function retryFailedEntitySources(userId: string): Promise<EntitySn
   let wake = false;
   await withEntityRegistryLock(userId, () => {
     const settings = getEntityAiSettings(userId);
-    if (!settings.enabled) {
+    if (!isEntityAiEffectivelyEnabled(userId)) {
       throw error(409, "ENTITY_AI_DISABLED", "Die KI-Entitätserkennung ist ausgeschaltet.");
     }
     const registry = readEntityRegistry(userId);
@@ -1550,7 +1555,7 @@ export async function reanalyzeAllEntities(userId: string): Promise<EntitySnapsh
   let wake = false;
   await withEntityRegistryLock(userId, () => {
     const settings = getEntityAiSettings(userId);
-    if (!settings.enabled) {
+    if (!isEntityAiEffectivelyEnabled(userId)) {
       throw error(409, "ENTITY_AI_DISABLED", "Die KI-Entitätserkennung ist ausgeschaltet.");
     }
     if (isEntityAnalysisLoopActive(userId) && readEntityRegistry(userId).analysis.state === "running") {

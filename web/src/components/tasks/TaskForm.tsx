@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import {
   Dialog, DialogContent, DialogTitle, TextField, Button, Stack, Box,
   FormControlLabel, Switch, MenuItem, Typography, Chip, Autocomplete,
@@ -10,6 +10,7 @@ import {
   type CreateTaskInput, type UpdateTaskInput, type TaskWithRelations,
   type TaskStatus,
 } from "../../api/tasksApi";
+import { getApiErrorMessage } from "../../api/apiError";
 import { GtdFields } from "./GtdFields";
 import { usePomodoro } from "../../pomodoro/PomodoroContext";
 
@@ -26,12 +27,38 @@ import { useNotify } from "../../context/NotifyContext";
 import { useAuth } from "../../context/AuthContext";
 import { DictateButton } from "../audio/DictateButton";
 
+/** Vorbefüllung für eine neue Aufgabe, z. B. aus einem Aufgaben-Vorschlag. */
+export interface TaskFormPrefill {
+  title?: string;
+  description?: string;
+  dueDate?: string | null;
+  plannedDate?: string | null;
+  isImportant?: boolean;
+  status?: TaskStatus | null;
+  categoryIds?: string[];
+  contextIds?: string[];
+  pomodoros?: number | null;
+  pomodoroMinutes?: number | null;
+}
+
 interface Props {
   open: boolean;
   onClose: () => void;
   onCreated: () => void;
   task?: TaskWithRelations | null;
   parentId?: string;
+  /** Anfangswerte für eine neue Aufgabe; wird nur ohne `task` angewendet. */
+  prefill?: TaskFormPrefill | null;
+  /** Ersetzt beim Anlegen den createTask-Aufruf (z. B. Vorschlag bestätigen). */
+  onSubmitOverride?: (input: CreateTaskInput) => Promise<void>;
+  /** Abweichender Dialogtitel. */
+  dialogTitle?: string;
+  /** Abweichende Beschriftung des Erstellen/Speichern-Buttons. */
+  submitLabel?: string;
+  /** Erfolgsmeldung nach `onSubmitOverride`; Standard: „Aufgabe angelegt“. */
+  successMessage?: string;
+  /** Wird nach einem Fehler von `onSubmitOverride` aufgerufen (z. B. zum Neuladen). */
+  onSubmitError?: (error: unknown) => void;
 }
 
 const DAYS: { value: string; label: string }[] = [
@@ -93,7 +120,28 @@ function toInputDate(d: Date | null): string {
   return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
 }
 
-export function TaskForm({ open, onClose, onCreated, task, parentId }: Props) {
+/** Akzeptiert Kalendertag (YYYY-MM-DD) oder ISO-Zeitpunkt als Datumseingabe. */
+function toDateInputValue(value: string | null | undefined): string {
+  if (!value) return "";
+  const trimmed = value.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  const date = new Date(trimmed);
+  return Number.isNaN(date.getTime()) ? "" : toInputDate(date);
+}
+
+export function TaskForm({
+  open,
+  onClose,
+  onCreated,
+  task,
+  parentId,
+  prefill,
+  onSubmitOverride,
+  dialogTitle,
+  submitLabel,
+  successMessage,
+  onSubmitError,
+}: Props) {
   const isEdit = !!task;
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
@@ -131,6 +179,8 @@ export function TaskForm({ open, onClose, onCreated, task, parentId }: Props) {
   const [pendingSubmit, setPendingSubmit] = useState(false);
   const [dueDateConflictOpen, setDueDateConflictOpen] = useState(false);
   const [dueDateConflicts, setDueDateConflicts] = useState<{ taskId: string; title: string; dueAt: string | null; requiredDueAt: string | null }[]>([]);
+  /** Kategorien/Kontexte aus dem Prefill, deren Optionen noch geladen werden. */
+  const prefillPendingRef = useRef<{ categoryIds: string[]; contextIds: string[] } | null>(null);
   const notify = useNotify();
   const { user: currentUser } = useAuth();
 
@@ -154,6 +204,7 @@ export function TaskForm({ open, onClose, onCreated, task, parentId }: Props) {
   useEffect(() => {
     if (open && task) {
       try {
+        prefillPendingRef.current = null;
         setTitle(task.title || "");
         setDescription(task.description || "");
         setDueDate(toInputDate(task.dueAt ? new Date(task.dueAt) : (task.baseDate ? new Date(task.baseDate) : null)));
@@ -189,17 +240,51 @@ export function TaskForm({ open, onClose, onCreated, task, parentId }: Props) {
         }
       } catch (e) { console.error("TaskForm prefill error:", e); }
     } else if (open && !task) {
-      setTitle(""); setDescription(""); setDueDate(""); setPlannedDate("");
+      const p = prefill ?? null;
+      const categoryIds = p?.categoryIds ?? [];
+      const contextIds = p?.contextIds ?? [];
+      setTitle(p?.title ?? ""); setDescription(p?.description ?? "");
+      setDueDate(toDateInputValue(p?.dueDate)); setPlannedDate(toDateInputValue(p?.plannedDate));
       setIsPrivate(currentUser?.defaultPrivate ?? true);
-      setIsImportant(false); setPomodoros(null); setPomodoroMinutes(null); setUrgencyMode("before_days"); setUrgencyValue(3); setRecurrenceType("none");
+      setIsImportant(Boolean(p?.isImportant)); setPomodoros(p?.pomodoros ?? null); setPomodoroMinutes(p?.pomodoroMinutes ?? null); setUrgencyMode("before_days"); setUrgencyValue(3); setRecurrenceType("none");
       setFreq("WEEKLY"); setInterval(1); setSelectedDays([]);
-      setMonthDay(""); setUseNthWeekday(false); setSelectedCategories([]); setSelectedContexts([]);
-      setStatus(null);
+      setMonthDay(""); setUseNthWeekday(false);
+      setSelectedCategories(categories.filter((c) => categoryIds.includes(c.id)));
+      setSelectedContexts(contextOptions.filter((c) => contextIds.includes(c.id)));
+      // Optionen können beim Öffnen noch laden; dann übernimmt der Effect unten die IDs.
+      prefillPendingRef.current =
+        categoryIds.length > 0 || contextIds.length > 0 ? { categoryIds, contextIds } : null;
+      setStatus(p?.status ?? null);
       setParentTask(null);
       const me = users.find((u) => u.id === currentUser?.id);
       setSelectedAssignees(me ? [me] : []);
     }
   }, [open, task]);
+
+  // Kategorien/Kontexte aus dem Prefill erst zuordnen, wenn die Optionen geladen sind.
+  // Danach ist der Ref leer, sodass spätere Auswahlen des Nutzers nie überschrieben werden.
+  useEffect(() => {
+    if (!open || task) return;
+    const pending = prefillPendingRef.current;
+    if (!pending) return;
+    if (
+      pending.categoryIds.length > 0 &&
+      pending.categoryIds.every((id) => categories.some((c) => c.id === id))
+    ) {
+      setSelectedCategories(categories.filter((c) => pending.categoryIds.includes(c.id)));
+      pending.categoryIds = [];
+    }
+    if (
+      pending.contextIds.length > 0 &&
+      pending.contextIds.every((id) => contextOptions.some((c) => c.id === id))
+    ) {
+      setSelectedContexts(contextOptions.filter((c) => pending.contextIds.includes(c.id)));
+      pending.contextIds = [];
+    }
+    if (pending.categoryIds.length === 0 && pending.contextIds.length === 0) {
+      prefillPendingRef.current = null;
+    }
+  }, [open, task, categories, contextOptions]);
 
   useEffect(() => {
     if (open && !task && parentId) {
@@ -291,11 +376,25 @@ export function TaskForm({ open, onClose, onCreated, task, parentId }: Props) {
           forceDueDate: forceDue,
           resolveDueDateConflicts: resolveDue,
         };
-        await createTask(input);
-        notify("Aufgabe erstellt");
+        if (onSubmitOverride) {
+          await onSubmitOverride(input);
+          notify(successMessage ?? "Aufgabe angelegt");
+        } else {
+          await createTask(input);
+          notify("Aufgabe erstellt");
+        }
       }
       onCreated();
     } catch (e: unknown) {
+      if (!isEdit && onSubmitOverride) {
+        notify(getApiErrorMessage(e, "Aufgabe konnte nicht angelegt werden."), "error");
+        try {
+          onSubmitError?.(e);
+        } catch {
+          // Ein Fehler beim Neuladen darf die Fehlermeldung nicht verdecken.
+        }
+        return;
+      }
       const err = e as { response?: { data?: { error?: { code?: string; count?: number; conflicts?: { taskId: string; title: string; dueAt: string | null; requiredDueAt: string | null }[] } }; status?: number } };
       if (err?.response?.data?.error?.code === "WILL_DELETE_PLANNED_OCCURRENCES") {
         setRecurrenceWarningCount(err.response.data.error.count || 0);
@@ -364,7 +463,7 @@ export function TaskForm({ open, onClose, onCreated, task, parentId }: Props) {
 
   return (<>
     <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth>
-      <DialogTitle>{isEdit ? "Aufgabe bearbeiten" : "Neue Aufgabe"}</DialogTitle>
+      <DialogTitle>{dialogTitle ?? (isEdit ? "Aufgabe bearbeiten" : "Neue Aufgabe")}</DialogTitle>
       <DialogContent>
         <Stack spacing={2} mt={1}>
           <Stack direction="row" spacing={1} alignItems="center">
@@ -519,7 +618,7 @@ export function TaskForm({ open, onClose, onCreated, task, parentId }: Props) {
           <Autocomplete multiple options={users} getOptionLabel={u=>u.displayName} value={selectedAssignees} onChange={(_,v)=>setSelectedAssignees(v)} renderInput={p=><TextField {...p} label="Verantwortlich" />} />
           <Stack direction="row" justifyContent="flex-end" gap={1} mt={2}>
             <Button onClick={onClose}>Abbrechen</Button>
-            <Button variant="contained" onClick={() => handleSubmit()} disabled={loading||!title.trim()}>{isEdit?"Speichern":"Erstellen"}</Button>
+            <Button variant="contained" onClick={() => handleSubmit()} disabled={loading||!title.trim()}>{submitLabel ?? (isEdit?"Speichern":"Erstellen")}</Button>
           </Stack>
         </Stack>
       </DialogContent>

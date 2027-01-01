@@ -464,21 +464,24 @@ export async function mutateCorrections<T>(
 
 /* ------------------------------ Einstellungen ------------------------------ */
 
-function readAutoEvaluate(userId: string): boolean {
+function readSettingFlags(userId: string): { autoEvaluateMitschnitte: boolean; autoMaintainWiki: boolean } {
   try {
     const row = getDb()
-      .select({ auto: userKnowledgeSettings.autoEvaluateMitschnitte })
+      .select({
+        auto: userKnowledgeSettings.autoEvaluateMitschnitte,
+        wiki: userKnowledgeSettings.autoMaintainWiki,
+      })
       .from(userKnowledgeSettings)
       .where(eq(userKnowledgeSettings.userId, userId))
       .get();
-    return Boolean(row?.auto);
+    return { autoEvaluateMitschnitte: Boolean(row?.auto), autoMaintainWiki: Boolean(row?.wiki) };
   } catch {
-    return false;
+    return { autoEvaluateMitschnitte: false, autoMaintainWiki: false };
   }
 }
 
 export function getKnowledgeSettings(userId: string): KnowledgeSettingsView {
-  const auto = readAutoEvaluate(userId);
+  const flags = readSettingFlags(userId);
   const entitySettings = getEntityAiSettings(userId);
   let aiProvider: AiProvider | null = null;
   let hasAiKey = false;
@@ -490,7 +493,8 @@ export function getKnowledgeSettings(userId: string): KnowledgeSettingsView {
     hasAiKey = false;
   }
   return {
-    autoEvaluateMitschnitte: auto,
+    autoEvaluateMitschnitte: flags.autoEvaluateMitschnitte,
+    autoMaintainWiki: flags.autoMaintainWiki,
     includeLocalOnly: entitySettings.includeLocalOnly,
     aiProvider,
     hasAiKey,
@@ -499,24 +503,46 @@ export function getKnowledgeSettings(userId: string): KnowledgeSettingsView {
 
 export function updateKnowledgeSettings(
   userId: string,
-  patch: { autoEvaluateMitschnitte?: boolean; includeLocalOnly?: boolean }
+  patch: { autoEvaluateMitschnitte?: boolean; autoMaintainWiki?: boolean; includeLocalOnly?: boolean }
 ): KnowledgeSettingsView {
   const db = getDb();
-  if (patch.autoEvaluateMitschnitte !== undefined) {
+  if (patch.autoEvaluateMitschnitte !== undefined || patch.autoMaintainWiki !== undefined) {
     const now = new Date();
     const existing = db
       .select({ userId: userKnowledgeSettings.userId })
       .from(userKnowledgeSettings)
       .where(eq(userKnowledgeSettings.userId, userId))
       .get();
+    const current = existing
+      ? db
+          .select()
+          .from(userKnowledgeSettings)
+          .where(eq(userKnowledgeSettings.userId, userId))
+          .get()
+      : null;
+    const autoFlag =
+      patch.autoEvaluateMitschnitte !== undefined
+        ? patch.autoEvaluateMitschnitte
+        : Boolean(current?.autoEvaluateMitschnitte);
+    const wikiFlag =
+      patch.autoMaintainWiki !== undefined ? patch.autoMaintainWiki : Boolean(current?.autoMaintainWiki);
     if (existing) {
       db.update(userKnowledgeSettings)
-        .set({ autoEvaluateMitschnitte: patch.autoEvaluateMitschnitte ? 1 : 0, updatedAt: now })
+        .set({
+          autoEvaluateMitschnitte: autoFlag ? 1 : 0,
+          autoMaintainWiki: wikiFlag ? 1 : 0,
+          updatedAt: now,
+        })
         .where(eq(userKnowledgeSettings.userId, userId))
         .run();
     } else {
       db.insert(userKnowledgeSettings)
-        .values({ userId, autoEvaluateMitschnitte: patch.autoEvaluateMitschnitte ? 1 : 0, updatedAt: now })
+        .values({
+          userId,
+          autoEvaluateMitschnitte: autoFlag ? 1 : 0,
+          autoMaintainWiki: wikiFlag ? 1 : 0,
+          updatedAt: now,
+        })
         .run();
     }
   }

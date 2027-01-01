@@ -515,6 +515,8 @@ export const userKnowledgeSettings = sqliteTable("user_knowledge_settings", {
     .primaryKey()
     .references(() => users.id, { onDelete: "cascade" }),
   autoEvaluateMitschnitte: integer("auto_evaluate_mitschnitte").notNull().default(0),
+  /** Wiki-Automatik (Migration 0031): Entitäts-KI, KI-Seiten und Wiki-Kompilierung. */
+  autoMaintainWiki: integer("auto_maintain_wiki").notNull().default(0),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });
 
@@ -539,6 +541,54 @@ export const knowledgeJobs = sqliteTable(
   (table) => [
     index("idx_knowledge_jobs_status_created").on(table.status, table.createdAt),
     index("idx_knowledge_jobs_user_status").on(table.userId, table.status),
+  ]
+);
+
+/**
+ * Persistente To-do-Vorschläge der Wissens-KI (Migration 0031).
+ *
+ * Vorschläge werden nach dem Destillat aus `action_item`-Einheiten erzeugt und
+ * gegen bestehende Aufgaben abgeglichen. Sie schreiben nichts an Aufgaben –
+ * erst das ausdrückliche Übernehmen setzt die Aktion in einer Transaktion um.
+ */
+export const knowledgeTaskSuggestions = sqliteTable(
+  "knowledge_task_suggestions",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    sourceKey: text("source_key").notNull(),
+    sourceType: text("source_type").notNull(),
+    sourceKind: text("source_kind").notNull().default(""),
+    sourceTitle: text("source_title").notNull(),
+    sourceDate: text("source_date"),
+    /** Hash über Quellhash + Action-Items: erkennt unveränderte Vorschlagsgrundlagen. */
+    inputSha256: text("input_sha256").notNull(),
+    unitId: text("unit_id").notNull(),
+    unitText: text("unit_text").notNull(),
+    unitQuote: text("unit_quote").notNull().default(""),
+    /** In der Quelle genannte verantwortliche Person – nur Hinweis, keine Zuweisung. */
+    unitOwner: text("unit_owner"),
+    unitAnchorJson: text("unit_anchor_json"),
+    action: text("action").notNull(),
+    /** pending | accepted | rejected | conflict | info */
+    status: text("status").notNull().default("pending"),
+    infoReason: text("info_reason"),
+    targetTaskId: text("target_task_id"),
+    targetTaskTitle: text("target_task_title"),
+    targetTaskFingerprint: text("target_task_fingerprint"),
+    payloadJson: text("payload_json").notNull().default("{}"),
+    rationale: text("rationale"),
+    resultJson: text("result_json"),
+    error: text("error"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    resolvedAt: integer("resolved_at", { mode: "timestamp_ms" }),
+  },
+  (table) => [
+    index("idx_knowledge_task_suggestions_user_status").on(table.userId, table.status),
+    index("idx_knowledge_task_suggestions_user_source").on(table.userId, table.sourceKey),
+    index("idx_knowledge_task_suggestions_user_created").on(table.userId, table.createdAt),
   ]
 );
 
