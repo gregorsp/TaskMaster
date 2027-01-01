@@ -7,6 +7,7 @@ import {
   listRecordingsForOwners,
 } from "../recordings/recordings.service.js";
 import { getMigratedLegacyIds, isLegacyMigrated } from "../vault/vault.legacy.js";
+import { readArchivedMeditations, type ArchivedMeditation } from "./meditation.archive.js";
 
 function isoDate(date: Date): string {
   const year = date.getFullYear();
@@ -134,36 +135,82 @@ export function deleteComment(userId: string, sessionId: string, commentId: stri
 
 export function listSessions(userId: string, limit = 50) {
   const db = getDb();
-  const sessions = db
+  const legacySessions = db
     .select()
     .from(meditationSessions)
     .where(and(eq(meditationSessions.userId, userId), hiddenSessionsCondition(userId)))
     .orderBy(desc(meditationSessions.startedAt))
-    .limit(limit)
     .all();
 
-  const ids = sessions.map((session) => session.id);
+  // Migrierte Sitzungen werden nicht mehr stillschweigend ausgeblendet: Die
+  // Vault-Rohdateien erscheinen schreibgeschützt als Archiv-Sitzungen in der
+  // gewohnten Liste. Die Legacy-Zeile bleibt verborgen, damit nichts doppelt
+  // auftaucht; Schreibzugriffe bleiben allein auf Legacy-Sitzungen beschränkt.
+  const archivedSessions = readArchivedMeditations(userId);
+  const merged: Array<
+    | { kind: "legacy"; id: string; startedAt: Date; legacy: (typeof legacySessions)[number] }
+    | { kind: "archived"; id: string; startedAt: Date; archived: ArchivedMeditation }
+  > = [
+    ...legacySessions.map((session) => ({
+      kind: "legacy" as const,
+      id: session.id,
+      startedAt: session.startedAt,
+      legacy: session,
+    })),
+    ...archivedSessions.map((session) => ({
+      kind: "archived" as const,
+      id: session.id,
+      startedAt: session.startedAt,
+      archived: session,
+    })),
+  ];
+  merged.sort(
+    (a, b) => b.startedAt.getTime() - a.startedAt.getTime() || a.id.localeCompare(b.id)
+  );
+  const visible = merged.slice(0, limit);
+
+  const ids = visible.map((session) => session.id);
   const recordings = listRecordingsForOwners("meditation_session", ids);
-  const comments = ids.length
-    ? db.select().from(meditationComments).where(inArray(meditationComments.sessionId, ids)).all()
+  const legacyIds = visible.filter((session) => session.kind === "legacy").map((session) => session.id);
+  const comments = legacyIds.length
+    ? db.select().from(meditationComments).where(inArray(meditationComments.sessionId, legacyIds)).all()
     : [];
 
-  return sessions.map((session) => ({
-    ...session,
-    recordings: recordings.filter((recording) => recording.ownerId === session.id),
-    comments: comments
-      .filter((comment) => comment.sessionId === session.id)
-      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()),
-  }));
+  return visible.map((entry) => {
+    const ownRecordings = recordings.filter((recording) => recording.ownerId === entry.id);
+    if (entry.kind === "legacy") {
+      return {
+        ...entry.legacy,
+        archived: false,
+        recordings: ownRecordings,
+        comments: comments
+          .filter((comment) => comment.sessionId === entry.id)
+          .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()),
+      };
+    }
+    return {
+      ...entry.archived,
+      archived: true,
+      recordings: ownRecordings,
+      comments: [...entry.archived.comments].sort(
+        (a, b) => a.createdAt.getTime() - b.createdAt.getTime()
+      ),
+    };
+  });
 }
 
 export function getStats(userId: string) {
   const db = getDb();
-  const sessions = db
+  const legacySessions = db
     .select()
     .from(meditationSessions)
     .where(and(eq(meditationSessions.userId, userId), hiddenSessionsCondition(userId)))
     .all();
+  const sessions: Array<{
+    startedAt: Date;
+    actualDurationSec: number | null;
+    concentration: number | null;
+  }> = [...legacySessions, ...readArchivedMeditations(userId)];
 
   const now = Date.now();
   const sumSeconds = (list: typeof sessions) =>

@@ -21,6 +21,8 @@ export interface MeditationSession {
   createdAt: string;
   recordings: NoteRecording[];
   comments: MeditationComment[];
+  /** `true` für Sessions, die im privaten Vault archiviert und hier schreibgeschützt sind. */
+  archived: boolean;
 }
 
 export interface MeditationStats {

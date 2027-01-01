@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
 import { v7 as uuid } from "uuid";
 import { getDb } from "../../db/client.js";
 import {
@@ -571,8 +571,22 @@ function pendingMigratableCandidates(userId: string): MigrationCandidate[] {
       .filter((item) => item.status === "done")
       .map((item) => key(item.domain, item.sourceId))
   );
+  // Laufende Meditationssitzungen dürfen nicht migriert werden: Die Aufnahme
+  // wird erst beim Beenden hochgeladen. Eine mitten in der Sitzung migrierte
+  // Session ist aus der Alt-Ansicht ausgeblendet; das abschließende PATCH
+  // (ended_at/Dauer/Notiz) liefe ins Leere und die Aufnahme ginge verloren.
+  // Das gilt für manuelle Läufe genauso wie für den Auto-Modus.
+  const activeMeditations = new Set(
+    getDb()
+      .select({ id: meditationSessions.id })
+      .from(meditationSessions)
+      .where(and(eq(meditationSessions.userId, userId), isNull(meditationSessions.endedAt)))
+      .all()
+      .map((row) => row.id)
+  );
   return candidates.filter(
     (candidate) =>
+      !(candidate.domain === "meditation" && activeMeditations.has(candidate.sourceId)) &&
       candidate.recordingsPending.length === 0 && !doneKeys.has(key(candidate.domain, candidate.sourceId))
   );
 }

@@ -4,6 +4,7 @@ import { meditationComments, meditationSessions, users } from "../../db/schema.j
 import { daysBetweenKeys, localDateKey, rangeInfo, shiftDateKey, type ResolvedRange, type StatsRangeInfo } from "./range.js";
 import type { StatsScope } from "./types.js";
 import { getMigratedLegacyIds } from "../vault/vault.legacy.js";
+import { readArchivedMeditations, type ArchivedMeditation } from "../meditation/meditation.archive.js";
 
 /**
  * Kennzahlen zur Meditation. `actual_duration_sec` ist der Client-Timer und
@@ -51,7 +52,14 @@ export interface MeditationStats {
   perUser: MeditationStatsPerUser[] | null;
 }
 
-type SessionRow = typeof meditationSessions.$inferSelect;
+/**
+ * Für die Aggregation braucht es nur diese Felder. So lassen sich sowohl
+ * Legacy-Zeilen als auch schreibgeschützte Vault-Archivsitzungen einspeisen.
+ */
+type SessionRow = Pick<
+  typeof meditationSessions.$inferSelect,
+  "userId" | "startedAt" | "actualDurationSec" | "plannedDurationSec" | "concentration"
+>;
 
 function round1(value: number): number {
   return Math.round(value * 10) / 10;
@@ -158,34 +166,71 @@ function computePeriod(
   };
 }
 
-function loadSessions(from: Date, to: Date, userId?: string): SessionRow[] {
+function loadSessions(
+  from: Date,
+  to: Date,
+  userId?: string,
+  archived: ArchivedMeditation[] = []
+): SessionRow[] {
   const conditions = [gte(meditationSessions.startedAt, from), lte(meditationSessions.startedAt, to)];
   if (userId) {
     conditions.push(eq(meditationSessions.userId, userId));
     const hidden = getMigratedLegacyIds(userId, "meditation");
     if (hidden.length > 0) conditions.push(notInArray(meditationSessions.id, hidden));
   }
-  return getDb()
+  const legacy = getDb()
     .select()
     .from(meditationSessions)
     .where(and(...conditions))
     .all();
+  if (!userId) return legacy;
+  // Vault-Inhalte sind owner-only: Archivsitzungen fließen nur in die
+  // persönliche Ansicht (`scope=mine`) ein, nie in eine globale Auswertung.
+  const archivedInRange: SessionRow[] = archived
+    .filter(
+      (session) =>
+        session.startedAt.getTime() >= from.getTime() &&
+        session.startedAt.getTime() <= to.getTime()
+    )
+    .map((session) => ({
+      userId: session.userId,
+      startedAt: session.startedAt,
+      actualDurationSec: session.actualDurationSec,
+      plannedDurationSec: session.plannedDurationSec,
+      concentration: session.concentration,
+    }));
+  return [...legacy, ...archivedInRange];
 }
 
 type CommentRow = { userId: string; createdAt: Date };
 
-function loadComments(from: Date, to: Date, userId?: string): CommentRow[] {
+function loadComments(
+  from: Date,
+  to: Date,
+  userId?: string,
+  archived: ArchivedMeditation[] = []
+): CommentRow[] {
   const conditions = [gte(meditationComments.createdAt, from), lte(meditationComments.createdAt, to)];
   if (userId) {
     conditions.push(eq(meditationComments.userId, userId));
     const hidden = getMigratedLegacyIds(userId, "meditation");
     if (hidden.length > 0) conditions.push(notInArray(meditationComments.sessionId, hidden));
   }
-  return getDb()
+  const legacy = getDb()
     .select({ userId: meditationComments.userId, createdAt: meditationComments.createdAt })
     .from(meditationComments)
     .where(and(...conditions))
     .all();
+  if (!userId) return legacy;
+  const archivedComments: CommentRow[] = archived
+    .flatMap((session) => session.comments)
+    .filter(
+      (comment) =>
+        comment.createdAt.getTime() >= from.getTime() &&
+        comment.createdAt.getTime() <= to.getTime()
+    )
+    .map((comment) => ({ userId: comment.userId, createdAt: comment.createdAt }));
+  return [...legacy, ...archivedComments];
 }
 
 export function getMeditationStats(options: {
@@ -196,20 +241,21 @@ export function getMeditationStats(options: {
 }): MeditationStats {
   const now = options.now ?? new Date();
   const filterUser = options.scope === "mine" ? options.userId : undefined;
+  const archived = filterUser ? readArchivedMeditations(filterUser) : [];
 
   const loadFrom =
     options.range.compareStart.getTime() < options.range.start.getTime()
       ? options.range.compareStart
       : options.range.start;
 
-  const sessions = loadSessions(loadFrom, options.range.end, filterUser);
-  const comments = loadComments(loadFrom, options.range.end, filterUser);
+  const sessions = loadSessions(loadFrom, options.range.end, filterUser, archived);
+  const comments = loadComments(loadFrom, options.range.end, filterUser, archived);
 
   const current = computePeriod(sessions, comments, options.range.dayKeys, options.range.tz);
   const previous = computePeriod(sessions, comments, options.range.compareDayKeys, options.range.tz);
 
   // Streaks brauchen die gesamte Historie, nicht nur das Fenster.
-  const allSessions = loadSessions(new Date(0), now, filterUser);
+  const allSessions = loadSessions(new Date(0), now, filterUser, archived);
   const allDays = new Set(allSessions.map((session) => localDateKey(session.startedAt, options.range.tz)));
   const today = localDateKey(now, options.range.tz);
   const streak = computeStreak(allDays, today);

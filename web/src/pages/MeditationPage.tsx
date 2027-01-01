@@ -4,6 +4,7 @@ import {
   Box,
   Button,
   Chip,
+  CircularProgress,
   Dialog,
   DialogActions,
   DialogContent,
@@ -28,7 +29,7 @@ import {
   type MeditationSession,
   type MeditationStats,
 } from "../api/meditationApi";
-import { AudioRecorder } from "../audio/recorder";
+import { AudioRecorder, testAudioRecording } from "../audio/recorder";
 import { RecordingView } from "../components/audio/RecordingView";
 import { DictateButton } from "../components/audio/DictateButton";
 import { useTranscriptionRefresh } from "../asr/useTranscriptionRefresh";
@@ -36,6 +37,8 @@ import { useNotify } from "../context/NotifyContext";
 
 const PRESETS = [5, 10, 15, 20, 30];
 const INTERVAL_GONG_MINUTES = 5;
+/** Ein erfolgreicher Mikrofon-Vorabtest gilt für den Start wenige Minuten. */
+const PREFLIGHT_VALID_MS = 2 * 60_000;
 
 function formatClock(ms: number): string {
   const totalSeconds = Math.max(0, Math.floor(ms / 1000));
@@ -93,6 +96,10 @@ export function MeditationPage() {
   const [elapsedMs, setElapsedMs] = useState(0);
   const [note, setNote] = useState("");
   const [withRecording, setWithRecording] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [startError, setStartError] = useState<string | null>(null);
+  const [recordError, setRecordError] = useState<string | null>(null);
+  const [preflightState, setPreflightState] = useState<"idle" | "checking" | "ok" | "error">("idle");
   const [intervalGong, setIntervalGong] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
   const [manualMinutes, setManualMinutes] = useState("10");
@@ -107,6 +114,7 @@ export function MeditationPage() {
   const audioContextRef = useRef<AudioContext | null>(null);
   const lastGongRef = useRef(0);
   const finishingRef = useRef(false);
+  const preflightOkAtRef = useRef<number | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -142,6 +150,30 @@ export function MeditationPage() {
 
       if (completed) playChime(audioContextRef.current, 3);
 
+      // Zuerst die Aufnahme beenden: Der Upload legt die recordings-Zeile an,
+      // solange die Session noch nicht beendet ist. So kann die Auto-Migration
+      // die Session nicht zwischen PATCH und Upload aus der Alt-Ansicht nehmen.
+      let audioWarning: string | null = null;
+      const recorder = recorderRef.current;
+      recorderRef.current = null;
+      if (recorder) {
+        try {
+          const result = await recorder.stop();
+          if (result.pending || !result.recordingId) {
+            audioWarning =
+              "Die Aufnahme wurde lokal gespeichert und wird bei der nächsten Verbindung hochgeladen.";
+          } else if (result.truncated) {
+            audioWarning = "Die Aufnahme wurde unterbrochen und ist eventuell unvollständig.";
+          }
+        } catch (error) {
+          audioWarning =
+            error instanceof Error && error.message
+              ? error.message
+              : "Die Aufnahme konnte nicht abgeschlossen werden.";
+        }
+      }
+
+      let sessionSaved = true;
       try {
         if (sessionId) {
           await updateSession(sessionId, {
@@ -150,18 +182,18 @@ export function MeditationPage() {
             note: note.trim() || null,
           });
         }
-        if (recorderRef.current) {
-          await recorderRef.current.stop().catch(() => {});
-          recorderRef.current = null;
-        }
       } catch {
+        sessionSaved = false;
         notify("Session konnte nicht gespeichert werden", "error");
       }
 
       sessionIdRef.current = null;
+      preflightOkAtRef.current = null;
+      setPreflightState("idle");
       setNote("");
       await load();
-      if (sessionId) setRatingTarget(sessionId);
+      if (sessionSaved && sessionId) setRatingTarget(sessionId);
+      if (audioWarning) notify(audioWarning, "warning");
       finishingRef.current = false;
     },
     [load, note, notify]
@@ -189,8 +221,69 @@ export function MeditationPage() {
     return () => window.clearInterval(interval);
   }, [running, plannedSec, intervalGong, finish]);
 
-  const start = async () => {
+  const runRecordingPreflight = useCallback(async (): Promise<
+    { ok: true } | { ok: false; message: string }
+  > => {
+    setPreflightState("checking");
+    setRecordError(null);
     try {
+      await testAudioRecording();
+      preflightOkAtRef.current = Date.now();
+      setPreflightState("ok");
+      return { ok: true };
+    } catch (error) {
+      preflightOkAtRef.current = null;
+      setPreflightState("error");
+      return {
+        ok: false,
+        message:
+          error instanceof Error && error.message
+            ? error.message
+            : "Die Audioaufnahme konnte nicht gestartet werden.",
+      };
+    }
+  }, []);
+
+  const handleRecordingToggle = async (checked: boolean) => {
+    if (starting || running) return;
+    setStartError(null);
+    setRecordError(null);
+    if (!checked) {
+      setWithRecording(false);
+      preflightOkAtRef.current = null;
+      setPreflightState("idle");
+      return;
+    }
+    setWithRecording(true);
+    const result = await runRecordingPreflight();
+    if (!result.ok) {
+      // Die Aufnahme ist auf diesem Gerät nicht möglich. Schalter zurücksetzen,
+      // damit die Meditation trotzdem (ohne Aufnahme) gestartet werden kann.
+      setWithRecording(false);
+      setRecordError(result.message);
+    }
+  };
+
+  const start = async () => {
+    if (starting || running || preflightState === "checking") return;
+    setStarting(true);
+    setStartError(null);
+    setRecordError(null);
+    try {
+      if (withRecording) {
+        const fresh =
+          preflightOkAtRef.current !== null && Date.now() - preflightOkAtRef.current < PREFLIGHT_VALID_MS;
+        if (!fresh) {
+          const check = await runRecordingPreflight();
+          if (!check.ok) {
+            const message = `Aufnahme nicht möglich: ${check.message} Die Meditation wurde nicht gestartet.`;
+            setStartError(message);
+            notify(message, "error");
+            return;
+          }
+        }
+      }
+
       audioContextRef.current = new AudioContext();
       await audioContextRef.current.resume().catch(() => {});
       lastGongRef.current = 0;
@@ -203,7 +296,14 @@ export function MeditationPage() {
 
       if (withRecording) {
         const recorder = new AudioRecorder();
-        await recorder.start({ ownerType: "meditation_session", ownerId: session.id });
+        try {
+          await recorder.start({ ownerType: "meditation_session", ownerId: session.id });
+        } catch (error) {
+          // Ohne laufende Aufnahme soll auch keine leere Session zurückbleiben.
+          sessionIdRef.current = null;
+          await deleteSession(session.id).catch(() => {});
+          throw error;
+        }
         recorderRef.current = recorder;
       }
 
@@ -213,7 +313,12 @@ export function MeditationPage() {
       setRunning(true);
       setPaused(false);
     } catch (error) {
-      notify(`Start fehlgeschlagen: ${String(error)}`, "error");
+      const message = error instanceof Error && error.message ? error.message : String(error);
+      const text = `Start fehlgeschlagen: ${message}`;
+      setStartError(text);
+      notify(text, "error");
+    } finally {
+      setStarting(false);
     }
   };
 
@@ -309,7 +414,13 @@ export function MeditationPage() {
               </Stack>
               <Stack direction="row" spacing={2} justifyContent="center" sx={{ mt: 2 }}>
                 <FormControlLabel
-                  control={<Switch checked={withRecording} onChange={(event) => setWithRecording(event.target.checked)} />}
+                  control={
+                    <Switch
+                      checked={withRecording}
+                      onChange={(event) => void handleRecordingToggle(event.target.checked)}
+                      disabled={starting || preflightState === "checking"}
+                    />
+                  }
                   label="Aufnehmen"
                 />
                 <FormControlLabel
@@ -317,7 +428,35 @@ export function MeditationPage() {
                   label="Gong alle 5 min"
                 />
               </Stack>
-              <Button variant="contained" size="large" sx={{ mt: 2 }} onClick={start}>
+              {preflightState === "checking" && (
+                <Stack direction="row" spacing={1} justifyContent="center" alignItems="center" sx={{ mt: 1.5 }}>
+                  <CircularProgress size={14} aria-label="Mikrofon wird getestet" />
+                  <Typography variant="caption" color="text.secondary">
+                    Mikrofon wird getestet …
+                  </Typography>
+                </Stack>
+              )}
+              {preflightState === "ok" && withRecording && (
+                <Chip size="small" color="success" variant="outlined" label="Mikrofon bereit" sx={{ mt: 1.5 }} />
+              )}
+              {recordError && (
+                <Alert severity="error" sx={{ mt: 2, textAlign: "left" }} onClose={() => setRecordError(null)}>
+                  Aufnahme nicht möglich: {recordError} Die Meditation kann ohne Aufnahme gestartet werden.
+                </Alert>
+              )}
+              {startError && (
+                <Alert severity="error" sx={{ mt: 2, textAlign: "left" }} onClose={() => setStartError(null)}>
+                  {startError}
+                </Alert>
+              )}
+              <Button
+                variant="contained"
+                size="large"
+                sx={{ mt: 2 }}
+                onClick={() => void start()}
+                loading={starting}
+                disabled={starting || preflightState === "checking"}
+              >
                 Starten
               </Button>
             </>
@@ -376,6 +515,9 @@ export function MeditationPage() {
                     </Typography>
                     <Stack direction="row" spacing={1} alignItems="center">
                       <RatingStars value={session.concentration} />
+                      {session.archived && (
+                        <Chip size="small" variant="outlined" color="default" label="Vault-Archiv" />
+                      )}
                       {session.recordings.length > 0 && (
                         <Chip
                           size="small"
@@ -396,17 +538,19 @@ export function MeditationPage() {
                       )}
                     </Stack>
                   </Box>
-                  <IconButton
-                    size="small"
-                    onClick={async (event) => {
-                      event.stopPropagation();
-                      if (!window.confirm("Session löschen?")) return;
-                      await deleteSession(session.id);
-                      await load();
-                    }}
-                  >
-                    <DeleteIcon fontSize="small" />
-                  </IconButton>
+                  {!session.archived && (
+                    <IconButton
+                      size="small"
+                      onClick={async (event) => {
+                        event.stopPropagation();
+                        if (!window.confirm("Session löschen?")) return;
+                        await deleteSession(session.id);
+                        await load();
+                      }}
+                    >
+                      <DeleteIcon fontSize="small" />
+                    </IconButton>
+                  )}
                 </Stack>
               </Paper>
             ))}
@@ -490,9 +634,10 @@ function SessionDialog({ session, onClose, onChanged }: SessionDialogProps) {
   const notify = useNotify();
   const [commentText, setCommentText] = useState("");
   const [busy, setBusy] = useState(false);
+  const archived = Boolean(session.archived);
 
   const addNewComment = async () => {
-    if (!commentText.trim()) return;
+    if (archived || !commentText.trim()) return;
     setBusy(true);
     try {
       await addComment(session.id, commentText);
@@ -507,33 +652,50 @@ function SessionDialog({ session, onClose, onChanged }: SessionDialogProps) {
   return (
     <Dialog open onClose={onClose} maxWidth="md" fullWidth>
       <DialogTitle>
-        {new Date(session.startedAt).toLocaleString("de-DE")} · {Math.round(session.actualDurationSec / 60)} min
+        <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+          <span>
+            {new Date(session.startedAt).toLocaleString("de-DE")} · {Math.round(session.actualDurationSec / 60)} min
+          </span>
+          {archived && <Chip size="small" variant="outlined" label="Vault-Archiv · schreibgeschützt" />}
+        </Stack>
       </DialogTitle>
       <DialogContent>
+        {archived && (
+          <Alert severity="info" sx={{ mb: 2 }}>
+            Diese Meditation wurde in den privaten Vault migriert. Sie bleibt mit Aufnahme, Transkript und Notiz
+            lesbar, kann hier aber nicht mehr geändert oder gelöscht werden.
+          </Alert>
+        )}
         <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 2 }}>
           <Typography variant="caption" color="text.secondary">
             Konzentration
           </Typography>
           <RatingStars
             value={session.concentration}
-            onChange={async (value) => {
-              await updateSession(session.id, { concentration: value });
-              onChanged();
-            }}
+            onChange={
+              archived
+                ? undefined
+                : async (value) => {
+                    await updateSession(session.id, { concentration: value });
+                    onChanged();
+                  }
+            }
           />
         </Stack>
 
-        {session.recordings.length > 0 ? (
+        {(session.recordings.length > 0 || session.note) && (
           <Stack spacing={2}>
+            {session.note && (
+              <Typography variant="body2" sx={{ whiteSpace: "pre-wrap" }}>
+                {session.note}
+              </Typography>
+            )}
             {session.recordings.map((recording) => (
               <RecordingView key={recording.id} recording={recording} onSaved={onChanged} />
             ))}
           </Stack>
-        ) : session.note ? (
-          <Typography variant="body2" sx={{ whiteSpace: "pre-wrap" }}>
-            {session.note}
-          </Typography>
-        ) : (
+        )}
+        {session.recordings.length === 0 && !session.note && (
           <Typography variant="body2" color="text.secondary">
             Keine Aufnahme und keine Notiz.
           </Typography>
@@ -556,44 +718,52 @@ function SessionDialog({ session, onClose, onChanged }: SessionDialogProps) {
                     {comment.text}
                   </Typography>
                 </Box>
-                <IconButton
-                  size="small"
-                  onClick={async () => {
-                    await deleteComment(session.id, comment.id);
-                    onChanged();
-                  }}
-                >
-                  <DeleteIcon fontSize="small" />
-                </IconButton>
+                {!archived && (
+                  <IconButton
+                    size="small"
+                    onClick={async () => {
+                      await deleteComment(session.id, comment.id);
+                      onChanged();
+                    }}
+                  >
+                    <DeleteIcon fontSize="small" />
+                  </IconButton>
+                )}
               </Stack>
             </Paper>
           ))}
           {session.comments.length === 0 && (
             <Typography variant="body2" color="text.secondary">
-              Noch keine Kommentare.
+              {archived ? "Keine Kommentare." : "Noch keine Kommentare."}
             </Typography>
           )}
-          <Stack direction="row" spacing={1}>
-            <TextField
-              size="small"
-              fullWidth
-              placeholder="Kommentar hinzufügen"
-              value={commentText}
-              onChange={(event) => setCommentText(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
-                  event.preventDefault();
-                  void addNewComment();
-                }
-              }}
-            />
-            <Button variant="contained" onClick={addNewComment} disabled={busy || !commentText.trim()}>
-              Hinzufügen
-            </Button>
-            <DictateButton
-              onText={(text) => setCommentText((current) => (current ? `${current} ${text}` : text))}
-            />
-          </Stack>
+          {archived ? (
+            <Typography variant="caption" color="text.secondary">
+              Kommentare sind im Vault archiviert und schreibgeschützt.
+            </Typography>
+          ) : (
+            <Stack direction="row" spacing={1}>
+              <TextField
+                size="small"
+                fullWidth
+                placeholder="Kommentar hinzufügen"
+                value={commentText}
+                onChange={(event) => setCommentText(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.shiftKey) {
+                    event.preventDefault();
+                    void addNewComment();
+                  }
+                }}
+              />
+              <Button variant="contained" onClick={addNewComment} disabled={busy || !commentText.trim()}>
+                Hinzufügen
+              </Button>
+              <DictateButton
+                onText={(text) => setCommentText((current) => (current ? `${current} ${text}` : text))}
+              />
+            </Stack>
+          )}
         </Stack>
       </DialogContent>
       <DialogActions>

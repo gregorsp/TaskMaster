@@ -20,6 +20,142 @@ const SECURE_CONTEXT_ERROR =
   "Aufnahmen sind nur über HTTPS oder localhost möglich. Bitte die App über eine sichere Verbindung öffnen.";
 const BROWSER_UNSUPPORTED_ERROR = "Dieser Browser unterstützt keine Audioaufnahme.";
 const NO_ACTIVE_RECORDING_ERROR = "Es läuft keine Aufnahme";
+const EMPTY_PREFLIGHT_ERROR =
+  "Die Testaufnahme lieferte keine Audiodaten. Bitte prüfe das Mikrofon und den Browser.";
+
+const PREFLIGHT_DURATION_MS = 600;
+
+/** Dieselben Aufnahmeeinstellungen für den Vorabtest und die echte Aufnahme. */
+const AUDIO_CONSTRAINTS: MediaTrackConstraints = {
+  channelCount: 1,
+  echoCancellation: false,
+  noiseSuppression: false,
+  autoGainControl: false,
+};
+
+export interface RecordingPreflightResult {
+  mimeType: string;
+  bytes: number;
+  durationMs: number;
+}
+
+function errorName(error: unknown): string {
+  if (error && typeof error === "object" && "name" in error) {
+    const name = (error as { name?: unknown }).name;
+    if (typeof name === "string") return name;
+  }
+  return "";
+}
+
+/** Übersetzt Browser-Fehler in verständliche deutsche Meldungen für die UI. */
+export function describeRecordingError(error: unknown): string {
+  const message = error instanceof Error ? error.message.trim() : "";
+  switch (errorName(error)) {
+    case "NotAllowedError":
+    case "PermissionDeniedError":
+      return "Mikrofonzugriff wurde abgelehnt. Bitte erlaube den Zugriff in den Browser-Einstellungen.";
+    case "NotFoundError":
+    case "DevicesNotFoundError":
+      return "Kein Mikrofon gefunden. Bitte prüfe, ob ein Mikrofon verfügbar ist.";
+    case "NotReadableError":
+    case "TrackStartError":
+      return "Das Mikrofon wird gerade von einer anderen App verwendet oder ist nicht verfügbar.";
+    case "OverconstrainedError":
+    case "ConstraintNotSatisfiedError":
+      return "Das Mikrofon unterstützt die benötigte Aufnahmeeinstellung nicht.";
+    case "NotSupportedError":
+      return "Dieser Browser unterstützt das benötigte Audioformat nicht.";
+    case "AbortError":
+      return "Die Mikrofonaufnahme wurde vom Gerät abgebrochen.";
+    case "SecurityError":
+      return "Der Browser verweigert den Mikrofonzugriff in dieser Umgebung.";
+    default:
+      return message || "Die Audioaufnahme konnte nicht gestartet werden.";
+  }
+}
+
+/**
+ * Kurzer Vorabtest vor einer Aufnahme: prüft sicheren Kontext, Format,
+ * Mikrofonzugriff und ob der Browser tatsächlich Audiodaten liefert.
+ *
+ * Der Test nimmt ca. 0,6 s auf und beendet die Mikrofon-Spuren anschließend
+ * wieder. Fehler kommen als verständliche deutsche Meldung an.
+ */
+export async function testAudioRecording(options?: {
+  durationMs?: number;
+}): Promise<RecordingPreflightResult> {
+  if (!window.isSecureContext) {
+    throw new Error(SECURE_CONTEXT_ERROR);
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error(BROWSER_UNSUPPORTED_ERROR);
+  }
+  const mimeType = pickMimeType();
+  const durationMs = Math.max(250, Math.min(options?.durationMs ?? PREFLIGHT_DURATION_MS, 5000));
+
+  let stream: MediaStream | null = null;
+  let recorder: MediaRecorder | null = null;
+  let timer: number | undefined;
+
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: AUDIO_CONSTRAINTS });
+    const chunks: Blob[] = [];
+    const activeRecorder = new MediaRecorder(stream, {
+      mimeType,
+      audioBitsPerSecond: 128_000,
+    });
+    recorder = activeRecorder;
+    activeRecorder.ondataavailable = (event: BlobEvent) => {
+      if (event.data.size > 0) chunks.push(event.data);
+    };
+
+    const bytesRecorded = await new Promise<number>((resolve, reject) => {
+      activeRecorder.onerror = () => {
+        reject(new Error("Die Testaufnahme ist fehlgeschlagen."));
+      };
+      activeRecorder.onstop = () => {
+        resolve(chunks.reduce((total, chunk) => total + chunk.size, 0));
+      };
+      try {
+        activeRecorder.start();
+      } catch (error) {
+        reject(error);
+        return;
+      }
+      timer = window.setTimeout(() => {
+        try {
+          if (activeRecorder.state !== "inactive") activeRecorder.stop();
+        } catch (error) {
+          reject(error);
+        }
+      }, durationMs);
+    });
+
+    if (bytesRecorded <= 0) throw new Error(EMPTY_PREFLIGHT_ERROR);
+    return { mimeType, bytes: bytesRecorded, durationMs };
+  } catch (error) {
+    throw new Error(describeRecordingError(error));
+  } finally {
+    if (timer !== undefined) window.clearTimeout(timer);
+    if (recorder) {
+      try {
+        recorder.ondataavailable = null;
+        recorder.onerror = null;
+        recorder.onstop = null;
+        if (recorder.state !== "inactive") recorder.stop();
+      } catch {
+        // Der Test ist beendet; Aufräumen darf den ursprünglichen Fehler nicht verdecken.
+      }
+    }
+    stream?.getTracks().forEach((track) => {
+      try {
+        track.stop();
+      } catch {
+        // Spur eventuell bereits vom Browser beendet.
+      }
+    });
+  }
+}
 
 let activeRecordings = 0;
 
@@ -82,6 +218,8 @@ export class AudioRecorder {
   private stopResolve: ((result: StopResult) => void) | null = null;
   private stopPromise: Promise<StopResult> | null = null;
   private finishPromise: Promise<void> | null = null;
+  /** Ergebnis des letzten Abschlusses; erlaubt `stop()` nach einem Browser-Stopp. */
+  private lastResult: StopResult | null = null;
   private stopInitiated = false;
   private stoppedByBrowser = false;
   private countedActive = false;
@@ -125,14 +263,7 @@ export class AudioRecorder {
     await this.unlockAudioContext();
 
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-        },
-      });
+      this.stream = await navigator.mediaDevices.getUserMedia({ audio: AUDIO_CONSTRAINTS });
 
       this.mimeType = mimeType;
       this.ownerType = options.ownerType;
@@ -145,6 +276,7 @@ export class AudioRecorder {
       this.stopResolve = null;
       this.stopPromise = null;
       this.finishPromise = null;
+      this.lastResult = null;
       this.stopInitiated = false;
       this.stoppedByBrowser = false;
 
@@ -184,7 +316,7 @@ export class AudioRecorder {
     } catch (error) {
       // Keine Mikrofon-Spuren oder Listener zurücklassen, wenn der Start scheitert.
       this.cleanup();
-      throw error;
+      throw new Error(describeRecordingError(error));
     }
   }
 
@@ -196,6 +328,10 @@ export class AudioRecorder {
   async stop(): Promise<StopResult> {
     const recorder = this.mediaRecorder;
     if (!recorder && !this.finishPromise) {
+      // Der Browser hat die Aufnahme bereits von sich aus beendet und
+      // abgeschlossen (z. B. beim Sperren des Bildschirms). Dann liegt das
+      // Ergebnis schon vor und muss nicht als „keine Aufnahme“ gemeldet werden.
+      if (this.lastResult) return this.lastResult;
       throw new Error(NO_ACTIVE_RECORDING_ERROR);
     }
 
@@ -365,6 +501,7 @@ export class AudioRecorder {
     }
 
     if (result.recordingId) this.recordingId = result.recordingId;
+    this.lastResult = result;
     const resolve = this.stopResolve;
     this.stopResolve = null;
     resolve?.(result);

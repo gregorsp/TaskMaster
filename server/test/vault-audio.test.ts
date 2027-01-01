@@ -422,11 +422,23 @@ describe("Migration von Alt-Audio und Transkripten", () => {
     });
     expect(search.json().results.some((result: { kind: string; path: string }) => result.kind === "transcript" && result.path.includes("raw/transcripts/"))).toBe(true);
 
-    // Alte Ansichten sind ausgeblendet.
+    // Alte Ansichten sind ausgeblendet; die migrierte Meditation bleibt als
+    // schreibgeschütztes Vault-Archiv mit ihrer Aufnahme sichtbar.
     expect((await app.inject({ method: "GET", url: "/api/notes", headers: headers(ownerToken) })).json().items).toEqual([]);
     const day = await app.inject({ method: "GET", url: "/api/journal/day?date=2026-04-02", headers: headers(ownerToken) });
     expect(day.json().entries).toEqual([]);
-    expect((await app.inject({ method: "GET", url: "/api/meditation/sessions", headers: headers(ownerToken) })).json().sessions).toEqual([]);
+    const sourcedSessions = (
+      await app.inject({ method: "GET", url: "/api/meditation/sessions", headers: headers(ownerToken) })
+    ).json().sessions;
+    expect(sourcedSessions).toHaveLength(1);
+    expect(sourcedSessions[0]).toMatchObject({
+      id: sessionId,
+      archived: true,
+      note: "Ruhige Sitzung.",
+      actualDurationSec: 580,
+      concentration: 4,
+    });
+    expect(sourcedSessions[0].recordings.map((recording: { id: string }) => recording.id)).toEqual([sessionRecordingId]);
 
     // Cleanup löscht die Alt-Inhalte, aber nicht die Vault-Audio-Metadaten.
     const cleanup = await app.inject({ method: "POST", url: "/api/vault/migration/cleanup", headers: headers(ownerToken) });
@@ -439,6 +451,14 @@ describe("Migration von Alt-Audio und Transkripten", () => {
     expect(getRawDb().exec("SELECT COUNT(*) FROM recordings WHERE user_id = ?", [ownerId])[0].values[0][0]).toBe(3);
     expect(getRawDb().exec("SELECT COUNT(*) FROM transcript_segments")[0].values[0][0]).toBe(4);
     expect(getRawDb().exec("SELECT COUNT(*) FROM notes WHERE user_id = ?", [ownerId])[0].values[0][0]).toBe(0);
+
+    // Die Archiv-Sitzung und ihre Aufnahme bleiben nach dem Cleanup sichtbar.
+    const archivedAfterCleanup = (
+      await app.inject({ method: "GET", url: "/api/meditation/sessions", headers: headers(ownerToken) })
+    ).json().sessions;
+    expect(archivedAfterCleanup).toHaveLength(1);
+    expect(archivedAfterCleanup[0]).toMatchObject({ id: sessionId, archived: true, note: "Ruhige Sitzung." });
+    expect(archivedAfterCleanup[0].recordings.map((recording: { id: string }) => recording.id)).toEqual([sessionRecordingId]);
 
     // Nach dem Cleanup bleiben die Aufnahmen über die Vault-Dateien abspielbar.
     for (const [recordingId, bytes] of [

@@ -396,17 +396,36 @@ describe("Migrationszentrum", () => {
 
     const sessions = await app.inject({ method: "GET", url: "/api/meditation/sessions", headers: headers(ownerToken) });
     expect(sessions.statusCode).toBe(200);
-    expect(sessions.json().sessions).toEqual([]);
-    expect(sessions.json().stats.totalSessions).toBe(0);
+    // Migrierte Meditationen sind nicht mehr unsichtbar: Sie kommen
+    // schreibgeschützt aus dem Vault und erscheinen genau einmal.
+    expect(sessions.json().sessions).toHaveLength(1);
+    expect(sessions.json().sessions[0]).toMatchObject({
+      id: fx.sessionId,
+      archived: true,
+      actualDurationSec: 540,
+      plannedDurationSec: 600,
+      concentration: 4,
+      note: "Ruhig und konzentriert.",
+      recordings: [],
+      rawPath: meditationDetail.json().rawPath,
+    });
+    expect(sessions.json().sessions[0].comments.map((comment: { text: string }) => comment.text)).toEqual([
+      "Kommentar eins.",
+      "Kommentar zwei.",
+    ]);
+    expect(sessions.json().stats.totalSessions).toBe(1);
+    expect(sessions.json().stats.totalMinutes).toBe(9);
     const medStats = await app.inject({ method: "GET", url: "/api/meditation/stats", headers: headers(ownerToken) });
-    expect(medStats.json().totalSessions).toBe(0);
+    expect(medStats.json().totalSessions).toBe(1);
     const rangeStats = await app.inject({
       method: "GET",
       url: "/api/stats/meditation?range=custom&from=2026-01-01&to=2026-01-31",
       headers: headers(ownerToken),
     });
     expect(rangeStats.statusCode).toBe(200);
-    expect(rangeStats.json().totals.sessions).toBe(0);
+    expect(rangeStats.json().totals.sessions).toBe(1);
+    expect(rangeStats.json().totals.minutes).toBe(9);
+    expect(rangeStats.json().totals.comments).toBe(2);
     const patchSession = await app.inject({
       method: "PATCH",
       url: `/api/meditation/sessions/${fx.sessionId}`,
@@ -447,6 +466,24 @@ describe("Migrationszentrum", () => {
     expect(countRows("journal_answers")).toBe(0);
     expect(countRows("meditation_sessions")).toBe(0);
     expect(countRows("meditation_comments")).toBe(0);
+
+    // Auch nach dem Cleanup bleibt die archivierte Sitzung aus dem Vault sichtbar.
+    const sessionsAfterCleanup = await app.inject({
+      method: "GET",
+      url: "/api/meditation/sessions",
+      headers: headers(ownerToken),
+    });
+    expect(sessionsAfterCleanup.json().sessions).toHaveLength(1);
+    expect(sessionsAfterCleanup.json().sessions[0]).toMatchObject({
+      id: fx.sessionId,
+      archived: true,
+      note: "Ruhig und konzentriert.",
+    });
+    expect(sessionsAfterCleanup.json().sessions[0].comments.map((comment: { text: string }) => comment.text)).toEqual([
+      "Kommentar eins.",
+      "Kommentar zwei.",
+    ]);
+    expect(sessionsAfterCleanup.json().stats.totalSessions).toBe(1);
 
     // Vault-Dateien und Manifest bleiben nach dem Cleanup unangetastet.
     for (const item of manifest) {

@@ -215,3 +215,28 @@ Suchindex. `sql.js` kann weder FTS5 noch SQLite-Erweiterungen laden; Node 24 bri
   sind Audio-/Transkript-Pipeline (Phase 4), Task-Agent ohne Vault-Zugriff (Phase 5),
   Wiki-Kompilierung und Reflexions-Chat (Phase 6), Backup-/Restore-/Purge (Phase 7) sowie
   die opt-in Entitätserkennung mit Modellwahl (Phase 8).
+
+### Nachtrag 2026-12-31: sichtbare Archiv-Meditationen und laufende Aufnahmen
+
+Die Ausblendung migrierter Meditationen aus der bisherigen Ansicht hatte in der Praxis
+zur Folge, dass der gesamte Bestand nach der Auto-Migration nicht mehr auffindbar war
+(es gab keine allgemeine Vault-Oberfläche). Außerdem konnte die Auto-Migration eine
+**laufende** Meditationssitzung migrieren, bevor die Aufnahme beim Beenden hochgeladen
+wurde; das abschließende `PATCH` lief dann ins Leer und die Aufnahme wurde verworfen.
+
+- `/api/meditation/sessions` mischt die migrierten Vault-Sitzungen (`archived: true`,
+  inklusive Notiz, Kommentaren, Aufnahmen und `rawPath`) schreibgeschützt unter die
+  Legacy-Sitzungen (`archived: false`). Limit/Sortierung gelten für die gemischte Liste.
+  `/api/meditation/stats` und `/api/stats/meditation` zählen Archivsitzungen und
+  -kommentare mit (owner-only; `scope=all` bleibt unverändert ausgeschlossen).
+  Schreibzugriffe auf archivierte Sitzungen bleiben `404`; nach dem Cleanup bleiben
+  Archiv und Aufnahmen lesbar.
+- Laufende Sitzungen (`meditation_sessions.ended_at IS NULL`) sind **keine**
+  Migrationskandidaten – weder im Auto- noch im manuellen Lauf. Der Client beendet beim
+  Abschluss zuerst die Aufnahme (inklusive Upload der `recordings`-Zeile) und aktualisiert
+  erst danach die Sitzung; ein Fehler beim Sitzungs-PATCH verhindert den
+  Aufnahmeabschluss nicht mehr.
+- Vor dem Start einer Meditation mit Aufnahme prüft der Client das Mikrofon mit einer
+  kurzen Testaufnahme (~0,6 s) und meldet fehlende Berechtigung/Format-/Gerätefehler
+  vor dem Start. Ein fehlgeschlagener Test verhindert den Start mit Aufnahme; die
+  Meditation kann ohne Aufnahme gestartet werden.

@@ -229,9 +229,15 @@ export function writeRaw(userId: string, input: RawWriteInput): RawWriteResult {
   return { path: safe, sha256: effectiveHash, bytes, created };
 }
 
-/** Liest alle Markdown-Rohdateien (sortiert) inklusive Frontmatter und Body. */
-export function listRawMarkdown(userId: string): ParsedEntryContext[] {
-  const dir = path.join(userVaultDir(userId), "raw");
+/**
+ * Liest alle Markdown-Rohdateien (sortiert) inklusive Frontmatter und Body.
+ * Optional lässt sich der Scan auf einen Raw-Unterordner begrenzen (z. B.
+ * `raw/meditation`), damit die Meditationsansicht nicht bei jedem Aufruf alle
+ * Transkripte und Notizen mitliest.
+ */
+export function listRawMarkdown(userId: string, under?: string): ParsedEntryContext[] {
+  const startRel = under === undefined ? "raw" : assertRawPath(under).replace(/\/+$/, "");
+  const dir = resolveUserVaultPath(userId, startRel);
   if (!existsSync(dir)) return [];
   const results: ParsedEntryContext[] = [];
 
@@ -261,7 +267,7 @@ export function listRawMarkdown(userId: string): ParsedEntryContext[] {
     }
   };
 
-  walk(dir, "raw");
+  walk(dir, startRel);
   return results.sort((a, b) => a.summary.rawPath.localeCompare(b.summary.rawPath));
 }
 
