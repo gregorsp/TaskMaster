@@ -33,7 +33,6 @@ import {
   Close as CloseIcon,
   FilterAltOff as ResetIcon,
   HubOutlined as FocusIcon,
-  InfoOutlined as InfoIcon,
   OpenInNew as OpenInNewIcon,
   Refresh as RefreshIcon,
   Sync as SyncIcon,
@@ -61,6 +60,7 @@ import { getEntitySnapshot } from "../../api/entitiesApi";
 import { formatDay } from "../../utils/format";
 import { HighlightedText } from "./HighlightedText";
 import { SourceEvidenceDialog, type EvidenceTarget } from "./SourceEvidenceDialog";
+import { WikiInfoButton } from "./WikiInfoPopover";
 import {
   KNOWLEDGE_ENTITY_COLORS,
   KNOWLEDGE_ENTITY_TYPES,
@@ -81,6 +81,13 @@ interface WikiGraphPanelProps {
   onOpenWikiPage: (path: string) => void;
   onSyncKnowledge?: () => void;
   syncing?: boolean;
+  /** Ob der Graph-Tab gerade sichtbar ist (für `fitView` nach dem Wieder-Einblenden). */
+  active?: boolean;
+  /**
+   * Einmaliger Refresh-Anstoß (z. B. nach Kompilierung oder fremder Aktivität).
+   * Kein Polling: der Graph lädt nur bei Filter-/Fokusänderung oder diesem Signal.
+   */
+  refreshSignal?: number;
 }
 
 type EntityNodeData = {
@@ -359,6 +366,8 @@ export function WikiGraphPanel({
   onOpenWikiPage,
   onSyncKnowledge,
   syncing = false,
+  active = true,
+  refreshSignal,
 }: WikiGraphPanelProps) {
   const theme = useTheme();
 
@@ -416,6 +425,9 @@ export function WikiGraphPanel({
   }, []);
 
   useEffect(() => {
+    // Fokus erst übernehmen, wenn der Graph sichtbar ist – so wird beim
+    // Seitenwechsel im Seiten-Tab kein versteckter Graph-Abruf ausgelöst.
+    if (!active) return;
     if (
       initialFocusPath &&
       initialFocusPath !== initialFocusRef.current &&
@@ -425,7 +437,7 @@ export function WikiGraphPanel({
       setFocusPath(initialFocusPath);
       setSelectedEdgeId(null);
     }
-  }, [initialFocusPath]);
+  }, [active, initialFocusPath]);
 
   /* ----------------------------- Graph laden ------------------------------ */
 
@@ -495,6 +507,17 @@ export function WikiGraphPanel({
     }
     void fetchGraph();
   }, [dateError, fetchGraph]);
+
+  // Einmaliger Refresh-Anstoß (kein Polling): z. B. nachdem eine Kompilierung
+  // oder eine Aktivität eines anderen Geräts abgeschlossen wurde.
+  const lastRefreshSignalRef = useRef(refreshSignal);
+  useEffect(() => {
+    if (refreshSignal === undefined || refreshSignal === lastRefreshSignalRef.current) return;
+    if (!active) return;
+    lastRefreshSignalRef.current = refreshSignal;
+    if (dateError) return;
+    void fetchGraph();
+  }, [active, dateError, fetchGraph, refreshSignal]);
 
   /* ------------------------------- Ableitungen ---------------------------- */
 
@@ -686,9 +709,9 @@ export function WikiGraphPanel({
         >
           {focusNotFound
             ? `Für „${focusLabel ?? focusPath}“ sind im Wissensgraphen (mit den aktuellen Filtern) keine Entitäten enthalten. Es werden nur Entitäten mit Destillaten und aufgelösten Entitätsnennungen aufgenommen.`
-            : graph.nodes.length === 0
-              ? "Es liegen noch keine destillierten Aussagen mit erkannten Entitäten vor. Aktualisiere die Wissensbasis, damit Destillate entstehen, aus denen Knoten und belegte Verbindungen gebildet werden."
-              : "Entitäten werden nur verbunden, wenn sie in derselben destillierten Aussage vorkommen. Für die aktuellen Filter gibt es keine solchen gemeinsamen Aussagen – es gibt keine KI-Beziehungsextraktion und keine geschätzten Kanten."}
+              : graph.nodes.length === 0
+                ? "Es liegen noch keine destillierten Aussagen mit erkannten Entitäten vor. Aktualisiere die Wissensbasis, damit Destillate entstehen, aus denen Knoten und belegte Verbindungen gebildet werden."
+              : "Entitäten werden nur verbunden, wenn sie in derselben destillierten Aussage vorkommen. Für die aktuellen Filter gibt es keine solchen gemeinsamen Aussagen."}
         </Typography>
         {noConnections && graph.nodes.length > 0 && (
           <Stack
@@ -783,18 +806,34 @@ export function WikiGraphPanel({
   return (
     <Box>
       <Box sx={{ mb: 1.5 }}>
-        <Typography variant="h5" component="h2" sx={{ fontWeight: 700 }}>
-          Wissensgraph
-        </Typography>
-        <Typography
-          variant="body2"
-          color="text.secondary"
-          sx={{ mt: 0.75, maxWidth: 880, lineHeight: 1.65 }}
-        >
-          Der Graph zeigt, welche Entitäten in denselben destillierten Aussagen vorkommen.
-          Verbindungen sind ungerichtet und ungelabelt – es gibt keine KI-Beziehungsextraktion,
-          nur belegte gemeinsame Vorkommen. Klicke einen Knoten, um seine Wiki-Seite zu öffnen,
-          oder eine Verbindung, um die Belege zu sehen.
+        <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
+          <Typography variant="h5" component="h2" sx={{ fontWeight: 700 }}>
+            Wissensgraph
+          </Typography>
+          <WikiInfoButton label="Über den Wissensgraphen" paperWidth={460}>
+            <Stack spacing={1.25}>
+              <Typography variant="subtitle2" component="h3" fontWeight={700}>
+                Über den Wissensgraphen
+              </Typography>
+              <Typography variant="body2" component="p" sx={{ m: 0, lineHeight: 1.65 }}>
+                Der Graph zeigt, welche Entitäten in denselben destillierten Aussagen vorkommen.
+                Verbindungen sind ungerichtet und ungelabelt – es gibt keine
+                KI-Beziehungsextraktion, nur belegte gemeinsame Vorkommen. Klicke einen Knoten, um
+                seine Wiki-Seite zu öffnen, oder eine Verbindung, um die Belege zu sehen.
+              </Typography>
+              <Typography variant="body2" component="p" sx={{ m: 0, lineHeight: 1.65 }}>
+                Knotenfarbe = Entitätstyp. Die Linienstärke entspricht der Anzahl gemeinsamer
+                Belege. Es gibt keine Pfeile, keine Kantentypen und keine geschätzten Kanten.
+              </Typography>
+              <Typography variant="body2" component="p" sx={{ m: 0, lineHeight: 1.65 }}>
+                Filter: Entitätstypen, Fokus-Entität mit 1–2 Schritten Nachbarschaft, Quelle und
+                Zeitraum. Mit „Gesamtansicht“ hebst du den Fokus auf.
+              </Typography>
+            </Stack>
+          </WikiInfoButton>
+        </Stack>
+        <Typography variant="body2" color="text.secondary" sx={{ lineHeight: 1.5 }}>
+          Entitäten, die in denselben destillierten Aussagen vorkommen.
         </Typography>
       </Box>
 
@@ -1156,7 +1195,7 @@ export function WikiGraphPanel({
                       <GraphCanvas
                         nodes={flow.nodes}
                         edges={flow.edges}
-                        fitKey={`${graphRevision}-${selectedEdge ? "panel" : "full"}`}
+                        fitKey={`${graphRevision}-${selectedEdge ? "panel" : "full"}-${active ? "active" : "hidden"}`}
                         onNodeClick={handleNodeClick}
                         onEdgeClick={handleEdgeClick}
                         onPaneClick={handlePaneClick}
@@ -1210,22 +1249,10 @@ export function WikiGraphPanel({
                         }}
                       />
                       <Typography variant="caption" color="text.secondary">
-                        Verbindung (Linienstärke = Anzahl gemeinsamer Belege; ungerichtet,
-                        ungelabelt)
+                        Verbindung
                       </Typography>
                     </Stack>
                   </Stack>
-                  <Typography
-                    variant="caption"
-                    color="text.secondary"
-                    component="p"
-                    sx={{ mt: 0.75, lineHeight: 1.55 }}
-                  >
-                    <InfoIcon sx={{ fontSize: 13, mr: 0.5, verticalAlign: "text-bottom" }} />
-                    Knotenfarbe = Entitätstyp. Klick auf einen Knoten öffnet die Wiki-Seite (auch
-                    ohne KI-Wissensseite); Klick auf eine Verbindung zeigt die gemeinsamen
-                    Aussagen und Belege. Keine Pfeile, keine Kantentypen, keine KI-Beziehungen.
-                  </Typography>
                 </Box>
 
                 {selectedEdge && (
@@ -1292,8 +1319,8 @@ export function WikiGraphPanel({
                       component="p"
                       sx={{ mt: 0.75, lineHeight: 1.55 }}
                     >
-                      Beide Entitäten kommen in denselben destillierten Aussagen vor. Die
-                      Verbindung entsteht ausschließlich aus diesen gemeinsamen Vorkommen.
+                      Beide Entitäten kommen in denselben destillierten Aussagen vor – die
+                      Verbindung entsteht ausschließlich daraus.
                     </Typography>
                     <Box sx={{ mt: 1.5 }}>
                       {selectedEdge.evidence.length === 0 ? (

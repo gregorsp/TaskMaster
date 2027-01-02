@@ -7,22 +7,27 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import {
+  Accordion,
+  AccordionDetails,
+  AccordionSummary,
   Alert,
   Box,
   Button,
   Chip,
   CircularProgress,
+  IconButton,
   LinearProgress,
   Paper,
   Stack,
+  Tooltip,
   Typography,
 } from "@mui/material";
 import { alpha, useTheme } from "@mui/material/styles";
 import {
   AddCircleOutline as AddFactIcon,
   AutoAwesome as AutoAwesomeIcon,
+  ExpandMore as ExpandMoreIcon,
   History as HistoryIcon,
-  InfoOutlined as InfoIcon,
   Refresh as RefreshIcon,
   Sync as SyncIcon,
   WarningAmber as WarningIcon,
@@ -38,17 +43,17 @@ import {
   type KnowledgeWikiPageResponse,
 } from "../../api/knowledgeApi";
 import { useNotify } from "../../context/NotifyContext";
-import { formatDateTime, formatDay } from "../../utils/format";
+import { formatDay } from "../../utils/format";
 import { AiBlockView } from "./AiBlockView";
 import { CorrectionDialog } from "./CorrectionDialog";
 import { CorrectionHistoryDialog } from "./CorrectionHistoryDialog";
 import { SourceEvidenceDialog, type EvidenceTarget } from "./SourceEvidenceDialog";
 import {
+  type AiWikiPageMeta,
   collectPageSources,
   fallbackEntityLabelFromPath,
   findPageBlock,
   getKnowledgeApiErrorMessage,
-  knowledgeProviderLabel,
   knowledgeSourceKindLabel,
   truncateText,
   upsertCorrection,
@@ -62,9 +67,18 @@ interface EntityAiWikiSectionProps {
   knowledgeStatus: KnowledgeStatus | null;
   knowledgeStatusLoading: boolean;
   syncing: boolean;
+  /** Wiki-Bereich ist belegt (Kompilierung, Wissensbasis-Jobs …) – Aktionen deaktivieren. */
+  busy?: boolean;
   onSyncKnowledge: () => void;
   onRefreshStatus: () => void;
-  onAiPagePresenceChange: (hasPage: boolean) => void;
+  /**
+   * Meldet die Metadaten der KI-Wissensseite nach oben, damit die
+   * Info-Seitenleiste Anbieter/Modell/Erzeugungszeit/Abdeckung anzeigen kann.
+   * Wird beim Polling und nach Korrekturen aktuell gehalten.
+   */
+  onMetaChange?: (meta: AiWikiPageMeta) => void;
+  /** Meldet, ob gerade eine KI-Seite angefordert wird (Wiki-Bereich belegt). */
+  onBusyChange?: (busy: boolean) => void;
   /** Wird erhöht, wenn „Alle KI-Seiten aktualisieren“ angestoßen wurde. */
   refreshSignal: number;
 }
@@ -153,9 +167,11 @@ export function EntityAiWikiSection({
   knowledgeStatus,
   knowledgeStatusLoading,
   syncing,
+  busy = false,
   onSyncKnowledge,
   onRefreshStatus,
-  onAiPagePresenceChange,
+  onMetaChange,
+  onBusyChange,
   refreshSignal,
 }: EntityAiWikiSectionProps) {
   const notify = useNotify();
@@ -248,10 +264,30 @@ export function EntityAiWikiSection({
     };
   }, [load]);
 
-  const hasAiPage = Boolean(data?.page);
   useEffect(() => {
-    onAiPagePresenceChange(hasAiPage);
-  }, [hasAiPage, onAiPagePresenceChange]);
+    if (!onMetaChange || !data) return;
+    const page = data.page;
+    onMetaChange({
+      pagePath,
+      supported: data.supported,
+      hasPage: Boolean(page),
+      status: data.generation.status,
+      error: data.generation.error ?? null,
+      provider: page?.provider ?? data.generation.provider ?? null,
+      model: page?.model ?? data.generation.model ?? null,
+      generatedAt: page?.generatedAt ?? data.generation.generatedAt ?? null,
+      coverage: page?.coverage ?? null,
+      stale: Boolean(page?.stale) || data.generation.status === "stale",
+      correctionsAccepted: page?.corrections.accepted ?? 0,
+    });
+  }, [data, onMetaChange, pagePath]);
+
+  useEffect(() => {
+    onBusyChange?.(building);
+    return () => {
+      if (building) onBusyChange?.(false);
+    };
+  }, [building, onBusyChange]);
 
   const generationStatus = data?.generation.status ?? null;
 
@@ -299,7 +335,7 @@ export function EntityAiWikiSection({
   }, [refreshSignal, load]);
 
   const requestBuild = useCallback(async () => {
-    if (buildingRef.current) return;
+    if (buildingRef.current || busy) return;
     buildingRef.current = true;
     setBuilding(true);
     setActionError(null);
@@ -335,7 +371,7 @@ export function EntityAiWikiSection({
       buildingRef.current = false;
       if (mountedRef.current) setBuilding(false);
     }
-  }, [load, notify, onRefreshStatus, pagePath]);
+  }, [busy, load, notify, onRefreshStatus, pagePath]);
 
   /* ------------------------- Korrekturen & Belege -------------------------- */
 
@@ -531,12 +567,6 @@ export function EntityAiWikiSection({
   const pageSources = page ? collectPageSources(page) : [];
   const entityName =
     data?.entity?.name ?? page?.entity.name ?? fallbackEntityLabelFromPath(pagePath);
-  const generationMeta =
-    data?.generation.provider || data?.generation.model
-      ? [knowledgeProviderLabel(data?.generation.provider), data?.generation.model]
-          .filter(Boolean)
-          .join(" · ")
-      : null;
 
   const needsSync = Boolean(
     knowledgeStatus &&
@@ -589,80 +619,64 @@ export function EntityAiWikiSection({
       {data && data.supported && page && (
         <Box ref={contentRef} onMouseUp={handleContentMouseUp}>
           <Stack
-            direction={{ xs: "column", md: "row" }}
-            spacing={1.5}
+            direction={{ xs: "column", sm: "row" }}
+            spacing={1}
             justifyContent="space-between"
-            alignItems={{ xs: "flex-start", md: "flex-start" }}
+            alignItems={{ xs: "flex-start", sm: "center" }}
             useFlexGap
-            sx={{ mb: 1.5 }}
+            sx={{ mb: 1.25 }}
           >
-            <Box sx={{ minWidth: 0 }}>
-              <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
-                <Typography
-                  variant="h6"
-                  component="h3"
-                  sx={{
-                    fontWeight: 700,
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 0.75,
-                    lineHeight: 1.3,
-                  }}
-                >
-                  <AutoAwesomeIcon sx={{ fontSize: 20, color: "primary.main" }} />
-                  KI-Wissensseite
-                </Typography>
-                {stale && (
-                  <Chip
-                    size="small"
-                    color="warning"
-                    variant="outlined"
-                    icon={<WarningIcon />}
-                    label="veraltet"
-                  />
-                )}
-                {isGenerating && (
-                  <Chip
-                    size="small"
-                    color="info"
-                    variant="outlined"
-                    label={genStatus === "queued" ? "in Warteschlange" : "wird aktualisiert"}
-                  />
-                )}
-                {page.corrections.accepted > 0 && (
-                  <Chip
-                    size="small"
-                    color="success"
-                    variant="outlined"
-                    label={`${page.corrections.accepted} Nutzerkorrektur${page.corrections.accepted === 1 ? "" : "en"}`}
-                  />
-                )}
-              </Stack>
-              <Typography
-                variant="caption"
-                color="text.secondary"
-                component="div"
-                sx={{ mt: 0.75, lineHeight: 1.6 }}
-              >
-                Erzeugt am {formatDateTime(page.generatedAt)} · {knowledgeProviderLabel(page.provider)}{" "}
-                · Modell {page.model || "unbekannt"}
-              </Typography>
-              <Typography
-                variant="caption"
-                color="text.secondary"
-                component="div"
-                sx={{ mt: 0.25, lineHeight: 1.6 }}
-              >
-                Quellen: {page.coverage.sourcesUsed} von {page.coverage.sources} genutzt ·{" "}
-                {page.coverage.units} Wissensbausteine
-                {page.coverage.localOnlyExcluded > 0
-                  ? ` · ${page.coverage.localOnlyExcluded} lokal-only ausgeschlossen`
-                  : ""}
-              </Typography>
-            </Box>
             <Stack
               direction="row"
               spacing={1}
+              alignItems="center"
+              flexWrap="wrap"
+              useFlexGap
+              sx={{ minWidth: 0 }}
+            >
+              <Typography
+                variant="h6"
+                component="h3"
+                sx={{
+                  fontWeight: 700,
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 0.75,
+                  lineHeight: 1.3,
+                }}
+              >
+                <AutoAwesomeIcon sx={{ fontSize: 20, color: "primary.main" }} />
+                KI-Wissensseite
+              </Typography>
+              {stale && (
+                <Chip
+                  size="small"
+                  color="warning"
+                  variant="outlined"
+                  icon={<WarningIcon />}
+                  label="veraltet"
+                />
+              )}
+              {isGenerating && (
+                <Chip
+                  size="small"
+                  color="info"
+                  variant="outlined"
+                  label={genStatus === "queued" ? "in Warteschlange" : "wird aktualisiert"}
+                />
+              )}
+              {page.corrections.accepted > 0 && (
+                <Chip
+                  size="small"
+                  color="success"
+                  variant="outlined"
+                  label={`${page.corrections.accepted} Nutzerkorrektur${page.corrections.accepted === 1 ? "" : "en"}`}
+                />
+              )}
+            </Stack>
+            <Stack
+              direction="row"
+              spacing={0.75}
               alignItems="center"
               flexWrap="wrap"
               useFlexGap
@@ -670,32 +684,36 @@ export function EntityAiWikiSection({
             >
               <Button
                 size="small"
-                variant="outlined"
+                variant="contained"
                 startIcon={<RefreshIcon />}
                 onClick={() => void requestBuild()}
                 loading={building}
-                disabled={building || isGenerating}
+                disabled={building || isGenerating || busy}
+                title="KI-Wissensseite aus den aktuellen Destillaten neu erzeugen bzw. aktualisieren"
               >
                 KI-Seite aktualisieren
               </Button>
               <Button
                 size="small"
-                variant="outlined"
+                variant="text"
                 startIcon={<AddFactIcon />}
                 onClick={openAddDialog}
-                disabled={building}
+                disabled={building || busy}
               >
                 Fakt ergänzen
               </Button>
-              <Button
-                size="small"
-                variant="outlined"
-                startIcon={<HistoryIcon />}
-                onClick={() => setHistoryOpen(true)}
-                disabled={building}
-              >
-                Korrekturhistorie
-              </Button>
+              <Tooltip title="Korrekturhistorie">
+                <span>
+                  <IconButton
+                    size="small"
+                    onClick={() => setHistoryOpen(true)}
+                    disabled={building || busy}
+                    aria-label="Korrekturhistorie"
+                  >
+                    <HistoryIcon fontSize="small" />
+                  </IconButton>
+                </span>
+              </Tooltip>
             </Stack>
           </Stack>
 
@@ -718,7 +736,7 @@ export function EntityAiWikiSection({
                   color="inherit"
                   size="small"
                   onClick={() => void requestBuild()}
-                  disabled={building}
+                  disabled={building || busy}
                 >
                   Jetzt aktualisieren
                 </Button>
@@ -739,7 +757,7 @@ export function EntityAiWikiSection({
                   color="inherit"
                   size="small"
                   onClick={() => void requestBuild()}
-                  disabled={building}
+                  disabled={building || busy}
                 >
                   Erneut versuchen
                 </Button>
@@ -916,100 +934,88 @@ export function EntityAiWikiSection({
             </Box>
           )}
 
-          <Box component="section" aria-labelledby="ai-wiki-sources" sx={{ mb: 2 }}>
-            <Typography
-              id="ai-wiki-sources"
-              variant="subtitle1"
-              component="h4"
-              sx={{ fontWeight: 700, mb: 1 }}
+          {pageSources.length > 0 && (
+            <Accordion
+              disableGutters
+              variant="outlined"
+              sx={{ borderRadius: 2, "&::before": { display: "none" }, mb: 1 }}
             >
-              Berücksichtigte Quellen ({pageSources.length})
-            </Typography>
-            {pageSources.length === 0 ? (
-              <Typography variant="body2" color="text.secondary">
-                Keine Quellenhinweise auf dieser Seite.
-              </Typography>
-            ) : (
-              <Stack spacing={1}>
-                {pageSources.map((source) => (
-                  <Paper
-                    key={source.sourceKey}
-                    variant="outlined"
-                    sx={{ p: 1.25, borderRadius: 1.5, minWidth: 0 }}
-                  >
-                    <Stack
-                      direction={{ xs: "column", sm: "row" }}
-                      spacing={1}
-                      alignItems={{ xs: "flex-start", sm: "center" }}
-                      justifyContent="space-between"
-                      useFlexGap
+              <AccordionSummary
+                expandIcon={<ExpandMoreIcon />}
+                aria-controls="ai-wiki-sources"
+                id="ai-wiki-sources-header"
+              >
+                <Typography variant="subtitle2" component="h4" sx={{ fontWeight: 700 }}>
+                  Berücksichtigte Quellen ({pageSources.length})
+                </Typography>
+              </AccordionSummary>
+              <AccordionDetails id="ai-wiki-sources">
+                <Stack spacing={1}>
+                  {pageSources.map((source) => (
+                    <Paper
+                      key={source.sourceKey}
+                      variant="outlined"
+                      sx={{ p: 1.25, borderRadius: 1.5, minWidth: 0 }}
                     >
-                      <Box sx={{ minWidth: 0 }}>
-                        <Typography
-                          variant="body2"
-                          component="div"
-                          sx={{ fontWeight: 600, overflowWrap: "anywhere", lineHeight: 1.4 }}
-                        >
-                          {source.sourceTitle || "Quelle"}
-                        </Typography>
-                        <Stack
-                          direction="row"
-                          spacing={0.75}
-                          alignItems="center"
-                          flexWrap="wrap"
-                          useFlexGap
-                          sx={{ mt: 0.35 }}
-                        >
-                          <Chip
-                            size="small"
-                            variant="outlined"
-                            label={knowledgeSourceKindLabel(source.sourceKind)}
-                            sx={{ height: 20, fontSize: "0.68rem" }}
-                          />
-                          {source.sourceDate && (
+                      <Stack
+                        direction={{ xs: "column", sm: "row" }}
+                        spacing={1}
+                        alignItems={{ xs: "flex-start", sm: "center" }}
+                        justifyContent="space-between"
+                        useFlexGap
+                      >
+                        <Box sx={{ minWidth: 0 }}>
+                          <Typography
+                            variant="body2"
+                            component="div"
+                            sx={{ fontWeight: 600, overflowWrap: "anywhere", lineHeight: 1.4 }}
+                          >
+                            {source.sourceTitle || "Quelle"}
+                          </Typography>
+                          <Stack
+                            direction="row"
+                            spacing={0.75}
+                            alignItems="center"
+                            flexWrap="wrap"
+                            useFlexGap
+                            sx={{ mt: 0.35 }}
+                          >
                             <Chip
                               size="small"
                               variant="outlined"
-                              label={formatDay(source.sourceDate)}
+                              label={knowledgeSourceKindLabel(source.sourceKind)}
                               sx={{ height: 20, fontSize: "0.68rem" }}
                             />
-                          )}
-                          <Typography variant="caption" color="text.secondary">
-                            {source.citations.length}{" "}
-                            {source.citations.length === 1 ? "Beleg" : "Belege"}
-                          </Typography>
-                        </Stack>
-                      </Box>
-                      <Button
-                        size="small"
-                        variant="outlined"
-                        onClick={() => openCitation(source.citations[0]!)}
-                        disabled={source.citations.length === 0}
-                        sx={{ flexShrink: 0 }}
-                      >
-                        Beleg ansehen
-                      </Button>
-                    </Stack>
-                  </Paper>
-                ))}
-              </Stack>
-            )}
-          </Box>
-
-          <Typography
-            variant="caption"
-            color="text.secondary"
-            component="p"
-            sx={{ mt: 2, lineHeight: 1.55, display: "flex", gap: 0.5, alignItems: "flex-start" }}
-          >
-            <InfoIcon sx={{ fontSize: 14, mt: 0.25, flexShrink: 0 }} />
-            <span>
-              Text mit der Maus markieren, um eine Aussage als falsch zu melden oder zu korrigieren.
-              Jede Aussage trägt Inline-Belege; die KI-Seite ergänzt den deterministischen Inhalt,
-              ersetzt ihn aber nicht. Übernommene Nutzerkorrekturen werden bei künftigen
-              Aktualisierungen berücksichtigt.
-            </span>
-          </Typography>
+                            {source.sourceDate && (
+                              <Chip
+                                size="small"
+                                variant="outlined"
+                                label={formatDay(source.sourceDate)}
+                                sx={{ height: 20, fontSize: "0.68rem" }}
+                              />
+                            )}
+                            <Typography variant="caption" color="text.secondary">
+                              {source.citations.length}{" "}
+                              {source.citations.length === 1 ? "Beleg" : "Belege"}
+                            </Typography>
+                          </Stack>
+                        </Box>
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          onClick={() => openCitation(source.citations[0]!)}
+                          disabled={source.citations.length === 0}
+                          sx={{ flexShrink: 0 }}
+                        >
+                          Beleg ansehen
+                        </Button>
+                      </Stack>
+                    </Paper>
+                  ))}
+                </Stack>
+              </AccordionDetails>
+            </Accordion>
+          )}
         </Box>
       )}
 
@@ -1061,11 +1067,6 @@ export function EntityAiWikiSection({
                 Die KI-Wissensseite für „{entityName}“ wird aus deinen Destillaten erstellt. Diese
                 Ansicht aktualisiert sich automatisch, sobald sie fertig ist.
               </Typography>
-              {generationMeta && (
-                <Typography variant="caption" color="text.secondary" component="div" sx={{ mt: 0.75 }}>
-                  {generationMeta}
-                </Typography>
-              )}
             </Paper>
           ) : (
             <>
@@ -1078,7 +1079,7 @@ export function EntityAiWikiSection({
                       color="inherit"
                       size="small"
                       onClick={() => void requestBuild()}
-                      disabled={building}
+                      disabled={building || busy}
                     >
                       Erneut versuchen
                     </Button>
@@ -1126,8 +1127,7 @@ export function EntityAiWikiSection({
                     >
                       Für „{entityName}“ gibt es noch keine KI-Wissensseite. Sie fasst Kurzfassung,
                       Fließtext, Steckbrief und Widersprüche aus deinen Destillaten zusammen – jeder
-                      Punkt mit Beleg. Die deterministische Wiki-Seite unten bleibt unverändert
-                      erhalten.
+                      Punkt mit Beleg.
                     </Typography>
                     {knowledgeStatusLoading && !knowledgeStatus && (
                       <Typography
@@ -1160,7 +1160,7 @@ export function EntityAiWikiSection({
                         startIcon={syncing ? <CircularProgress size={14} /> : <SyncIcon />}
                         onClick={onSyncKnowledge}
                         loading={syncing}
-                        disabled={syncing || building}
+                        disabled={syncing || building || busy}
                         sx={{ mt: 1.25 }}
                       >
                         Wissensbasis aktualisieren
@@ -1172,7 +1172,7 @@ export function EntityAiWikiSection({
                     startIcon={building ? <CircularProgress size={16} color="inherit" /> : <AutoAwesomeIcon />}
                     onClick={() => void requestBuild()}
                     loading={building}
-                    disabled={building}
+                    disabled={building || busy}
                     sx={{ flexShrink: 0 }}
                   >
                     KI-Seite erzeugen

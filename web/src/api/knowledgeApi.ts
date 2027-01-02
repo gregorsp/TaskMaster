@@ -31,7 +31,6 @@ export interface DistilledUnit {
 export interface KnowledgeSettings {
   autoEvaluateMitschnitte: boolean;
   autoMaintainWiki: boolean;
-  includeLocalOnly: boolean;
   aiProvider: AiProvider | null;
   hasAiKey: boolean;
 }
@@ -122,7 +121,6 @@ export type AcceptTaskSuggestionInput =
 export interface KnowledgeStatus {
   sourcesTotal: number;
   sourcesEligible: number;
-  localOnlyExcluded: number;
   distilled: number;
   pending: number;
   running: number;
@@ -140,8 +138,6 @@ export interface MitschnittTranscript {
   createdAt: string | null;
   hasTranscript: boolean;
   speakerLabels: string[];
-  privacy: "cloud" | "local_only" | "mixed" | null;
-  localOnly: boolean;
 }
 
 export type MitschnittEvaluationStatus = "idle" | "queued" | "running" | "done" | "failed" | "stale";
@@ -227,7 +223,7 @@ export interface AiWikiPageView {
   provider: string;
   model: string;
   stale: boolean;
-  coverage: { sources: number; units: number; sourcesUsed: number; localOnlyExcluded: number };
+  coverage: { sources: number; units: number; sourcesUsed: number };
   summary: AiBlock[];
   prose: Array<{ heading: string; blocks: AiBlock[] }>;
   steckbrief: AiBlock[];
@@ -312,7 +308,6 @@ export async function getKnowledgeSettings(): Promise<KnowledgeSettings> {
 export async function updateKnowledgeSettings(patch: {
   autoEvaluateMitschnitte?: boolean;
   autoMaintainWiki?: boolean;
-  includeLocalOnly?: boolean;
 }): Promise<KnowledgeSettings> {
   const { data } = await client.put<KnowledgeSettings>("/knowledge/settings", patch);
   return data;
@@ -353,7 +348,7 @@ export async function getKnowledgeStatus(): Promise<KnowledgeStatus> {
   return data;
 }
 
-export async function syncKnowledge(): Promise<{ queued: number; alreadyDone: number; skippedLocalOnly: number }> {
+export async function syncKnowledge(): Promise<{ queued: number; alreadyDone: number }> {
   const { data } = await client.post("/knowledge/sync", {});
   return data;
 }

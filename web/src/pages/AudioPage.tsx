@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Alert,
@@ -9,6 +9,7 @@ import {
   IconButton,
   LinearProgress,
   Paper,
+  Skeleton,
   Stack,
   Tooltip,
   Typography,
@@ -16,6 +17,7 @@ import {
 import { OpenInNew as OpenIcon, Replay as ReplayIcon } from "@mui/icons-material";
 import { useAuth } from "../context/AuthContext";
 import { useNotify } from "../context/NotifyContext";
+import { useActivity } from "../context/ActivityContext";
 import {
   getAudioOverview,
   requeueFailedJobs,
@@ -25,6 +27,7 @@ import {
 } from "../api/audioApi";
 import { retryJob } from "../api/notesApi";
 import { AudioStatsPanel } from "../components/stats/AudioStatsPanel";
+import { BusyArea } from "../components/common/BusyArea";
 import {
   formatBytes,
   formatDateTime,
@@ -67,12 +70,14 @@ function JobRow({
   onOpen,
   onRetry,
   retrying,
+  actionsDisabled,
 }: {
   job: AudioJob;
   isOwn: boolean;
   onOpen: (path: string) => void;
   onRetry: (job: AudioJob) => void;
   retrying: boolean;
+  actionsDisabled: boolean;
 }) {
   const finished = job.finishedAt ?? (job.status === "done" ? job.updatedAt : null);
   const meta = [
@@ -128,8 +133,13 @@ function JobRow({
       {job.status === "failed" && (
         <Tooltip title="Erneut in die Warteschlange">
           <span>
-            <IconButton size="small" onClick={() => onRetry(job)} disabled={retrying}>
-              <ReplayIcon fontSize="small" />
+            <IconButton
+              size="small"
+              onClick={() => onRetry(job)}
+              disabled={actionsDisabled || retrying}
+              aria-label={`${jobTitle(job)} erneut in die Warteschlange`}
+            >
+              {retrying ? <CircularProgress size={16} color="inherit" /> : <ReplayIcon fontSize="small" />}
             </IconButton>
           </span>
         </Tooltip>
@@ -145,6 +155,40 @@ function JobRow({
         <Box sx={{ width: 28 }} />
       )}
     </Box>
+  );
+}
+
+/** Lokaler Lade-Platzhalter für die erste Audio-Übersicht (statt zentriertem Spinner). */
+function AudioOverviewSkeleton() {
+  return (
+    <Stack spacing={2} aria-hidden="true">
+      <Paper sx={{ p: 2 }}>
+        <Skeleton variant="text" width="32%" height={32} />
+        <Skeleton variant="rounded" height={8} sx={{ my: 1.5 }} />
+        <Skeleton variant="text" width="62%" />
+        <Skeleton variant="text" width="40%" />
+      </Paper>
+      <Stack direction="row" spacing={1.5} flexWrap="wrap" useFlexGap>
+        {[0, 1, 2, 3].map((index) => (
+          <Paper key={index} variant="outlined" sx={{ p: 1.5, flex: "1 1 130px" }}>
+            <Skeleton variant="text" width="55%" />
+            <Skeleton variant="text" width="35%" height={32} />
+          </Paper>
+        ))}
+      </Stack>
+      <Paper sx={{ p: 2 }}>
+        <Skeleton variant="text" width="28%" height={30} />
+        {[0, 1, 2].map((index) => (
+          <Stack key={index} direction="row" spacing={1.5} alignItems="center" sx={{ py: 0.75 }}>
+            <Box sx={{ flexGrow: 1, minWidth: 0 }}>
+              <Skeleton variant="text" width="60%" />
+              <Skeleton variant="text" width="38%" />
+            </Box>
+            <Skeleton variant="rounded" width={64} height={24} />
+          </Stack>
+        ))}
+      </Paper>
+    </Stack>
   );
 }
 
@@ -223,6 +267,16 @@ export function AudioPage() {
   const { user } = useAuth();
   const notify = useNotify();
   const navigate = useNavigate();
+  const {
+    activities,
+    isAreaBusy,
+    lastCompletedAt,
+    refresh: refreshActivity,
+  } = useActivity();
+
+  const activityBusy = isAreaBusy("transcription");
+  const transcriptionActivity =
+    activities.find((activity) => activity.area === "transcription") ?? null;
 
   const [limit, setLimit] = useState(50);
   const [data, setData] = useState<AudioOverview | null>(null);
@@ -231,18 +285,40 @@ export function AudioPage() {
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [requeueing, setRequeueing] = useState(false);
 
+  const mountedRef = useRef(true);
+  const requestSeqRef = useRef(0);
+  const busyRef = useRef(false);
+  const loadRef = useRef<() => Promise<void>>(async () => {});
+  const wasActivityBusyRef = useRef(activityBusy);
+  const previousCompletedAtRef = useRef<string | null>(lastCompletedAt);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestSeqRef.current += 1;
+    };
+  }, []);
+
   const load = useCallback(async () => {
+    const requestId = ++requestSeqRef.current;
     try {
-      setData(await getAudioOverview({ scope: "mine", limit }));
+      const next = await getAudioOverview({ scope: "mine", limit });
+      if (!mountedRef.current || requestId !== requestSeqRef.current) return;
+      setData(next);
       setError(null);
     } catch (err) {
+      if (!mountedRef.current || requestId !== requestSeqRef.current) return;
       setError(err instanceof Error ? err.message : "Übersicht konnte nicht geladen werden");
     } finally {
-      setLoading(false);
+      if (mountedRef.current && requestId === requestSeqRef.current) setLoading(false);
     }
   }, [limit]);
+  loadRef.current = load;
 
-  const active = Boolean(data?.run) || (data?.deviceJobs ?? 0) > 0;
+  // Solange eine Transkription läuft (auch auf einem anderen Gerät), häufiger
+  // nachladen, damit Fortschritt und Status zeitnah sichtbar bleiben.
+  const active = Boolean(data?.run) || (data?.deviceJobs ?? 0) > 0 || activityBusy;
 
   useEffect(() => {
     void load();
@@ -250,11 +326,52 @@ export function AudioPage() {
     return () => window.clearInterval(timer);
   }, [load, active]);
 
+  // Cross-Device: Endet die Transkription (oder wurde sie zwischen zwei
+  // Abfragen fertig), die Übersicht sofort still nachladen, damit neue
+  // Transkripte und Job-Status ohne Warten erscheinen. Ein gemeinsamer
+  // Durchlauf verhindert doppelte Abfragen, wenn Busy-Ende und
+  // `lastCompletedAt` zusammenfallen.
+  useEffect(() => {
+    const wasBusy = wasActivityBusyRef.current;
+    const previousCompletedAt = previousCompletedAtRef.current;
+    wasActivityBusyRef.current = activityBusy;
+    previousCompletedAtRef.current = lastCompletedAt;
+    if (wasBusy && !activityBusy) {
+      void loadRef.current();
+      return;
+    }
+    if (lastCompletedAt && lastCompletedAt !== previousCompletedAt && !activityBusy) {
+      void loadRef.current();
+    }
+  }, [activityBusy, lastCompletedAt]);
+
+  const initialLoading = loading && !data;
+  // Lokale Lade-/Aktionszustände und die (auch geräteübergreifende)
+  // Transkription sperren und dimmen die Übersicht, statt einen globalen
+  // Overlay zu zeigen.
+  const busy = Boolean(
+    initialLoading || loading || retryingId !== null || requeueing || activityBusy
+  );
+  busyRef.current = busy;
+  const busyLabel = loading
+    ? "Audio-Übersicht wird geladen …"
+    : retryingId !== null
+      ? "Auftrag wird erneut eingeplant …"
+      : requeueing
+        ? "Fehlgeschlagene Aufträge werden erneut eingereiht …"
+        : activityBusy
+          ? transcriptionActivity?.label ?? "Transkription läuft …"
+          : undefined;
+
   const handleRetry = async (job: AudioJob) => {
+    if (busyRef.current || retryingId !== null) return;
     setRetryingId(job.id);
     try {
       await retryJob(job.id);
       notify("Auftrag wieder eingeplant", "success");
+      // Der Server leitet den Transkriptions-Busy-Status aus den Jobs ab;
+      // sofort nachfragen, statt bis zum nächsten Activity-Poll zu warten.
+      void refreshActivity();
       await load();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Erneut einplanen fehlgeschlagen", "error");
@@ -264,6 +381,7 @@ export function AudioPage() {
   };
 
   const handleRequeueAll = async () => {
+    if (busyRef.current || requeueing) return;
     if (!window.confirm("Alle deine fehlgeschlagenen Aufträge erneut in die Warteschlange stellen?")) return;
     setRequeueing(true);
     try {
@@ -272,6 +390,7 @@ export function AudioPage() {
         count === 0 ? "Keine fehlgeschlagenen Aufträge" : `${count} Auftrag${count === 1 ? "" : "e"} wieder eingeplant`,
         count === 0 ? "info" : "success"
       );
+      void refreshActivity();
       await load();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Wieder einreihen fehlgeschlagen", "error");
@@ -294,80 +413,50 @@ export function AudioPage() {
         </Alert>
       )}
 
-      {loading && !data && (
-        <Stack alignItems="center" py={4}>
-          <CircularProgress />
-        </Stack>
-      )}
+      <BusyArea busy={busy} label={busyLabel} block>
+        {initialLoading && <AudioOverviewSkeleton />}
 
-      {data && (
-        <>
-          <ProgressPanel data={data} scope="mine" />
+        {data && (
+          <>
+            <ProgressPanel data={data} scope="mine" />
 
-          <Stack direction="row" spacing={1.5} flexWrap="wrap" useFlexGap mb={2}>
-            <Paper variant="outlined" sx={{ p: 1.5, flex: "1 1 130px" }}>
-              <Typography variant="caption" color="text.secondary" display="block">
-                Offen
-              </Typography>
-              <Typography variant="h6">{data.queue.pending}</Typography>
-            </Paper>
-            <Paper variant="outlined" sx={{ p: 1.5, flex: "1 1 130px" }}>
-              <Typography variant="caption" color="text.secondary" display="block">
-                Fehlgeschlagen
-              </Typography>
-              <Typography variant="h6">{data.queue.failed}</Typography>
-            </Paper>
-            <Paper variant="outlined" sx={{ p: 1.5, flex: "1 1 130px" }}>
-              <Typography variant="caption" color="text.secondary" display="block">
-                In Arbeit
-              </Typography>
-              <Typography variant="h6">{data.queue.running}</Typography>
-            </Paper>
-            <Paper variant="outlined" sx={{ p: 1.5, flex: "1 1 130px" }}>
-              <Typography variant="caption" color="text.secondary" display="block">
-                Offene Audiolänge
-              </Typography>
-              <Typography variant="h6">{formatDuration(data.eta.openMediaMs)}</Typography>
-            </Paper>
-          </Stack>
-
-          <Box sx={{ mb: 3 }}>
-            <AudioStatsPanel scope="mine" />
-          </Box>
-
-          {jobs && jobs.active.length > 0 && (
-            <Paper sx={{ p: 2, mb: 2 }}>
-              <Typography variant="h6" gutterBottom>
-                In Arbeit
-              </Typography>
-              {jobs.active.map((job) => (
-                <JobRow
-                  key={job.id}
-                  job={job}
-                  isOwn={job.userId === user?.id}
-                  onOpen={navigate}
-                  onRetry={handleRetry}
-                  retrying={retryingId === job.id}
-                />
-              ))}
-            </Paper>
-          )}
-
-          {jobs && (
-            <Paper sx={{ p: 2, mb: 2 }}>
-              <Stack direction="row" justifyContent="space-between" alignItems="center" mb={1}>
-                <Typography variant="h6">Zuletzt fertig (24 Stunden)</Typography>
-                <Typography variant="caption" color="text.secondary">
-                  {jobs.recent.length} von {data.recentTotal}
+            <Stack direction="row" spacing={1.5} flexWrap="wrap" useFlexGap mb={2}>
+              <Paper variant="outlined" sx={{ p: 1.5, flex: "1 1 130px" }}>
+                <Typography variant="caption" color="text.secondary" display="block">
+                  Offen
                 </Typography>
-              </Stack>
-
-              {jobs.recent.length === 0 ? (
-                <Typography variant="body2" color="text.secondary">
-                  In den letzten 24 Stunden wurde nichts fertig.
+                <Typography variant="h6">{data.queue.pending}</Typography>
+              </Paper>
+              <Paper variant="outlined" sx={{ p: 1.5, flex: "1 1 130px" }}>
+                <Typography variant="caption" color="text.secondary" display="block">
+                  Fehlgeschlagen
                 </Typography>
-              ) : (
-                jobs.recent.map((job) => (
+                <Typography variant="h6">{data.queue.failed}</Typography>
+              </Paper>
+              <Paper variant="outlined" sx={{ p: 1.5, flex: "1 1 130px" }}>
+                <Typography variant="caption" color="text.secondary" display="block">
+                  In Arbeit
+                </Typography>
+                <Typography variant="h6">{data.queue.running}</Typography>
+              </Paper>
+              <Paper variant="outlined" sx={{ p: 1.5, flex: "1 1 130px" }}>
+                <Typography variant="caption" color="text.secondary" display="block">
+                  Offene Audiolänge
+                </Typography>
+                <Typography variant="h6">{formatDuration(data.eta.openMediaMs)}</Typography>
+              </Paper>
+            </Stack>
+
+            <Box sx={{ mb: 3 }}>
+              <AudioStatsPanel scope="mine" />
+            </Box>
+
+            {jobs && jobs.active.length > 0 && (
+              <Paper sx={{ p: 2, mb: 2 }}>
+                <Typography variant="h6" gutterBottom>
+                  In Arbeit
+                </Typography>
+                {jobs.active.map((job) => (
                   <JobRow
                     key={job.id}
                     job={job}
@@ -375,52 +464,89 @@ export function AudioPage() {
                     onOpen={navigate}
                     onRetry={handleRetry}
                     retrying={retryingId === job.id}
+                    actionsDisabled={busy}
                   />
-                ))
-              )}
+                ))}
+              </Paper>
+            )}
 
-              {data.recentTotal > jobs.recent.length && (
-                <Button size="small" sx={{ mt: 1 }} onClick={() => setLimit((value) => value + 50)}>
-                  Mehr laden
-                </Button>
-              )}
-            </Paper>
-          )}
+            {jobs && (
+              <Paper sx={{ p: 2, mb: 2 }}>
+                <Stack direction="row" justifyContent="space-between" alignItems="center" mb={1}>
+                  <Typography variant="h6">Zuletzt fertig (24 Stunden)</Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    {jobs.recent.length} von {data.recentTotal}
+                  </Typography>
+                </Stack>
 
-          {jobs && (
-            <Paper sx={{ p: 2 }}>
-              <Stack direction="row" justifyContent="space-between" alignItems="center" mb={1} flexWrap="wrap" gap={1}>
-                <Typography variant="h6">Fehlgeschlagen</Typography>
-                <Button
-                  size="small"
-                  variant="outlined"
-                  onClick={() => void handleRequeueAll()}
-                  disabled={requeueing || jobs.failed.length === 0}
-                >
-                  Alle wieder einreihen
-                </Button>
-              </Stack>
+                {jobs.recent.length === 0 ? (
+                  <Typography variant="body2" color="text.secondary">
+                    In den letzten 24 Stunden wurde nichts fertig.
+                  </Typography>
+                ) : (
+                  jobs.recent.map((job) => (
+                    <JobRow
+                      key={job.id}
+                      job={job}
+                      isOwn={job.userId === user?.id}
+                      onOpen={navigate}
+                      onRetry={handleRetry}
+                      retrying={retryingId === job.id}
+                      actionsDisabled={busy}
+                    />
+                  ))
+                )}
 
-              {jobs.failed.length === 0 ? (
-                <Typography variant="body2" color="text.secondary">
-                  Keine fehlgeschlagenen Aufträge.
-                </Typography>
-              ) : (
-                jobs.failed.map((job) => (
-                  <JobRow
-                    key={job.id}
-                    job={job}
-                    isOwn={job.userId === user?.id}
-                    onOpen={navigate}
-                    onRetry={handleRetry}
-                    retrying={retryingId === job.id}
-                  />
-                ))
-              )}
-            </Paper>
-          )}
-        </>
-      )}
+                {data.recentTotal > jobs.recent.length && (
+                  <Button
+                    size="small"
+                    sx={{ mt: 1 }}
+                    onClick={() => setLimit((value) => value + 50)}
+                    disabled={busy}
+                  >
+                    Mehr laden
+                  </Button>
+                )}
+              </Paper>
+            )}
+
+            {jobs && (
+              <Paper sx={{ p: 2 }}>
+                <Stack direction="row" justifyContent="space-between" alignItems="center" mb={1} flexWrap="wrap" gap={1}>
+                  <Typography variant="h6">Fehlgeschlagen</Typography>
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    onClick={() => void handleRequeueAll()}
+                    disabled={busy || jobs.failed.length === 0}
+                    loading={requeueing}
+                  >
+                    Alle wieder einreihen
+                  </Button>
+                </Stack>
+
+                {jobs.failed.length === 0 ? (
+                  <Typography variant="body2" color="text.secondary">
+                    Keine fehlgeschlagenen Aufträge.
+                  </Typography>
+                ) : (
+                  jobs.failed.map((job) => (
+                    <JobRow
+                      key={job.id}
+                      job={job}
+                      isOwn={job.userId === user?.id}
+                      onOpen={navigate}
+                      onRetry={handleRetry}
+                      retrying={retryingId === job.id}
+                      actionsDisabled={busy}
+                    />
+                  ))
+                )}
+              </Paper>
+            )}
+          </>
+        )}
+      </BusyArea>
     </Box>
   );
 }

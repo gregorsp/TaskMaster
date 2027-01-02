@@ -21,6 +21,7 @@ import {
   WarningAmber as WarningIcon,
 } from "@mui/icons-material";
 import type { KnowledgeStatus } from "../../api/knowledgeApi";
+import { WikiInfoButton } from "./WikiInfoPopover";
 
 interface KnowledgeStatusBarProps {
   status: KnowledgeStatus | null;
@@ -29,6 +30,14 @@ interface KnowledgeStatusBarProps {
   actionError: string | null;
   syncing: boolean;
   buildingAll: boolean;
+  /** Bereich ist belegt (lokal oder auf einem anderen Gerät) – Aktionen deaktivieren. */
+  busy?: boolean;
+  /**
+   * `compact`: schmale Leiste über dem Inhalt (Status-Chip, Kurzzähler, Aktionen,
+   * Details hinter `(i)`). `detailed`: Karte in der Info-Seitenleiste bzw. im
+   * Seiteninfo-Popover mit ausführlichen Zählern und Erklärung.
+   */
+  variant?: "compact" | "detailed";
   onRefresh: () => void;
   onSync: () => void;
   onBuildAll: () => void;
@@ -72,12 +81,90 @@ function getStatusChipView(status: KnowledgeStatus): StatusChipView {
   return { label: "Aktuell", color: "success", icon: <CheckCircleIcon /> };
 }
 
+function statusHasRunningWork(status: KnowledgeStatus): boolean {
+  return (
+    status.pending > 0 ||
+    status.running > 0 ||
+    (status.jobs?.pending ?? 0) > 0 ||
+    (status.jobs?.running ?? 0) > 0
+  );
+}
+
 /**
- * Kompakte, globale Leiste für den Zustand der Wissensbasis: Destillate,
- * KI-Wissensseiten und laufende KI-Aufträge. Hier sitzen außerdem
- * „Wissensbasis aktualisieren“ (Destillate) und „Alle KI-Seiten aktualisieren“
- * (KI-Wissensseiten aller Entitätsseiten). Der deterministische Wiki-Compiler
- * bleibt davon unberührt.
+ * Ausführliche Zähler und Erklärung der Wissensbasis: im kompakten `(i)`-Popover
+ * und in der ausführlichen Sidebar-Variante identisch verwendet.
+ */
+function KnowledgeDetailsBody({
+  status,
+  loading,
+  error,
+}: {
+  status: KnowledgeStatus | null;
+  loading: boolean;
+  error: string | null;
+}) {
+  return (
+    <Stack spacing={1}>
+      {status ? (
+        <>
+          <Typography variant="body2" color="text.secondary" component="p" sx={{ m: 0, lineHeight: 1.65 }}>
+            Destillate:{" "}
+            <Box component="strong" sx={{ color: "text.primary" }}>
+              {status.distilled}
+            </Box>{" "}
+            von {status.sourcesEligible} auswertbaren Quellen
+            {status.sourcesTotal !== status.sourcesEligible
+              ? ` (${status.sourcesTotal} Quellen gesamt)`
+              : ""}{" "}
+            · {status.pending} ausstehend · {status.running} läuft · {status.failed} fehlgeschlagen ·{" "}
+            {status.stale} veraltet
+          </Typography>
+          <Typography variant="body2" color="text.secondary" component="p" sx={{ m: 0, lineHeight: 1.65 }}>
+            KI-Wissensseiten: {status.wikiGenerated} von {status.entityPages} Entitätsseiten erzeugt
+            {status.wikiStale > 0 ? ` · ${status.wikiStale} veraltet` : ""}
+          </Typography>
+          <Typography variant="body2" color="text.secondary" component="p" sx={{ m: 0, lineHeight: 1.65 }}>
+            KI-Aufträge: {status.jobs?.running ?? 0} laufend · {status.jobs?.pending ?? 0} wartend
+          </Typography>
+        </>
+      ) : loading ? (
+        <Stack
+          direction="row"
+          spacing={1}
+          alignItems="center"
+          role="status"
+          aria-live="polite"
+          sx={{ color: "text.secondary" }}
+        >
+          <CircularProgress size={16} />
+          <Typography variant="body2">Wissensbasis-Status wird geladen…</Typography>
+        </Stack>
+      ) : (
+        <Typography variant="body2" color="text.secondary" component="p" sx={{ m: 0 }}>
+          Kein Status verfügbar{error ? `: ${error}` : "."}
+        </Typography>
+      )}
+      <Typography variant="caption" color="text.secondary" component="p" sx={{ m: 0, lineHeight: 1.6 }}>
+        Destillate sind die belegte Grundlage für KI-Wissensseiten und den Wissensgraphen.
+        „Wissensbasis aktualisieren“ wertet neue oder geänderte Quellen mit KI aus; „Alle
+        KI-Seiten aktualisieren“ erzeugt bzw. aktualisiert die KI-Wissensseiten aller
+        Entitätsseiten. Der deterministische Wiki-Compiler bleibt davon unabhängig.
+      </Typography>
+    </Stack>
+  );
+}
+
+/**
+ * Zustand der Wissensbasis (Destillate, KI-Wissensseiten, KI-Aufträge).
+ *
+ * - `compact`: Status-Chip + Kurzzähler + Aktionen; ausführliche Zähler und
+ *   Erklärung stecken hinter dem `(i)`-Button.
+ * - `detailed`: dieselben Informationen ausführlich in der Info-Seitenleiste
+ *   bzw. im mobilen Seiteninfo-Popover.
+ *
+ * Die Aktionen sind die einzigen Wissensbasis-Aktionen der Seite: „Wissensbasis
+ * aktualisieren“ (Destillate) und „Alle KI-Seiten aktualisieren“ (KI-Seiten aller
+ * Entitätsseiten). Der deterministische Wiki-Compiler bleibt davon unberührt.
  */
 export function KnowledgeStatusBar({
   status,
@@ -86,160 +173,107 @@ export function KnowledgeStatusBar({
   actionError,
   syncing,
   buildingAll,
+  busy = false,
+  variant = "compact",
   onRefresh,
   onSync,
   onBuildAll,
   onDismissActionError,
 }: KnowledgeStatusBarProps) {
-  const busy = syncing || buildingAll;
+  const detailed = variant === "detailed";
   const statusChip = status ? getStatusChipView(status) : null;
+  const showBusyChip = busy && !(status && statusHasRunningWork(status));
+  const jobCounts =
+    status && (status.jobs?.running ?? 0) + (status.jobs?.pending ?? 0) > 0
+      ? `KI-Aufträge: ${status.jobs?.running ?? 0} laufend · ${status.jobs?.pending ?? 0} wartend`
+      : null;
+  const actionsDisabled = loading || busy || syncing || buildingAll;
 
-  return (
-    <Paper
-      variant="outlined"
-      component="section"
-      aria-label="Wissensbasis"
-      sx={{ p: { xs: 1.5, sm: 2 }, borderRadius: 2, mb: 2 }}
-    >
-      <Stack
-        direction={{ xs: "column", md: "row" }}
-        spacing={1.5}
-        justifyContent="space-between"
-        alignItems={{ xs: "flex-start", md: "center" }}
-        useFlexGap
+  const titleRow = (
+    <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
+      <Typography
+        variant="subtitle2"
+        component={detailed ? "h3" : "h2"}
+        sx={{ fontWeight: 700, display: "flex", alignItems: "center", gap: 0.75 }}
       >
-        <Box sx={{ minWidth: 0 }}>
-          <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
-            <Typography
-              variant="subtitle2"
-              component="h2"
-              sx={{ fontWeight: 700, display: "flex", alignItems: "center", gap: 0.75 }}
-            >
-              <AutoAwesomeIcon sx={{ fontSize: 18, color: "primary.main" }} />
-              Wissensbasis
-            </Typography>
-            {statusChip && (
-              <Chip
-                size="small"
-                color={statusChip.color}
-                variant="outlined"
-                icon={statusChip.icon}
-                label={statusChip.label}
-              />
-            )}
-            {status && ((status.jobs?.running ?? 0) > 0 || (status.jobs?.pending ?? 0) > 0) && (
-              <Chip
-                size="small"
-                variant="outlined"
-                label={`KI-Aufträge: ${status.jobs?.running ?? 0} laufend · ${status.jobs?.pending ?? 0} wartend`}
-              />
-            )}
-          </Stack>
-          {status && (
-            <>
-              <Typography
-                variant="caption"
-                color="text.secondary"
-                component="div"
-                sx={{ mt: 0.75, lineHeight: 1.6 }}
-              >
-                Destillate:{" "}
-                <Box component="strong" sx={{ color: "text.primary" }}>
-                  {status.distilled}
-                </Box>{" "}
-                von {status.sourcesEligible} auswertbaren Quellen
-                {status.sourcesTotal !== status.sourcesEligible
-                  ? ` (${status.sourcesTotal} Quellen gesamt)`
-                  : ""}{" "}
-                · {status.pending} ausstehend · {status.running} läuft · {status.failed}{" "}
-                fehlgeschlagen · {status.stale} veraltet
-              </Typography>
-              <Typography
-                variant="caption"
-                color="text.secondary"
-                component="div"
-                sx={{ mt: 0.25, lineHeight: 1.6 }}
-              >
-                KI-Wissensseiten: {status.wikiGenerated} von {status.entityPages} Entitätsseiten
-                erzeugt
-                {status.wikiStale > 0 ? ` · ${status.wikiStale} veraltet` : ""}
-                {status.localOnlyExcluded > 0
-                  ? ` · ${status.localOnlyExcluded} lokal-only ausgeschlossen`
-                  : ""}
-              </Typography>
-            </>
-          )}
-          {!status && loading && (
-            <Stack
-              direction="row"
-              spacing={1}
-              alignItems="center"
-              role="status"
-              aria-live="polite"
-              sx={{ mt: 1, color: "text.secondary" }}
-            >
-              <CircularProgress size={16} />
-              <Typography variant="caption">Wissensbasis-Status wird geladen…</Typography>
-            </Stack>
-          )}
-          {!status && !loading && !error && (
-            <Typography variant="caption" color="text.secondary" component="div" sx={{ mt: 0.75 }}>
-              Kein Status verfügbar.
-            </Typography>
-          )}
-        </Box>
+        <AutoAwesomeIcon sx={{ fontSize: 18, color: "primary.main" }} />
+        Wissensbasis
+      </Typography>
+      {statusChip && (
+        <Chip
+          size="small"
+          color={statusChip.color}
+          variant="outlined"
+          icon={statusChip.icon}
+          label={statusChip.label}
+        />
+      )}
+      {showBusyChip && (
+        <Chip
+          size="small"
+          color="info"
+          variant="outlined"
+          icon={<CircularProgress size={12} color="inherit" />}
+          label="Wird verarbeitet"
+        />
+      )}
+      {!detailed && jobCounts && <Chip size="small" variant="outlined" label={jobCounts} />}
+    </Stack>
+  );
 
-        <Stack
-          direction="row"
-          spacing={1}
-          alignItems="center"
-          flexWrap="wrap"
-          useFlexGap
-          sx={{ flexShrink: 0 }}
-        >
-          <Tooltip title="Status der Wissensbasis neu laden">
-            <span>
-              <IconButton
-                size="small"
-                onClick={onRefresh}
-                disabled={loading || busy}
-                aria-label="Wissensbasis-Status aktualisieren"
-              >
-                {loading ? <CircularProgress size={16} /> : <RefreshIcon fontSize="small" />}
-              </IconButton>
-            </span>
-          </Tooltip>
-          <Button
+  const actions = (
+    <Stack
+      direction="row"
+      spacing={0.75}
+      alignItems="center"
+      flexWrap="wrap"
+      useFlexGap
+      sx={{ flexShrink: 0 }}
+    >
+      <Tooltip title="Status der Wissensbasis neu laden">
+        <span>
+          <IconButton
             size="small"
-            variant="contained"
-            startIcon={<SyncIcon />}
-            onClick={onSync}
-            loading={syncing}
+            onClick={onRefresh}
             disabled={loading || busy}
-            title="Neue oder geänderte Quellen mit KI destillieren (Grundlage für KI-Wissensseiten und Graph)"
+            aria-label="Wissensbasis-Status aktualisieren"
           >
-            Wissensbasis aktualisieren
-          </Button>
-          <Button
-            size="small"
-            variant="outlined"
-            startIcon={<AutoAwesomeIcon />}
-            onClick={onBuildAll}
-            loading={buildingAll}
-            disabled={loading || busy || (status ? status.entityPages === 0 : false)}
-            title="KI-Wissensseiten für alle Entitätsseiten erzeugen bzw. aktualisieren"
-          >
-            Alle KI-Seiten aktualisieren
-          </Button>
-        </Stack>
-      </Stack>
+            {loading ? <CircularProgress size={16} /> : <RefreshIcon fontSize="small" />}
+          </IconButton>
+        </span>
+      </Tooltip>
+      <Button
+        size="small"
+        variant="contained"
+        startIcon={<SyncIcon />}
+        onClick={onSync}
+        loading={syncing}
+        disabled={actionsDisabled}
+        title="Neue oder geänderte Quellen mit KI destillieren (Grundlage für KI-Wissensseiten und Graph)"
+      >
+        Wissensbasis aktualisieren
+      </Button>
+      <Button
+        size="small"
+        variant="outlined"
+        startIcon={<AutoAwesomeIcon />}
+        onClick={onBuildAll}
+        loading={buildingAll}
+        disabled={actionsDisabled || (status ? status.entityPages === 0 : false)}
+        title="KI-Wissensseiten für alle Entitätsseiten erzeugen bzw. aktualisieren"
+      >
+        Alle KI-Seiten aktualisieren
+      </Button>
+    </Stack>
+  );
 
+  const errors = (
+    <>
       {error && (
         <Alert
           severity="error"
-          sx={{ mt: 1.5 }}
           action={
-            <Button color="inherit" size="small" onClick={onRefresh} disabled={loading}>
+            <Button color="inherit" size="small" onClick={onRefresh} disabled={loading || busy}>
               Erneut versuchen
             </Button>
           }
@@ -248,25 +282,111 @@ export function KnowledgeStatusBar({
         </Alert>
       )}
       {actionError && (
-        <Alert severity="error" sx={{ mt: 1.5 }} onClose={onDismissActionError}>
+        <Alert severity="error" onClose={onDismissActionError}>
           {actionError}
         </Alert>
       )}
+    </>
+  );
 
-      <Typography
-        variant="caption"
-        color="text.secondary"
-        component="p"
-        sx={{ mt: 1.25, lineHeight: 1.55, display: "flex", gap: 0.5, alignItems: "flex-start" }}
+  if (detailed) {
+    return (
+      <Paper
+        variant="outlined"
+        component="section"
+        aria-label="Wissensbasis"
+        sx={{ p: { xs: 1.75, sm: 2 }, borderRadius: 2, minWidth: 0 }}
       >
-        <InfoIcon sx={{ fontSize: 14, mt: 0.25, flexShrink: 0 }} />
-        <span>
-          Destillate sind die belegte Grundlage für KI-Wissensseiten und den Wissensgraphen.
-          „Wissensbasis aktualisieren“ wertet neue oder geänderte Quellen mit KI aus; „Alle
-          KI-Seiten aktualisieren“ erzeugt bzw. aktualisiert die KI-Wissensseiten aller
-          Entitätsseiten. Der deterministische Wiki-Compiler bleibt davon unabhängig.
-        </span>
-      </Typography>
+        <Stack spacing={1.25}>
+          {titleRow}
+          <KnowledgeDetailsBody status={status} loading={loading} error={error} />
+          {actions}
+          {errors}
+        </Stack>
+      </Paper>
+    );
+  }
+
+  return (
+    <Paper
+      variant="outlined"
+      component="section"
+      aria-label="Wissensbasis"
+      sx={{ p: { xs: 1.25, sm: 1.5 }, borderRadius: 2, mb: 2, minWidth: 0 }}
+    >
+      <Stack
+        direction={{ xs: "column", md: "row" }}
+        spacing={1}
+        justifyContent="space-between"
+        alignItems={{ xs: "stretch", md: "center" }}
+        useFlexGap
+      >
+        <Box sx={{ minWidth: 0, flex: 1 }}>
+          {titleRow}
+          {status && (
+            <Typography
+              variant="caption"
+              color="text.secondary"
+              component="div"
+              sx={{ mt: 0.5, lineHeight: 1.55 }}
+            >
+              Destillate{" "}
+              <Box component="strong" sx={{ color: "text.primary" }}>
+                {status.distilled}
+              </Box>
+              /{status.sourcesEligible} · KI-Seiten{" "}
+              <Box component="strong" sx={{ color: "text.primary" }}>
+                {status.wikiGenerated}
+              </Box>
+              /{status.entityPages}
+              {status.failed > 0 ? ` · ${status.failed} fehlgeschlagen` : ""}
+              {status.stale > 0 || status.wikiStale > 0 ? " · veraltet" : ""}
+            </Typography>
+          )}
+          {!status && loading && (
+            <Stack
+              direction="row"
+              spacing={1}
+              alignItems="center"
+              role="status"
+              aria-live="polite"
+              sx={{ mt: 0.75, color: "text.secondary" }}
+            >
+              <CircularProgress size={14} />
+              <Typography variant="caption">Wissensbasis-Status wird geladen…</Typography>
+            </Stack>
+          )}
+          {!status && !loading && !error && (
+            <Typography variant="caption" color="text.secondary" component="div" sx={{ mt: 0.5 }}>
+              Kein Status verfügbar.
+            </Typography>
+          )}
+        </Box>
+        <Stack
+          direction="row"
+          spacing={0.5}
+          alignItems="center"
+          flexWrap="wrap"
+          useFlexGap
+          sx={{ flexShrink: 0 }}
+        >
+          <WikiInfoButton label="Details zur Wissensbasis" paperWidth={440}>
+            <Stack spacing={1}>
+              <Typography
+                variant="subtitle2"
+                component="h3"
+                sx={{ fontWeight: 700, display: "flex", alignItems: "center", gap: 0.75 }}
+              >
+                <AutoAwesomeIcon sx={{ fontSize: 18, color: "primary.main" }} />
+                Wissensbasis
+              </Typography>
+              <KnowledgeDetailsBody status={status} loading={loading} error={error} />
+            </Stack>
+          </WikiInfoButton>
+          {actions}
+        </Stack>
+      </Stack>
+      {(error || actionError) && <Box sx={{ mt: 1.25 }}>{errors}</Box>}
     </Paper>
   );
 }

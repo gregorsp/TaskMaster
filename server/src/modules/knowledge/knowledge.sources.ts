@@ -16,7 +16,6 @@ import { listRawMarkdown } from "../vault/vault.store.js";
 import {
   buildCanonicalTranscriptText,
   getCanonicalTranscriptForNote,
-  getNotePrivacy,
   parseRawTranscriptBody,
 } from "./knowledge.transcripts.js";
 import {
@@ -37,18 +36,7 @@ import {
  *  - noch nicht migrierte Notizen, Tagebucheinträge, Tagebuchantworten und
  *    Meditationen aus der DB,
  *  - Audio-Notizen über ihre kanonische Transkriptfassung.
- *
- * `localOnly` wird über `recordings.privacy` aufgelöst; bei Transkripten einer
- * Notiz gilt: sobald eine Aufnahme `local_only` ist, ist die Quelle lokal-only.
  */
-
-export interface KnowledgeSourceCollection {
-  /** Alle auswertbaren Quellen inklusive lokal-only. */
-  all: KnowledgeSource[];
-  /** Quellen, die mit der aktuellen Einstellung an die KI gehen dürfen. */
-  sources: KnowledgeSource[];
-  excludedLocalOnly: number;
-}
 
 export interface ParsedKnowledgeSourceKey {
   sourceType: KnowledgeSourceType;
@@ -125,7 +113,6 @@ function buildSource(input: {
   segments: KnowledgeSourceSegment[];
   isTranscript: boolean;
   noteId: string | null;
-  localOnly: boolean;
   transcriptVersion: number | null;
 }): KnowledgeSource {
   return {
@@ -152,7 +139,6 @@ function enumerateRawVaultSources(
     const rawPath = entry.summary.rawPath;
     let isTranscript = false;
     let segments: KnowledgeSourceSegment[] = [];
-    let localOnly = false;
     let text = entry.body.trim();
 
     if (kind === "transcript") {
@@ -167,7 +153,6 @@ function enumerateRawVaultSources(
       if (recording && recording.ownerType === "note") continue;
       const recordingId = recording?.id ?? fmRecordingId ?? "raw";
       segments = parseRawTranscriptBody(entry.body, recordingId);
-      if (recording && recording.privacy === "local_only") localOnly = true;
       if (!text && segments.length > 0) text = buildCanonicalTranscriptText(segments);
     }
 
@@ -186,7 +171,6 @@ function enumerateRawVaultSources(
         segments,
         isTranscript,
         noteId: null,
-        localOnly,
         transcriptVersion: null,
       })
     );
@@ -204,7 +188,6 @@ function enumerateNoteSources(userId: string): KnowledgeSource[] {
     if (note.kind === "audio") {
       const canonical = getCanonicalTranscriptForNote(userId, note.id);
       if (!canonical.hasTranscript || !canonical.text || !canonical.text.trim()) continue;
-      const privacy = getNotePrivacy(userId, note.id);
       sources.push(
         buildSource({
           key: `note:${note.id}`,
@@ -217,7 +200,6 @@ function enumerateNoteSources(userId: string): KnowledgeSource[] {
           segments: canonical.segments,
           isTranscript: true,
           noteId: note.id,
-          localOnly: privacy.localOnly,
           transcriptVersion: canonical.version,
         })
       );
@@ -238,7 +220,6 @@ function enumerateNoteSources(userId: string): KnowledgeSource[] {
         segments: [],
         isTranscript: false,
         noteId: note.id,
-        localOnly: false,
         transcriptVersion: null,
       })
     );
@@ -267,7 +248,6 @@ function enumerateJournalEntrySources(userId: string): KnowledgeSource[] {
         segments: [],
         isTranscript: false,
         noteId: null,
-        localOnly: false,
         transcriptVersion: null,
       })
     );
@@ -302,7 +282,6 @@ function enumerateJournalAnswerSources(userId: string): KnowledgeSource[] {
         segments: [],
         isTranscript: false,
         noteId: null,
-        localOnly: false,
         transcriptVersion: null,
       })
     );
@@ -359,7 +338,6 @@ function enumerateMeditationSources(userId: string): KnowledgeSource[] {
         segments: [],
         isTranscript: false,
         noteId: null,
-        localOnly: false,
         transcriptVersion: null,
       })
     );
@@ -388,7 +366,7 @@ export function listNonVaultKnowledgeSources(userId: string): KnowledgeSource[] 
   ].sort((a, b) => a.key.localeCompare(b.key));
 }
 
-/** Alle auswertbaren Quellen inklusive lokal-only, deterministisch sortiert. */
+/** Alle auswertbaren Quellen, deterministisch sortiert. */
 export function listAllKnowledgeSources(userId: string): KnowledgeSource[] {
   const recordingIndex = loadRecordingIndex(userId);
   const all = [
@@ -401,30 +379,19 @@ export function listAllKnowledgeSources(userId: string): KnowledgeSource[] {
   return all.sort((a, b) => a.key.localeCompare(b.key));
 }
 
-/**
- * Quellen unter Berücksichtigung der Lokal-only-Einstellung. `all` enthält
- * weiterhin alle Quellen (für Status/Source-Ansicht), `sources` nur die
- * freigegebenen, `excludedLocalOnly` deren Anzahl.
- */
-export function collectKnowledgeSources(
-  userId: string,
-  includeLocalOnly: boolean
-): KnowledgeSourceCollection {
-  const all = listAllKnowledgeSources(userId);
-  const sources = includeLocalOnly ? all : all.filter((source) => !source.localOnly);
-  return { all, sources, excludedLocalOnly: all.length - sources.length };
+/** Alle aktuell auswertbaren Quellen eines Nutzers, deterministisch sortiert. */
+export function collectKnowledgeSources(userId: string): KnowledgeSource[] {
+  return listAllKnowledgeSources(userId);
 }
 
-/** Einzelne Quelle per Source-Key (standardmäßig inklusive lokal-only). */
+/** Einzelne Quelle per Source-Key. */
 export function getKnowledgeSourceByKey(
   userId: string,
-  sourceKey: string,
-  options: { includeLocalOnly?: boolean } = {}
+  sourceKey: string
 ): KnowledgeSource | null {
   const parsed = parseKnowledgeSourceKey(sourceKey);
   if (!parsed) return null;
-  const collection = collectKnowledgeSources(userId, options.includeLocalOnly ?? true);
-  return collection.sources.find((source) => source.key === sourceKey) ?? null;
+  return collectKnowledgeSources(userId).find((source) => source.key === sourceKey) ?? null;
 }
 
 /** Öffentliche Quellenansicht für `GET /api/knowledge/source`. */

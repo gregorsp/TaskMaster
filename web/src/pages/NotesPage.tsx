@@ -5,7 +5,6 @@ import {
   Box,
   Button,
   Chip,
-  CircularProgress,
   Dialog,
   DialogActions,
   DialogContent,
@@ -13,6 +12,7 @@ import {
   FormControlLabel,
   IconButton,
   Paper,
+  Skeleton,
   Stack,
   Switch,
   TextField,
@@ -25,6 +25,9 @@ import { getApiErrorMessage } from "../api/apiError";
 import { AudioRecorder } from "../audio/recorder";
 import { uploadAudioFileAsRecording } from "../audio/recordingStore";
 import { NoteDialog } from "../components/notes/NoteDialog";
+import { ActivityStatusBanner } from "../components/common/ActivityStatusBanner";
+import { BusyArea } from "../components/common/BusyArea";
+import { useActivity } from "../context/ActivityContext";
 import { useNotify } from "../context/NotifyContext";
 
 const STATE_COLOR: Record<string, "default" | "success" | "warning" | "error" | "info"> = {
@@ -50,8 +53,41 @@ function formatDuration(ms: number): string {
   return `${minutes}:${String(seconds).padStart(2, "0")} min`;
 }
 
+/** Lokaler Lade-Platzhalter für die erste Notizliste (statt zentriertem Spinner). */
+function NotesListSkeleton() {
+  return (
+    <Stack spacing={1} aria-hidden="true">
+      {[0, 1, 2, 3].map((index) => (
+        <Paper
+          key={index}
+          variant="outlined"
+          sx={{ p: 1.5, display: "flex", alignItems: "center", gap: 1.5 }}
+        >
+          <Skeleton variant="circular" width={24} height={24} />
+          <Box sx={{ flex: 1, minWidth: 0 }}>
+            <Skeleton variant="text" width="45%" />
+            <Skeleton variant="text" width="30%" />
+          </Box>
+          <Skeleton variant="rounded" width={72} height={24} />
+        </Paper>
+      ))}
+    </Stack>
+  );
+}
+
 export function NotesPage() {
   const notify = useNotify();
+  const {
+    activities,
+    isAreaBusy,
+    lastCompletedAt,
+    refresh: refreshActivity,
+  } = useActivity();
+  const transcriptionBusy = isAreaBusy("transcription");
+  const transcriptionActivity =
+    activities.find((activity) => activity.area === "transcription") ?? null;
+  const transcriptionStatusLabel =
+    transcriptionActivity?.label ?? "Transkription läuft auf deinem Konto …";
   const [searchParams, setSearchParams] = useSearchParams();
   const [notes, setNotes] = useState<NoteListItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -69,6 +105,9 @@ export function NotesPage() {
   const [uploadingFile, setUploadingFile] = useState(false);
   const recorderRef = useRef<AudioRecorder | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const loadRef = useRef<(options?: { silent?: boolean }) => Promise<void>>(async () => {});
+  const wasTranscriptionBusyRef = useRef(transcriptionBusy);
+  const previousCompletedAtRef = useRef<string | null>(lastCompletedAt);
 
   const load = useCallback(async (options?: { silent?: boolean }) => {
     const silent = options?.silent === true;
@@ -87,6 +126,7 @@ export function NotesPage() {
       if (!silent) setLoading(false);
     }
   }, [query, onlyOpen, onlyMitschnitte, notify]);
+  loadRef.current = load;
 
   useTranscriptionRefresh(() => {
     void load();
@@ -118,6 +158,25 @@ export function NotesPage() {
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [load]);
+
+  // Cross-Device: Endet die Transkription (oder wurde sie zwischen zwei
+  // Abfragen fertig), die Liste still nachladen, damit neue Transkripte und
+  // Status erscheinen – ohne die Liste zu leeren oder den Ladezustand zu
+  // setzen. Ein gemeinsamer Durchlauf verhindert doppelte Abfragen, wenn
+  // Busy-Ende und `lastCompletedAt` zusammenfallen.
+  useEffect(() => {
+    const wasBusy = wasTranscriptionBusyRef.current;
+    const previousCompletedAt = previousCompletedAtRef.current;
+    wasTranscriptionBusyRef.current = transcriptionBusy;
+    previousCompletedAtRef.current = lastCompletedAt;
+    if (wasBusy && !transcriptionBusy) {
+      void loadRef.current({ silent: true });
+      return;
+    }
+    if (lastCompletedAt && lastCompletedAt !== previousCompletedAt && !transcriptionBusy) {
+      void loadRef.current({ silent: true });
+    }
+  }, [transcriptionBusy, lastCompletedAt]);
 
   useEffect(() => {
     if (!recording) return;
@@ -183,6 +242,9 @@ export function NotesPage() {
       }
       setRecording(null);
       recorderRef.current = null;
+      // Transkriptionsjob wird beim Hochladen angelegt; den Activity-Status
+      // sofort nachfragen, damit der Fortschrittsbanner zügig erscheint.
+      void refreshActivity();
       await load();
       setOpenNoteId(noteId);
     } catch (error) {
@@ -212,6 +274,7 @@ export function NotesPage() {
       await uploadAudioFileAsRecording({ ownerType: "note", ownerId: note.id, file });
       notify("Audiodatei hochgeladen");
       setMitschnittForNext(false);
+      void refreshActivity();
       await load();
       setOpenNoteId(note.id);
     } catch (error) {
@@ -342,56 +405,60 @@ export function NotesPage() {
         sx={{ mb: 2 }}
       />
 
-      {loading && <CircularProgress size={24} />}
+      {transcriptionBusy && <ActivityStatusBanner label={transcriptionStatusLabel} />}
 
-      {!loading && notes.length === 0 && (
-        <Paper variant="outlined" sx={{ p: 4, textAlign: "center" }}>
-          <GraphicEq sx={{ fontSize: 40, color: "text.secondary" }} />
-          <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
-            {onlyMitschnitte
-              ? "Keine Mitschnitte gefunden. Markiere eine Audio-Notiz beim Erstellen oder nachträglich in der Notiz als Mitschnitt."
-              : "Noch keine Notizen. Nimm etwas auf oder schreibe einen Gedanken."}
-          </Typography>
-        </Paper>
-      )}
-
-      <Stack spacing={1}>
-        {notes.map((note) => (
-          <Paper
-            key={note.id}
-            variant="outlined"
-            sx={{ p: 1.5, cursor: "pointer", display: "flex", alignItems: "center", gap: 1.5 }}
-            onClick={() => setOpenNoteId(note.id)}
-          >
-            <Box sx={{ color: "text.secondary", display: "flex" }}>
-              {note.kind === "audio" ? <Mic /> : <NoteAdd />}
-            </Box>
-            <Box sx={{ flex: 1, minWidth: 0 }}>
-              <Typography variant="subtitle2" noWrap>
-                {note.title}
-              </Typography>
-              <Typography variant="caption" color="text.secondary">
-                {new Date(note.createdAt).toLocaleString("de-DE")}
-                {note.durationMs ? ` · ${formatDuration(note.durationMs)}` : ""}
-              </Typography>
-            </Box>
-            {note.kind === "audio" && note.isMitschnitt && (
-              <Chip size="small" color="primary" variant="outlined" label="Mitschnitt" />
-            )}
-            {note.kind === "audio" && (
-              <Chip
-                size="small"
-                variant="outlined"
-                color={STATE_COLOR[note.transcriptState] ?? "default"}
-                label={STATE_LABEL[note.transcriptState] ?? note.transcriptState}
-              />
-            )}
-            {note.archived && (
-              <Chip size="small" variant="outlined" color="info" label="Vault-Archiv" />
-            )}
+      <BusyArea busy={loading} label="Notizen werden geladen …" block>
+        {loading && notes.length === 0 ? (
+          <NotesListSkeleton />
+        ) : notes.length === 0 ? (
+          <Paper variant="outlined" sx={{ p: 4, textAlign: "center" }}>
+            <GraphicEq sx={{ fontSize: 40, color: "text.secondary" }} />
+            <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
+              {onlyMitschnitte
+                ? "Keine Mitschnitte gefunden. Markiere eine Audio-Notiz beim Erstellen oder nachträglich in der Notiz als Mitschnitt."
+                : "Noch keine Notizen. Nimm etwas auf oder schreibe einen Gedanken."}
+            </Typography>
           </Paper>
-        ))}
-      </Stack>
+        ) : (
+          <Stack spacing={1}>
+            {notes.map((note) => (
+              <Paper
+                key={note.id}
+                variant="outlined"
+                sx={{ p: 1.5, cursor: "pointer", display: "flex", alignItems: "center", gap: 1.5 }}
+                onClick={() => setOpenNoteId(note.id)}
+              >
+                <Box sx={{ color: "text.secondary", display: "flex" }}>
+                  {note.kind === "audio" ? <Mic /> : <NoteAdd />}
+                </Box>
+                <Box sx={{ flex: 1, minWidth: 0 }}>
+                  <Typography variant="subtitle2" noWrap>
+                    {note.title}
+                  </Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    {new Date(note.createdAt).toLocaleString("de-DE")}
+                    {note.durationMs ? ` · ${formatDuration(note.durationMs)}` : ""}
+                  </Typography>
+                </Box>
+                {note.kind === "audio" && note.isMitschnitt && (
+                  <Chip size="small" color="primary" variant="outlined" label="Mitschnitt" />
+                )}
+                {note.kind === "audio" && (
+                  <Chip
+                    size="small"
+                    variant="outlined"
+                    color={STATE_COLOR[note.transcriptState] ?? "default"}
+                    label={STATE_LABEL[note.transcriptState] ?? note.transcriptState}
+                  />
+                )}
+                {note.archived && (
+                  <Chip size="small" variant="outlined" color="info" label="Vault-Archiv" />
+                )}
+              </Paper>
+            ))}
+          </Stack>
+        )}
+      </BusyArea>
 
       <NoteDialog
         noteId={openNoteId}

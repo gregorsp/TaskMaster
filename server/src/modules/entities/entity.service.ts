@@ -16,6 +16,7 @@ import {
   isEntityAnalysisLoopActive,
   wakeEntityAnalysis,
 } from "./entity.analysis.js";
+import { resolveEvidenceQuote } from "./entity.evidence.js";
 import {
   entityIgnoredLabels,
   readEntityRegistry,
@@ -37,6 +38,8 @@ import {
   ENTITY_TYPE_PLURALS,
   cleanEntityLabel,
   normalizeEntityLabel,
+  type EffectiveEntityMention,
+  type EffectiveEntitySource,
   type EffectiveEntityView,
   type EntityAnalysisRun,
   type EntityRegistry,
@@ -60,6 +63,10 @@ export interface EntityQuestionOccurrenceDto {
   sourceTitle: string | null;
   sourceDate: string | null;
   surface: string;
+  /** Wörtliches Belegzitat aus der Quelle (Bestandsdaten nachgetragen). */
+  quote: string | null;
+  /** true, wenn sich die Quelle seit der Analyse geändert hat. */
+  quoteStale: boolean;
   confidence: number;
   provider: AiProvider;
   model: string;
@@ -67,6 +74,22 @@ export interface EntityQuestionOccurrenceDto {
   sourceKind: string | null;
   matchConfidence: number | null;
   typeConfidence: number | null;
+}
+
+/** Öffentliche Erwähnung inklusive Belegzitat und Veraltet-Kennzeichnung. */
+export interface EntityMentionDto extends EffectiveEntityMention {
+  quote: string | null;
+  quoteStale: boolean;
+}
+
+export interface EntitySourceDto extends Omit<EffectiveEntitySource, "mentions"> {
+  mentions: EntityMentionDto[];
+}
+
+/** Öffentliche Entitätssicht des Snapshots (angereichert um Belegzitate). */
+export interface EntityViewDto extends Omit<EffectiveEntityView, "sources" | "mentions"> {
+  sources: EntitySourceDto[];
+  mentions: EntityMentionDto[];
 }
 
 export interface EntityQuestionDto {
@@ -116,7 +139,7 @@ export interface EntitySnapshot {
   analysisModel: string | null;
   analysisModelExplicit: boolean;
   analysis: EntityAnalysisView;
-  entities: EffectiveEntityView[];
+  entities: EntityViewDto[];
   questions: EntityQuestionDto[];
   ignored: IgnoredEntry[];
   summary: {
@@ -124,7 +147,6 @@ export interface EntitySnapshot {
     analyzed: number;
     pending: number;
     failed: number;
-    localOnlyExcluded: number;
     entities: number;
     explicitEntities: number;
     aiEntities: number;
@@ -322,12 +344,14 @@ function attachOccurrencesToEntity(
     );
     if (existing) {
       existing.confidence = Math.max(existing.confidence, occurrence.confidence);
+      if (!existing.quote && occurrence.quote) existing.quote = occurrence.quote;
       continue;
     }
     const mention: StoredMention = {
       id: uuid(),
       rawPath: occurrence.rawPath,
       surface: occurrence.surface,
+      quote: occurrence.quote ?? null,
       confidence: occurrence.confidence,
       provider: occurrence.provider,
       model: occurrence.model,
@@ -369,7 +393,8 @@ function mergeEntityInto(
           normalizeEntityLabel(existing.surface) === normalizeEntityLabel(mention.surface)
       )
     ) {
-      target.mentions.push({ ...mention });
+      // Belegzitat (und alle übrigen Felder) beim Zusammenführen mitnehmen.
+      target.mentions.push({ ...mention, quote: mention.quote ?? null });
     }
   }
   target.ai = target.ai || source.ai || source.origin === "ai";
@@ -407,26 +432,69 @@ async function autoCompile(userId: string): Promise<void> {
   }
 }
 
+/** Quellinformationen, die der Snapshot für Belegzitate und Veraltet-Hinweise braucht. */
+interface SnapshotSourceInfo {
+  title: string;
+  date: string | null;
+  kind: string;
+  body: string;
+  sha256: string;
+  /** SHA-256 zum Analysezeitpunkt (aus der Registry), null wenn nie analysiert. */
+  analyzedSha256: string | null;
+}
+
+/**
+ * Löst das Belegzitat für eine Erwähnung/Frage auf: gespeichertes Zitat
+ * bevorzugen, sonst aus dem aktuellen Quelltext nachtragen (Bestandsdaten);
+ * `quoteStale` vergleicht die SHA-256 der analysierten mit der aktuellen Quelle.
+ */
+function evidenceFor(
+  sourceInfo: Map<string, SnapshotSourceInfo>,
+  rawPath: string,
+  surface: string,
+  storedQuote: string | null | undefined
+): { quote: string | null; quoteStale: boolean } {
+  const source = sourceInfo.get(rawPath);
+  return resolveEvidenceQuote({
+    body: source?.body ?? null,
+    surface,
+    storedQuote: storedQuote ?? null,
+    analyzedSha256: source?.analyzedSha256 ?? null,
+    currentSha256: source?.sha256 ?? null,
+  });
+}
+
 function toQuestionDto(
   question: StoredQuestion,
   eligiblePaths: Set<string>,
-  sourceInfo: Map<string, { title: string; date: string | null; kind: string }>
+  sourceInfo: Map<string, SnapshotSourceInfo>
 ): EntityQuestionDto | null {
   const occurrences = question.occurrences
     .filter((occurrence) => eligiblePaths.has(occurrence.rawPath))
-    .map((occurrence) => ({
-      rawPath: occurrence.rawPath,
-      sourceTitle: sourceInfo.get(occurrence.rawPath)?.title ?? null,
-      sourceDate: sourceInfo.get(occurrence.rawPath)?.date ?? null,
-      surface: occurrence.surface,
-      confidence: occurrence.confidence,
-      provider: occurrence.provider,
-      model: occurrence.model,
-      analyzedAt: occurrence.analyzedAt,
-      sourceKind: occurrence.sourceKind ?? sourceInfo.get(occurrence.rawPath)?.kind ?? null,
-      matchConfidence: occurrence.matchConfidence ?? null,
-      typeConfidence: occurrence.typeConfidence ?? null,
-    }))
+    .map((occurrence) => {
+      const source = sourceInfo.get(occurrence.rawPath);
+      const evidence = evidenceFor(
+        sourceInfo,
+        occurrence.rawPath,
+        occurrence.surface,
+        occurrence.quote
+      );
+      return {
+        rawPath: occurrence.rawPath,
+        sourceTitle: source?.title ?? null,
+        sourceDate: source?.date ?? null,
+        surface: occurrence.surface,
+        quote: evidence.quote,
+        quoteStale: evidence.quoteStale,
+        confidence: occurrence.confidence,
+        provider: occurrence.provider,
+        model: occurrence.model,
+        analyzedAt: occurrence.analyzedAt,
+        sourceKind: occurrence.sourceKind ?? source?.kind ?? null,
+        matchConfidence: occurrence.matchConfidence ?? null,
+        typeConfidence: occurrence.typeConfidence ?? null,
+      };
+    })
     .sort((a, b) => b.confidence - a.confidence || a.rawPath.localeCompare(b.rawPath));
   if (occurrences.length === 0) return null;
   return {
@@ -462,11 +530,20 @@ export async function getEntitySnapshot(userId: string): Promise<EntitySnapshot>
   const flags = getAiKeyFlags(userId);
   const registry = readEntityRegistry(userId);
   const ignoredLabels = entityIgnoredLabels(registry);
-  const { sources } = listEntityAnalysisSources(userId, settings.includeLocalOnly);
-  const localOnly = listEntityAnalysisSources(userId, false);
+  const sources = listEntityAnalysisSources(userId);
   const eligiblePaths = new Set(sources.map((source) => source.path));
-  const sourceInfo = new Map(
-    sources.map((source) => [source.path, { title: source.title, date: source.date, kind: source.kind }])
+  const sourceInfo = new Map<string, SnapshotSourceInfo>(
+    sources.map((source) => [
+      source.path,
+      {
+        title: source.title,
+        date: source.date,
+        kind: source.kind,
+        body: source.body,
+        sha256: source.sha256,
+        analyzedSha256: registry.sources[source.path]?.sha256 ?? null,
+      },
+    ])
   );
   let analyzed = 0;
   let pending = 0;
@@ -477,7 +554,27 @@ export async function getEntitySnapshot(userId: string): Promise<EntitySnapshot>
     else if (state.status === "failed") failed += 1;
     else analyzed += 1;
   }
-  const entities = listEffectiveEntityViews(userId);
+  // Gespeicherte Belegzitate je Erwähnung nachschlagen: die Compiler-Sicht
+  // führt sie nicht mit, Bestandsdaten werden aus dem aktuellen Text ergänzt.
+  const storedMentionQuotes = new Map<string, string | null>();
+  for (const stored of registry.entities) {
+    for (const mention of stored.mentions) storedMentionQuotes.set(mention.id, mention.quote ?? null);
+  }
+  const toMentionDto = (mention: EffectiveEntityMention): EntityMentionDto => {
+    const storedQuote = storedMentionQuotes.has(mention.id)
+      ? storedMentionQuotes.get(mention.id) ?? null
+      : mention.quote ?? null;
+    const evidence = evidenceFor(sourceInfo, mention.rawPath, mention.surface, storedQuote);
+    return { ...mention, quote: evidence.quote, quoteStale: evidence.quoteStale };
+  };
+  const entities: EntityViewDto[] = listEffectiveEntityViews(userId).map((view) => ({
+    ...view,
+    mentions: view.mentions.map(toMentionDto),
+    sources: view.sources.map((source) => ({
+      ...source,
+      mentions: source.mentions.map(toMentionDto),
+    })),
+  }));
   const visibleIds = new Set(entities.map((entity) => entity.id));
   const questions = (effectivelyEnabled ? registry.questions : [])
     .filter(
@@ -541,7 +638,6 @@ export async function getEntitySnapshot(userId: string): Promise<EntitySnapshot>
       analyzed,
       pending,
       failed,
-      localOnlyExcluded: localOnly.excludedLocalOnly,
       entities: entities.length,
       explicitEntities: entities.filter((entity) => entity.explicit).length,
       aiEntities: entities.filter((entity) => entity.ai).length,
@@ -568,7 +664,6 @@ export interface EntitySettingsPatch {
   analysisProvider?: AiProvider;
   autoThreshold?: number;
   questionThreshold?: number;
-  includeLocalOnly?: boolean;
   externalProviders?: AiProvider[];
 }
 
@@ -640,7 +735,6 @@ export async function updateEntitySettings(
         "Die Automatik-Schwelle muss größer als die Rückfrage-Schwelle sein."
       );
     }
-    const includeLocalOnly = patch.includeLocalOnly ?? current.includeLocalOnly;
     const enabling = !current.enabled && enabled;
     if (enabling) {
       const flags = getAiKeyFlags(userId);
@@ -658,7 +752,6 @@ export async function updateEntitySettings(
       analysisProvider,
       autoThreshold,
       questionThreshold,
-      includeLocalOnly,
       externalProviders,
       updatedAt: nowString,
     };
@@ -1131,7 +1224,8 @@ export async function unignoreEntry(userId: string, ignoreId: string): Promise<E
 }
 
 export type EntityQuestionAnswer =
-  | { action: "merge" | "separate" | "accept" | "ignore" | "later"; type?: undefined }
+  | { action: "merge"; targetEntityId?: string }
+  | { action: "separate" | "accept" | "ignore" | "later" }
   | { action: "type"; type: EntityType };
 
 export async function answerEntityQuestion(
@@ -1141,6 +1235,18 @@ export async function answerEntityQuestion(
 ): Promise<EntitySnapshot> {
   if (answer.action === "type" && !ENTITY_TYPES.includes(answer.type)) {
     throw error(400, "ENTITY_TYPE_INVALID", "Unbekannter Entitätstyp.");
+  }
+  // `targetEntityId` ist ausschließlich bei Zusammenführungs-Fragen erlaubt.
+  const rawTargetField = (answer as { targetEntityId?: unknown }).targetEntityId;
+  if (answer.action !== "merge" && rawTargetField !== undefined) {
+    throw error(400, "ENTITY_ANSWER_INVALID", "targetEntityId ist nur bei Zusammenführungs-Fragen erlaubt.");
+  }
+  const requestedTargetId =
+    answer.action === "merge" && typeof answer.targetEntityId === "string" && answer.targetEntityId.trim()
+      ? answer.targetEntityId.trim()
+      : null;
+  if (answer.action === "merge" && answer.targetEntityId !== undefined && !requestedTargetId) {
+    throw error(400, "ENTITY_TARGET_INVALID", "Die gewählte Ziel-Entität ist ungültig.");
   }
   let needsCompile = false;
   await withEntityRegistryLock(userId, () => {
@@ -1155,13 +1261,14 @@ export async function answerEntityQuestion(
     }
     const views = listEffectiveEntityViews(userId);
     const explicitSurface = question.occurrences.some((occurrence) => occurrence.explicitSurface);
-    const resolveTarget = (): StoredEntity | null => {
-      if (!question.targetEntityId) return null;
-      const stored = registry.entities.find((entity) => entity.id === question.targetEntityId);
+    const resolveTargetById = (targetId: string | null | undefined): StoredEntity | null => {
+      if (!targetId) return null;
+      const stored = registry.entities.find((entity) => entity.id === targetId);
       if (stored) return stored;
-      const view = views.find((candidate) => candidate.id === question.targetEntityId);
+      const view = views.find((candidate) => candidate.id === targetId);
       return view ? materializeView(registry, view, now) : null;
     };
+    const resolveTarget = (): StoredEntity | null => resolveTargetById(question.targetEntityId);
 
     const finish = (resolution: StoredQuestion["resolution"]): void => {
       question.status = "answered";
@@ -1174,8 +1281,36 @@ export async function answerEntityQuestion(
       if (question.kind !== "merge") {
         throw error(400, "ENTITY_ANSWER_INVALID", "Diese Frage ist keine Zusammenführungs-Frage.");
       }
-      const target = resolveTarget();
-      if (!target) throw error(409, "ENTITY_TARGET_MISSING", "Die Ziel-Entität existiert nicht mehr.");
+      // Standardziel ist der Vorschlag der Frage; optional kann der Nutzer
+      // eine andere bestehende Entität desselben Typs als Ziel wählen.
+      const target = resolveTargetById(requestedTargetId ?? question.targetEntityId);
+      if (!target) {
+        throw error(
+          409,
+          "ENTITY_TARGET_MISSING",
+          requestedTargetId
+            ? "Die gewählte Ziel-Entität existiert nicht."
+            : "Die Ziel-Entität existiert nicht mehr."
+        );
+      }
+      if (target.ignored) {
+        throw error(
+          409,
+          "ENTITY_TARGET_IGNORED",
+          "Die Ziel-Entität ist ignoriert. Bitte zuerst das Ignorieren aufheben."
+        );
+      }
+      if (target.type !== question.type) {
+        throw error(
+          409,
+          "ENTITY_TARGET_MISMATCH",
+          `Die Ziel-Entität hat einen anderen Typ (${ENTITY_TYPE_LABELS[target.type]} statt ${ENTITY_TYPE_LABELS[question.type]}). Nur Entitäten desselben Typs können zusammengeführt werden.`
+        );
+      }
+      // Die tatsächlich verwendete Ziel-Entität an der Frage festhalten.
+      question.targetEntityId = target.id;
+      question.targetName = target.name;
+      question.updatedAt = now;
       const surfaceNormalized = normalizeEntityLabel(question.surface);
       if (surfaceNormalized === normalizeEntityLabel(target.name)) {
         // Schon dieselbe Entität.
@@ -1390,7 +1525,7 @@ export async function saveEntityQuestionNote(
 
     const settings = getEntityAiSettings(userId);
     if (note && isEntityAiEffectivelyEnabled(userId)) {
-      const { sources } = listEntityAnalysisSources(userId, settings.includeLocalOnly);
+      const sources = listEntityAnalysisSources(userId);
       const eligiblePaths = new Set(sources.map((source) => source.path));
       const paths = [...new Set(related.flatMap((entry) => entry.occurrences.map((occurrence) => occurrence.rawPath)))]
         .filter((path) => eligiblePaths.has(path));
@@ -1516,12 +1651,11 @@ export async function cancelEntityAnalysis(userId: string): Promise<EntitySnapsh
 export async function retryFailedEntitySources(userId: string): Promise<EntitySnapshot> {
   let wake = false;
   await withEntityRegistryLock(userId, () => {
-    const settings = getEntityAiSettings(userId);
     if (!isEntityAiEffectivelyEnabled(userId)) {
       throw error(409, "ENTITY_AI_DISABLED", "Die KI-Entitätserkennung ist ausgeschaltet.");
     }
     const registry = readEntityRegistry(userId);
-    const { sources } = listEntityAnalysisSources(userId, settings.includeLocalOnly);
+    const sources = listEntityAnalysisSources(userId);
     const sourceMap = new Map(sources.map((source) => [source.path, source]));
     const failedPaths = Object.entries(registry.sources)
       .filter(([path, state]) => state.status === "failed" && sourceMap.has(path))
@@ -1563,7 +1697,7 @@ export async function reanalyzeAllEntities(userId: string): Promise<EntitySnapsh
     }
     const now = nowIso();
     const registry = readEntityRegistry(userId);
-    const { sources } = listEntityAnalysisSources(userId, settings.includeLocalOnly);
+    const sources = listEntityAnalysisSources(userId);
     const queue = sources.map((source) => source.path);
     const analysis = registry.analysis;
     if (queue.length === 0) {

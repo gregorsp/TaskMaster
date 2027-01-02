@@ -55,6 +55,13 @@ export interface StoredMention {
   id: string;
   rawPath: string;
   surface: string;
+  /**
+   * Wörtlicher Beleg aus dem analysierten Quelltext rund um die Oberfläche
+   * (deterministisch serverseitig geschnitten, nie vom Modell geliefert).
+   * Fehlt bei Bestandsdaten; wird dann beim Lesen aus der aktuellen Quelle
+   * nachgeschlagen.
+   */
+  quote?: string | null;
   /** 0–100, Selbsteinschätzung des Modells (nicht kalibriert). */
   confidence: number;
   provider: AiProvider;
@@ -86,6 +93,8 @@ export type QuestionKind = "merge" | "type" | "vague";
 export interface QuestionOccurrence {
   rawPath: string;
   surface: string;
+  /** Wörtlicher Beleg aus dem analysierten Quelltext (Bestandsdaten: fehlt). */
+  quote?: string | null;
   confidence: number;
   provider: AiProvider;
   model: string;
@@ -202,6 +211,14 @@ export interface EffectiveEntityMention {
   id: string;
   rawPath: string;
   surface: string;
+  /**
+   * Belegzitat aus der Quelle. In der öffentlichen Snapshot-Sicht immer
+   * gesetzt (Bestandsdaten werden beim Lesen nachgetragen); die
+   * Compiler-Ansicht lässt die Felder leer.
+   */
+  quote?: string | null;
+  /** true, wenn sich die Quelle seit der Analyse geändert hat. */
+  quoteStale?: boolean;
   confidence: number;
   provider: AiProvider;
   model: string;

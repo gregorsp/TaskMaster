@@ -459,12 +459,11 @@ describe("Segmente: Sprecher und kanonische Fassungen", () => {
   it("kennzeichnet Geräte-ASR als Transkriptionsfassung", async () => {
     saveAudioSettings(ownerId, { parakeetEnabled: true });
     const note = (await createNoteViaApi(ownerToken, { kind: "audio", title: "Parakeet" })).json();
-    // Direkt über den Service anlegen, um Backend/Privacy explizit auf den Geräte-Pfad zu setzen.
+    // Direkt über den Service anlegen, um das Backend explizit auf den Geräte-Pfad zu setzen.
     const recording = createRecording(ownerId, "note", note.id, {
       mimeType: "audio/ogg;codecs=opus",
       startedAt: new Date(),
       backend: "parakeet",
-      privacy: "local_only",
     });
     const recordingId = recording.id;
     await uploadChunkViaApi(ownerToken, recordingId, Buffer.from("OggS-parakeet"));

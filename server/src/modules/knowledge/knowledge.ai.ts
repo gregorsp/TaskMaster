@@ -1277,13 +1277,11 @@ export function computeWikiCoverage(input: {
   totalEligibleSources: number;
   totalUnits: number;
   relevantUnits: WikiUnitRef[];
-  localOnlyExcluded: number;
 }): KnowledgeWikiCoverage {
   return {
     sources: input.totalEligibleSources,
     units: input.totalUnits,
     sourcesUsed: new Set(input.relevantUnits.map((unit) => unit.sourceKey)).size,
-    localOnlyExcluded: input.localOnlyExcluded,
   };
 }
 

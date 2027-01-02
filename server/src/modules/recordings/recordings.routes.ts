@@ -25,12 +25,10 @@ const createRecordingSchema = z.object({
   mimeType: z.string().min(1).max(120),
   startedAt: z.string().datetime().optional(),
   backend: z.enum(["saia", "local", "parakeet"]).optional(),
-  privacy: z.enum(["cloud", "local_only"]).optional(),
 });
 
 const transcriptionSettingsSchema = z.object({
   backend: z.enum(["saia", "local", "parakeet"]).optional(),
-  privacy: z.enum(["cloud", "local_only"]).optional(),
 });
 
 const segmentsSchema = z.object({
@@ -62,7 +60,6 @@ export async function recordingsRoutes(app: FastifyInstance) {
       mimeType: input.mimeType,
       startedAt: input.startedAt ? new Date(input.startedAt) : new Date(),
       backend: input.backend,
-      privacy: input.privacy,
     });
     return reply.status(201).send(recording);
   });

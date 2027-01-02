@@ -3,7 +3,7 @@ import { getDb } from "../../db/client.js";
 import { recordings, transcriptionJobs, userAudioSettings } from "../../db/schema.js";
 import { getAiKeyFlags } from "../ai/keyStore.js";
 import { VaultError } from "../vault/vault.types.js";
-import type { AudioBackend, AudioPrivacy, RecordingRow } from "../vault/vault.audio.js";
+import type { AudioBackend, RecordingRow } from "../vault/vault.audio.js";
 
 /**
  * Audio-Einstellungen pro Nutzer (Phase 4).
@@ -12,9 +12,6 @@ import type { AudioBackend, AudioPrivacy, RecordingRow } from "../vault/vault.au
  * `local` (OpenAI-kompatibler Sidecar im lokalen Netz) und `parakeet` (bestehender
  * lokaler Weg, nur Ogg/WebM, nur wenn ausdrücklich aktiviert – bzw. automatischer
  * Fallback für Bestandsnutzer ohne GWDG-Key).
- *
- * „Nur lokal“ ist ein harter Deckel: `privacy = "local_only"` verbietet `saia`
- * dauerhaft; ein Wechsel von `local_only` zu `cloud` wird abgelehnt.
  */
 
 export interface AudioSettings {
@@ -244,14 +241,13 @@ function assertBackendUsableForNewRecording(
 
 export interface NewRecordingAudio {
   backend: AudioBackend;
-  privacy: AudioPrivacy;
 }
 
-/** Leitet Backend und Privacy für eine neue Aufnahme aus den Nutzereinstellungen ab. */
+/** Leitet das Backend für eine neue Aufnahme aus den Nutzereinstellungen ab. */
 export function resolveNewRecordingAudio(
   userId: string,
   mimeType: string,
-  override?: { backend?: AudioBackend; privacy?: AudioPrivacy }
+  override?: { backend?: AudioBackend }
 ): NewRecordingAudio {
   const settings = getAudioSettings(userId);
   let backend: AudioBackend = override?.backend ?? settings.backend;
@@ -278,23 +274,15 @@ export function resolveNewRecordingAudio(
     }
   }
 
-  const privacy: AudioPrivacy = override?.privacy ?? (backend === "saia" ? "cloud" : "local_only");
-  if (privacy === "local_only" && backend === "saia") {
-    throw new VaultError(
-      400,
-      "AUDIO_LOCAL_ONLY",
-      "Für „Nur lokal“ muss ein lokales Backend (Parakeet oder lokaler Sidecar) gewählt werden."
-    );
-  }
-  return { backend, privacy };
+  return { backend };
 }
 
-/** Setzt Backend/Privacy einer Aufnahme; „local_only“ lässt sich nicht zu „cloud“ öffnen. */
+/** Setzt das Transkriptions-Backend einer Aufnahme und reiht den Job neu ein. */
 export function updateRecordingTranscriptionSettings(
   userId: string,
   recordingId: string,
-  patch: { backend?: AudioBackend; privacy?: AudioPrivacy }
-): { id: string; backend: AudioBackend; privacy: AudioPrivacy; jobReset: boolean } {
+  patch: { backend?: AudioBackend }
+): { id: string; backend: AudioBackend; jobReset: boolean } {
   const db = getDb();
   const recording = db.select().from(recordings).where(eq(recordings.id, recordingId)).get();
   if (!recording || recording.userId !== userId) {
@@ -303,29 +291,9 @@ export function updateRecordingTranscriptionSettings(
   if (patch.backend !== undefined && !BACKENDS.includes(patch.backend)) {
     throw new VaultError(400, "AUDIO_BACKEND_INVALID", "Unbekanntes Audio-Backend.");
   }
-  if (patch.privacy !== undefined && patch.privacy !== "cloud" && patch.privacy !== "local_only") {
-    throw new VaultError(400, "AUDIO_PRIVACY_INVALID", "Unbekannte Datenschutzstufe.");
-  }
 
   const currentBackend = (BACKENDS.includes(recording.backend as AudioBackend) ? recording.backend : "parakeet") as AudioBackend;
-  const currentPrivacy = (recording.privacy === "cloud" ? "cloud" : "local_only") as AudioPrivacy;
   const backend = patch.backend ?? currentBackend;
-  const privacy = patch.privacy ?? currentPrivacy;
-
-  if (currentPrivacy === "local_only" && privacy === "cloud") {
-    throw new VaultError(
-      409,
-      "AUDIO_PRIVACY_LOCKED",
-      "Diese Aufnahme ist dauerhaft auf „Nur lokal“ festgelegt und kann nicht an einen Cloud-Anbieter gegeben werden."
-    );
-  }
-  if (privacy === "local_only" && backend === "saia") {
-    throw new VaultError(
-      400,
-      "AUDIO_LOCAL_ONLY",
-      "Für „Nur lokal“ muss ein lokales Backend (Parakeet oder lokaler Sidecar) gewählt werden."
-    );
-  }
   if (backend !== currentBackend) {
     const settings = getAudioSettings(userId);
     if (backend === "saia" && !hasGwdgKey(userId)) {
@@ -344,14 +312,13 @@ export function updateRecordingTranscriptionSettings(
     }
   }
 
-  const changed = backend !== currentBackend || privacy !== currentPrivacy;
-  if (!changed) {
-    return { id: recording.id, backend, privacy, jobReset: false };
+  if (backend === currentBackend) {
+    return { id: recording.id, backend, jobReset: false };
   }
 
   let jobReset = false;
   db.transaction((tx) => {
-    tx.update(recordings).set({ backend, privacy }).where(eq(recordings.id, recording.id)).run();
+    tx.update(recordings).set({ backend }).where(eq(recordings.id, recording.id)).run();
     const job = tx.select().from(transcriptionJobs).where(eq(transcriptionJobs.recordingId, recording.id)).get();
     if (job) {
       // Revision hochzählen: ein noch laufender Worker/Client darf sein Ergebnis
@@ -375,12 +342,10 @@ export function updateRecordingTranscriptionSettings(
       jobReset = true;
     }
   });
-  return { id: recording.id, backend, privacy, jobReset };
+  return { id: recording.id, backend, jobReset };
 }
 
-/** Prüft, ob ein (Remote-)Job für das aktuelle Backend/Privacy noch verarbeitet werden darf. */
+/** Prüft, ob ein (Remote-)Job für das aktuelle Backend noch verarbeitet werden darf. */
 export function assertRecordingAllowedForBackend(recording: RecordingRow, backend: AudioBackend): boolean {
-  if (recording.backend !== backend) return false;
-  if (recording.privacy === "local_only" && backend === "saia") return false;
-  return true;
+  return recording.backend === backend;
 }

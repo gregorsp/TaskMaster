@@ -34,13 +34,14 @@
 - **Nutzer & Rollen** – Registrierung, Login und Admin-Rollen; Admins verwalten Nutzer (Rolle, Kapazität, Stammdaten) und können **keine fremden Passwörter zurücksetzen**
 - **KI-Anbieter & Modellwahl** – freie Wahl zwischen GWDG Academic Cloud (SAIA), Google Gemini und DeepSeek; eigene, serverseitig verschlüsselte Keys pro Nutzer; dynamische Modelllisten der Anbieter mit globaler Textmodell-Wahl und separatem Tool-Modell je Anbieter (Empfehlungen statt harter Allowlist); persistente Queue mit 1 Req/s, Tagesbudget und 429-/Retry-After-Handling
 - **Task-Agent** – Chat mit Werkzeugen (Aufgabenliste, Tages-Slots/Arbeitslast in Pomodoros, Serienvorschau) auf eigenen/zugewiesenen Aufgaben; Änderungen nur als persistente Vorschläge mit serverseitigem Diff, Fingerprint, Ablauf und Bestätigungskarte; kein Vault-Zugriff, kein Löschen, kein `force`/`cascade`
-- **KI-Entitätserkennung (opt-in)** – ergänzt das Wiki um Personen, Themen, Orte und Organisationen aus Freitext; standardmäßig aus, nur auf dem eigenen Vault und nur mit freigegebenem Anbieter (GWDG oder ausdrücklich Gemini/DeepSeek); `local_only`-Transkripte nur mit separatem Opt-in; Schwellen 80/40, Rückfragen, Ignorierliste und manuelle Korrekturen; KI-Erwähnungen sind mit Anbieter, Modell, Prozentwert und Quelle gekennzeichnet, explizite Marker bleiben autoritativ
-- **Wiki & Reflexion** – deterministischer Wiki-Compiler (keine KI-Aufrufe zur Kompilierzeit) aus den eigenen Raw-Quellen (Themen, Personen, Orte, Organisationen, Ereignisse, Zeitachsen, Muster, Übersicht, Protokoll), optional ergänzt um gespeicherte, gekennzeichnete KI-Entitätsdaten; Prüfkarten statt stillem Überschreiben; Reflexions-/Mentoring-Chat ausschließlich aus dem eigenen Vault mit FTS5-Quellen, geprüften Zitatbezügen `[n]` und write-once gespeicherten Rohreflexionen; Provider-/Modellwahl sichtbar und gespeichert
-- **Mitschnitte & KI-Wissen** – Audio-Notizen können beim Erstellen oder später als Mitschnitt markiert werden (Anlass/Teilnehmende optional, KI-Vorschläge; Upload/Live bis 4 h, best-effort-Sprecher). Freigegebene Quellen werden in versionierte Destillate überführt (Belege mit Segment/Zeit); daraus entstehen Dossier mit Entscheidungen/offenen Punkten/To-do-Vorschlägen (Aufgaben nur nach Bestätigung), KI-Wissensseiten je Entität (Kurzfassung, belegter Fließtext, freier Steckbrief, Quellen) und ein belegter Entitäten-Graph im Wiki. Mausauswahl im KI-Text → Korrekturvorschlag → Bestätigung → dauerhafte Nutzerkorrektur mit Historie; „Fakt ergänzen“ gleichwertig. Standard ist manueller Start „KI auswerten“; Auto-Auswertung und Einbeziehen lokal-only Quellen sind opt-in. Manuelles Löschen räumt die gesamte Ableitungskette auf.
+- **KI-Entitätserkennung (opt-in)** – ergänzt das Wiki um Personen, Themen, Orte und Organisationen aus Freitext; standardmäßig aus, nur auf dem eigenen Vault und nur mit freigegebenem Anbieter (GWDG oder ausdrücklich Gemini/DeepSeek); Schwellen 80/40, Rückfragen (inkl. wählbarer alternativer Merge-Ziel-Entität), Ignorierliste und manuelle Korrekturen; KI-Erwähnungen sind mit Anbieter, Modell, Prozentwert, **wörtlichem Belegzitat** und Quelllink gekennzeichnet, explizite Marker bleiben autoritativ; bestehende Entitäten lassen sich direkt von ihrer Wiki-Seite aus zusammenführen.
+- **Wiki & Reflexion** – deterministischer, content-first Wiki-Compiler (keine KI-Aufrufe zur Kompilierzeit) aus den eigenen Raw-Quellen (Themen, Personen, Orte, Organisationen, Ereignisse, Zeitachsen, Muster, Übersicht, Protokoll), optional ergänzt um gespeicherte, gekennzeichnete KI-Entitätsdaten; allgemeine Herkunfts-/Regelinfos stehen in Info-Seitenleiste/`(i)` bzw. auf der Zweck-Seite, Prüfkarten statt stillem Überschreiben. Reflexion ausschließlich aus dem eigenen Vault: 8 wählbare Gesprächsstile (Frei/Ausgewogen, CBT, personzentriert, ACT, MI, lösungsfokussiert, Adler-inspiriert, tiefenpsychologisch inspiriert; pro User editierbar/zurücksetzbar, eigene Stile), ausführliche Analyse → Chat, Text- oder lokales Audio-Diktat, FTS5-Quellen und geprüfte `[n]`-Zitate; Standardstil in den Einstellungen, Preset pro Gespräch fixiert, Provider/Modell/Stil im Vault dokumentiert. GWDG ist Default, externe Anbieter nur nach Bestätigung. Kein Safety-Block, kein Therapie-Disclaimer und keine Krisenhilfe (bewusste Betreiberentscheidung; siehe ADR 0012).
+- **Mitschnitte & KI-Wissen** – Audio-Notizen können beim Erstellen oder später als Mitschnitt markiert werden (Anlass/Teilnehmende optional, KI-Vorschläge; Upload/Live bis 4 h, best-effort-Sprecher). Freigegebene Quellen werden in versionierte Destillate überführt (Belege mit Segment/Zeit); daraus entstehen Dossier mit Entscheidungen/offenen Punkten/To-do-Vorschlägen (Aufgaben nur nach Bestätigung), KI-Wissensseiten je Entität (Kurzfassung, belegter Fließtext, freier Steckbrief, Quellen) und ein belegter Entitäten-Graph im Wiki. Mausauswahl im KI-Text → Korrekturvorschlag → Bestätigung → dauerhafte Nutzerkorrektur mit Historie; „Fakt ergänzen“ gleichwertig. Standard ist manueller Start „KI auswerten“; Auto-Auswertung ist opt-in. Der frühere `local_only`-Privacy-Modus wurde vollständig entfernt. Manuelles Löschen räumt die gesamte Ableitungskette auf.
 - **Automatische Verarbeitung & To-do-Vorschläge** – Zwei opt-in Automatik-Schalter: (1) neue/geänderte Notizen (Text + Audio), Meditationen, Tagebucheinträge/-antworten und Vault-Dokumente automatisch auswerten (inkl. Bestandsabgleich) und daraus To-do-Vorschläge erzeugen; (2) KI-Wiki automatisch pflegen (Entitäts-KI auf allen Quellen, KI-Wissensseiten auch neu erzeugen, deterministisches Wiki gebündelt kompilieren). Die KI gleicht erkannte To-dos gegen eigene/zugewiesene offene und erledigte Aufgaben ab und schlägt Anlegen, Ergänzen (Beschreibung/Frist) oder Kommentieren vor; Duplikate und bereits erledigte Aufgaben werden nur als Hinweis angezeigt. Vorschläge sind dauerhaft, nach Quelle gruppiert und unter `/task-suggestions` prüfbar (Information auf der Aufgaben-Hauptseite im Filter „Offen“); übernommen wird einzeln nach ausdrücklicher Bestätigung, Aufgaben werden nie automatisch angelegt oder geändert. Belege und klickbare Quellenlinks landen in Beschreibung/Kommentar; Deep-Links zu Notiz, Meditation, Tagebuch und Vault-Quelle.
 - **Betrieb & Löschung** – Admin-Kontolöschung entfernt alle Daten des Kontos (Aufgaben, Notizen, Journal, Meditation, Aufnahmen, Vault inkl. Entitäts-Registry, Audio-Staging, Modellwahl- und Entitäts-Einstellungen) transaktional und erhält fremde Daten; Backup-/Restore-/Löschkonzept im Betriebs-Runbook; Multi-Arch-Build und Container-Smoke in CI
 - **Privater Vault** – pro Nutzer getrennter, nur über das eigene Konto erreichbarer Bereich unter `VAULT_DIR`: unveränderliche Rohdaten (Write-once, SHA-256-Manifest), Git-versionierte Wiki-/Review-Gerüste, lokaler FTS5-Suchindex (optional `sqlite-vec`) und ein Migrationszentrum in den Einstellungen für Notizen, Tagebuch und Meditationen
-- **Vault-Audio** – Aufnahmen werden beim Upload-Abschluss write-once unter `raw/audio/YYYY/…` abgelegt (SHA-256, Dedupe/Referenzzählung pro Nutzer), aus dem Vault abgespielt und samt Transkript migriert. Transkription wahlweise über **GWDG SAIA Whisper** (eigener Key, Default mit GWDG-Key), einen **lokalen OpenAI-kompatiblen Sidecar** oder **Parakeet** (lokal, Ogg/WebM); ffmpeg normalisiert auf 16 kHz Mono und entfernt Stille; „Nur lokal“ ist ein harter serverseitiger Deckel; Rohtranskripte bleiben als unveränderliche Vault-Revisionen erhalten. Der Browser nimmt mit MIME-Kaskade (WebM/Opus → WebM → MP4) auf, puffert Aufnahmen zuerst in IndexedDB und lädt sie fortsetzbar hoch; Audiodateien können in den Notizen hochgeladen werden
+- **Vault-Audio** – Aufnahmen werden beim Upload-Abschluss write-once unter `raw/audio/YYYY/…` abgelegt (SHA-256, Dedupe/Referenzzählung pro Nutzer), aus dem Vault abgespielt und samt Transkript migriert. Transkription wahlweise über **GWDG SAIA Whisper** (eigener Key, Default mit GWDG-Key), einen **lokalen OpenAI-kompatiblen Sidecar** oder **Parakeet** (lokal, Ogg/WebM); ffmpeg normalisiert auf 16 kHz Mono und entfernt Stille; Rohtranskripte bleiben als unveränderliche Vault-Revisionen erhalten. Der Browser nimmt mit MIME-Kaskade (WebM/Opus → WebM → MP4) auf, puffert Aufnahmen zuerst in IndexedDB und lädt sie fortsetzbar hoch; Audiodateien können in den Notizen hochgeladen werden. Der frühere „Nur lokal“-Privacy-Schalter existiert nicht mehr (Backend `local`, Parakeet und lokales Diktat bleiben).
+- **Laden & Cross-Device-Status** – kein globaler dunkler Ladeoverlay/Ladekringel mehr; die früher „lazy“ geladenen Bereiche Wiki, Entitäten, Vorschläge, Reflexion und Audio/Transkription zeigen lokale Ladebalken und sind sichtbar blockiert, solange sie laden/verarbeiten – auf allen Geräten desselben Kontos (serverseitiger Aktivitätsstatus, auch nach Hard-Reload). Bereiche bleiben dabei sichtbar; stille Polls blockieren nie.
 - **Aufgaben** – Titel, Beschreibung, Fälligkeit (Datum + optionale Uhrzeit), mehrere Verantwortliche, Kategorien (Tags)
 - **Aufgaben-Hierarchie** – Subtasks (Parent/Child) mit Baumansicht und Blockierung des Abschlusses bei offenen Kind-Aufgaben
 - **Aufgaben-Verknüpfungen** – bidirektionale Links zwischen Aufgaben mit interaktivem Graph (DAG, via @xyflow/react)
@@ -144,7 +145,7 @@ cd server
 npm test        # Vitest mit In-Memory-Datenbank (409 Tests in 36 Test-Dateien)
 ```
 
-Abgedeckt werden u. a. Auth-Flow (Login/Refresh), Aufgaben-CRUD, Sichtbarkeit privater Aufgaben, Wiederholungslogik, Kategorien, Habits, Planung, Kapazität, Profil-Updates, Migrationen, KI-Provider/-Queue, dynamische Modelllisten/Modellwahl, Vault-Isolation, Write-once, Index-Rebuild, Git, Migrationszentrum, Task-Agent, Wiki/Reflexion, KI-Entitätserkennung (`entity-ai.test.ts`, 18 Tests) sowie die vollständige Kontolöschung.
+Abgedeckt werden u. a. Auth-Flow (Login/Refresh), Aufgaben-CRUD, Sichtbarkeit privater Aufgaben, Wiederholungslogik, Kategorien, Habits, Planung, Kapazität, Profil-Updates, Migrationen, KI-Provider/-Queue, dynamische Modelllisten/Modellwahl, Vault-Isolation, Write-once, Index-Rebuild, Git, Migrationszentrum, Task-Agent, Wiki/Reflexion, KI-Entitätserkennung (`entity-ai.test.ts`, 27 Tests), Reflexions-Presets/-Analyse (15), Cross-Device-Aktivität (9) sowie die vollständige Kontolöschung; insgesamt 44 Dateien / 489 Tests.
 
 ## Deployment (CasaOS / Raspberry Pi)
 
@@ -478,19 +479,41 @@ nutzt einen strengen Prompt plus serverseitige Validierung. Details:
   Daten in den Prompt gegeben. Frühere Reflexionen sind nie Quelle (kein Feedback-Loop).
   Das Modell darf nur `[n]` der gelieferten Quellen zitieren; ungültige Nummern entfernt
   der Server, die Quellen werden mit `zitiert`-Markierung gespeichert.
-- **Speicherung:** Jede Nachricht wird als unveränderliche Rohdatei
-  `raw/reflections/YYYY/…` mit Frage, Antwort, Quellen, Provider, Modell und `session_id`
-  abgelegt (write-once; mehrere Züge einer Session sind getrennte Dateien). Scheitert nur
-  das Speichern, wird die Antwort mit `saveError` ausgeliefert. Die Historie bleibt im
-  Browser; gespeicherte Reflexionen sind in der Seite und über die Entry-APIs lesbar.
-- **KI und Grenzen:** Es gilt der gewählte Anbieter (GWDG/Gemini/DeepSeek; extern mit
-  Warnhinweis). Ohne globale Modellwahl gelten bei GWDG die Reflexionsmodelle
+- **Reflexionsstile & Analyse→Chat (Phase 11):** Acht eingebaute Gesprächsstile
+  (`Frei / Ausgewogen` als Default, `Gedanken prüfen`/CBT, `Verstehen und begleiten`/
+  personzentriert, `Werte und Handeln`/ACT, `Ambivalenz klären`/MI, `Lösungen und
+  Ausnahmen`/lösungsfokussiert, `Ermutigung und Zugehörigkeit`/Adler-inspiriert,
+  `Tiefenpsychologisch inspiriert`/Freud-orientiert experimentell) sind in den
+  Einstellungen einsehbar, pro User überschreibbar/zurücksetzbar, duplizierbar; eigene
+  Stile sind anlegbar/bearbeitbar/löschbar. Der Stil wird pro Gespräch fixiert; der
+  Standardstil gilt für neue Gespräche. Jedes neue Gespräch beginnt mit einer
+  ausführlichen, strukturierten Analyse (bis 16 FTS-Quellen, ca. 800–1500 Wörter, eigener
+  Vault-Eintrag `phase: analysis`); danach folgt der Chat, der die Analyse als Kontext
+  nutzt. Jede Eingabe ist per Text oder lokalem Diktat (Browser-Parakeet, kein
+  Audio-Archiv) möglich. GWDG ist Default, sofern ein GWDG-Key vorliegt; Gemini/DeepSeek
+  nur nach ausdrücklicher Bestätigung, kein Auto-Fallback. Der Stil-Prompt ist frei
+  editierbar; es gibt **keinen unveränderlichen Safety-Block, keinen Therapie-Disclaimer
+  und keine Krisenhilfe** (bewusste Betreiberentscheidung; Details und Risiken in
+  [ADR 0012](docs/adr/0012-reflexion-presets-analyse-activity.md)).
+- **Speicherung:** Jede Analyse und jede Chat-Antwort wird als unveränderliche Rohdatei
+  `raw/reflections/YYYY/…` mit Frage, Antwort/Analyse, Quellen, Provider, Modell,
+  `session_id`, `phase` und Preset-Provenienz (`preset_id`, `preset_name`, `preset_kind`,
+  `preset_version`, `preset_prompt_sha256`; Chat ggf. `analysis_id`) abgelegt (write-once;
+  mehrere Züge einer Session sind getrennte Dateien). Scheitert nur das Speichern, wird
+  die Antwort mit `saveError` ausgeliefert. Die Historie bleibt im Browser; gespeicherte
+  Analysen/Chats sind in der Seite und über die Entry-APIs lesbar.
+- **KI und Grenzen:** Ohne explizite Wahl gilt **GWDG**, sofern ein GWDG-Key hinterlegt
+  ist; Gemini/DeepSeek sind nur nach ausdrücklicher Bestätigung samt Warnhinweis wählbar.
+  Ohne globale Modellwahl gelten bei GWDG die Reflexionsmodelle
   (`glm-5.3-flash`, `qwen3.5-397b-a17b`); EuroLLM und DeepSeek V4 Flash meidet die
   automatische Zuordnung und sind seit Phase 8 nur ausdrücklich (mit Warnung) wählbar.
   Keine automatische Provider-Fallback-Logik. Kein Streaming, keine Embedding-/Vektorsuche,
-  keine automatische Hintergrund-Kompilierung, kein MCP. Details:
+  keine automatische Hintergrund-Kompilierung, kein MCP. Die Wiki-UI ist seit Phase 11
+  content-first mit Info-Seitenleiste/`(i)` und gemounteten Tabs; der frühere globale
+  Ladeoverlay wurde durch `BusyArea`/Cross-Device-Activity ersetzt. Details:
   [Phase-6-Bericht](docs/plans/phase-6-wiki-und-reflexion.md),
-  [ADR 0009](docs/adr/0009-wiki-und-reflexion.md).
+  [ADR 0009](docs/adr/0009-wiki-und-reflexion.md),
+  [ADR 0012](docs/adr/0012-reflexion-presets-analyse-activity.md).
 
 ### KI-Entitätserkennung und Modellwahl (Phase 8)
 
@@ -498,8 +521,8 @@ nutzt einen strengen Prompt plus serverseitige Validierung. Details:
   Einstellungen eingeschaltet. Sie arbeitet ausschließlich auf dem eigenen Vault
   (Raw-Markdown ohne Reflexionen/Audio) und nutzt den gewählten Analyse-Anbieter
   (Default GWDG; Gemini/DeepSeek nur nach ausdrücklicher Freischaltung mit Warnung).
-  `local_only`-Transkripte werden nur mit separatem Opt-in einbezogen; nicht migrierte
-  Alt-Daten erst nach der Migration. Die Registry liegt unter
+  Der frühere `local_only`-Privacy-Modus wurde entfernt; nicht migrierte Alt-Daten
+  werden erst nach der Migration einbezogen. Die Registry liegt unter
   `wiki/.entity-registry.json` im Vault (Git-versioniert, Klartext innerhalb der
   Vault-Schutzgrenze); nur die Einstellungen stehen in der Haupt-DB.
 - **Erkennung und Entscheidung:** Personen, Themen, Orte und Organisationen; die
@@ -567,8 +590,8 @@ nutzt einen strengen Prompt plus serverseitige Validierung. Details:
   in den Einstellungen kann „Neue Mitschnitte automatisch auswerten & KI-Seiten aktualisieren“
   aktiviert werden (vorhandene KI-Wissensseiten betroffener Entitäten werden danach automatisch
   neu erzeugt; neue Seiten bleiben explizit).
-  Es gibt keinen lokalen Text-LLM; der bestehende Schalter „Lokal-only Quellen
-  einbeziehen“ gilt auch für die Wissens-KI (Default aus, harter Cloud-Schutz bleibt).
+  Es gibt keinen lokalen Text-LLM; der frühere Schalter „Lokal-only Quellen einbeziehen“
+  und der `local_only`-Privacy-Modus wurden vollständig entfernt.
   Destillat, Dossier und Wiki nutzen den vorhandenen Cloud-Anbieter und das gewählte
   Modell; kein stiller Fallback.
 - **Destillat und Dossier:** Jede auswertbare Quelle (Mitschnitte/Transkripte, Notizen,
@@ -705,15 +728,22 @@ Fehlerantworten sind einheitlich: `{ "error": { "code", "message" } }`.
 | POST | `/api/vault/wiki/compile` | Wiki deterministisch kompilieren | angemeldet (eigener Vault) |
 | GET | `/api/vault/wiki/pages` | Generierte Wiki-/Review-Seiten | angemeldet (eigener Vault) |
 | GET | `/api/vault/wiki/page?path=` | Einzelne Wiki-/Review-Seite inkl. Frontmatter/Body | angemeldet (eigener Vault) |
-| POST | `/api/vault/reflections/chat` | Reflexions-Chat (Quellen aus eigenem Vault, Zitate, Rohreflexion) | angemeldet (eigener Vault) |
+| GET | `/api/activity` | User-weiter Cross-Device-Ladezustand (In-Memory + abgeleitete Jobs) | angemeldet |
+| GET | `/api/vault/reflections/presets` | Gesprächsstile (8 Built-ins, Overrides, eigene, Standard) | angemeldet (eigener Vault) |
+| PUT | `/api/vault/reflections/presets/default` | Standard-Gesprächsstil wählen | angemeldet (eigener Vault) |
+| POST/PUT/DELETE | `/api/vault/reflections/presets[/:id]` | Eigene Stile anlegen/bearbeiten/löschen, Built-ins überschreiben | angemeldet (eigener Vault) |
+| POST | `/api/vault/reflections/presets/:id/reset` | Überschriebenen Built-in-Stil zurücksetzen | angemeldet (eigener Vault) |
+| GET | `/api/vault/reflections/presets/:id/prompt` | Effektiven Prompt ansehen (ohne Safety-Block) | angemeldet (eigener Vault) |
+| POST | `/api/vault/reflections/analysis` | Ausführliche Analyse als erster Schritt (16 Quellen, Provenienz) | angemeldet (eigener Vault) |
+| POST | `/api/vault/reflections/chat` | Reflexions-Chat (Quellen aus eigenem Vault, Zitate, `presetId`, `analysisId`) | angemeldet (eigener Vault) |
 | GET | `/api/vault/entities` | Entitäts-Snapshot (Einstellungen, Analyse, Entitäten, Fragen, Ignorierliste) | angemeldet (eigener Vault) |
-| PUT | `/api/vault/entities/settings` | KI-Entitätserkennung konfigurieren (Opt-in, Anbieter, Schwellen, `local_only`, externe Freigabe) | angemeldet (eigener Vault) |
+| PUT | `/api/vault/entities/settings` | KI-Entitätserkennung konfigurieren (Opt-in, Anbieter, Schwellen, externe Freigabe) | angemeldet (eigener Vault) |
 | POST | `/api/vault/entities/analysis/continue` | Analyse nach Pause/Abbruch fortsetzen | angemeldet (eigener Vault) |
 | POST | `/api/vault/entities/analysis/cancel` | Analyse nach der aktuellen Quelle abbrechen | angemeldet (eigener Vault) |
 | POST | `/api/vault/entities/analysis/retry-failed` | Fehlgeschlagene Quellen erneut analysieren | angemeldet (eigener Vault) |
 | POST | `/api/vault/entities/analysis/reanalyze` | „Alles neu analysieren“ mit aktuellem Modell (Nutzerentscheidungen bleiben) | angemeldet (eigener Vault) |
 | POST | `/api/vault/entities/manual` | Manuelle Entität anlegen (`name`, `type`, `aliases?`) | angemeldet (eigener Vault) |
-| POST | `/api/vault/entities/questions/:id/answer` | Frage beantworten (`merge`/`separate`/`type`/`accept`/`ignore`/`later`) | angemeldet (eigener Vault) |
+| POST | `/api/vault/entities/questions/:id/answer` | Frage beantworten (`merge`/`separate`/`type`/`accept`/`ignore`/`later`; bei `merge` optional `targetEntityId`) | angemeldet (eigener Vault) |
 | POST | `/api/vault/entities/:id/rename` | Entität umbenennen | angemeldet (eigener Vault) |
 | POST | `/api/vault/entities/:id/type` | Typ ändern (nicht bei expliziten Entitäten) | angemeldet (eigener Vault) |
 | POST | `/api/vault/entities/:id/merge` | Entitäten zusammenführen (`sourceIds`, optional `name`) | angemeldet (eigener Vault) |
@@ -737,7 +767,7 @@ TaskMaster/
 ├── server/                # Fastify + TypeScript Backend
 │   ├── src/
 │   │   ├── config.ts      # Env-Konfiguration (zod, kommentiert)
-│   │   ├── db/            # Schema, Migrationen (30 Stück, SCHEMA_VERSION=27), Client, Seed
+│   │   ├── db/            # Schema, Migrationen (33 Stück, SCHEMA_VERSION=30), Client, Seed
 │   │   ├── modules/       # Auth, Tasks, Task-Agent, KI/Modellwahl, Entitätserkennung, Vault, Wiki, Reflexion, Notizen, Tagebuch, Meditation, Audio, Statistik, Migration …
 │   │   └── middleware/    # JWT-Guards (auth.hooks.ts), Sichtbarkeitsfilter, Error-Handler
 │   └── test/              # Vitest (409 Tests in 36 Dateien, In-Memory-DB)

@@ -411,7 +411,6 @@ interface RecordingSpec {
   id?: string;
   ownerType?: string;
   ownerId: string;
-  privacy?: "cloud" | "local_only";
   ordinal?: number;
   transcriptRawPath?: string | null;
 }
@@ -437,7 +436,6 @@ function insertRecording(userId: string, input: RecordingSpec): string {
       rawPath: null,
       sha256: null,
       backend: "parakeet",
-      privacy: input.privacy ?? "cloud",
       backendModel: "test-model",
       providerRequestId: null,
       transcriptRawPath: input.transcriptRawPath ?? null,
@@ -487,7 +485,6 @@ function createMitschnittNote(
   userId: string,
   options: {
     title?: string;
-    privacy?: "cloud" | "local_only";
     segments?: SegmentSpec[];
     isMitschnitt?: boolean;
     occasion?: string | null;
@@ -510,7 +507,6 @@ function createMitschnittNote(
   insertRecording(userId, {
     id: recordingId,
     ownerId: noteId,
-    privacy: options.privacy ?? "cloud",
     transcriptRawPath: rawTranscriptPath,
   });
   if (rawTranscriptPath) {
@@ -613,39 +609,38 @@ afterEach(async () => {
 
 /* ---------------------------------- Tests ---------------------------------- */
 
-describe("Wissens-KI – Einstellungen, Quellen und Lokal-only", () => {
-  it("liefert Einstellungen, teilt includeLocalOnly mit der Entitäts-KI und validiert streng", async () => {
+describe("Wissens-KI – Einstellungen und Quellen", () => {
+  it("liefert Einstellungen ohne Lokal-only-Opt-in und validiert streng", async () => {
     let res = await api("GET", "/api/knowledge/settings");
     expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
     expect(res.body).toEqual({
       autoEvaluateMitschnitte: false,
       autoMaintainWiki: false,
-      includeLocalOnly: false,
       aiProvider: "gwdg",
       hasAiKey: true,
     });
 
-    res = await api("PUT", "/api/knowledge/settings", { autoEvaluateMitschnitte: true, includeLocalOnly: true });
+    res = await api("PUT", "/api/knowledge/settings", { autoEvaluateMitschnitte: true });
     expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
-    expect(res.body).toMatchObject({ autoEvaluateMitschnitte: true, includeLocalOnly: true });
-    expect(getEntityAiSettings(ownerId).includeLocalOnly).toBe(true);
+    expect(res.body).toMatchObject({ autoEvaluateMitschnitte: true });
+    expect(res.body).not.toHaveProperty("includeLocalOnly");
+
+    // Das frühere gemeinsame Opt-in-Feld existiert nicht mehr (strict schema).
+    res = await api("PUT", "/api/knowledge/settings", { includeLocalOnly: true });
+    expect(res.statusCode).toBe(400);
+    expect(res.body.error.code).toBe("VALIDATION_ERROR");
+    expect(getEntityAiSettings(ownerId)).not.toHaveProperty("includeLocalOnly");
 
     res = await api("PUT", "/api/knowledge/settings", { unknown: true });
     expect(res.statusCode).toBe(400);
     expect(res.body.error.code).toBe("VALIDATION_ERROR");
-
-    res = await api("PUT", "/api/knowledge/settings", { includeLocalOnly: false });
-    expect(res.statusCode).toBe(200);
-    expect(getEntityAiSettings(ownerId).includeLocalOnly).toBe(false);
-    expect(res.body.autoEvaluateMitschnitte).toBe(true);
   });
 
-  it("enumeriert Raw-, DB- und Audio-Notiz-Quellen und respektiert local_only", async () => {
+  it("enumeriert Raw-, DB- und Audio-Notiz-Quellen ohne Lokal-only-Filter", async () => {
     const raw = rawNoteSeed(ownerId);
     const cloud = createMitschnittNote(ownerId, { withRawTranscript: true });
     const local = createMitschnittNote(ownerId, {
       title: "Mitschnitt lokal",
-      privacy: "local_only",
       segments: [{ text: "Lokales Gespräch mit Clara.", startMs: 0, endMs: 3000, speaker: "SPEAKER_00" }],
     });
     const textNoteId = insertNote(ownerId, {
@@ -671,7 +666,6 @@ describe("Wissens-KI – Einstellungen, Quellen und Lokal-only", () => {
       id: journalRecordingId,
       ownerType: "journal_entry",
       ownerId: journalId,
-      privacy: "cloud",
     });
     const journalTranscriptPath = `raw/transcripts/2026/2026-12-11_120000_${journalRecordingId}.md`;
     writeRaw(ownerId, {
@@ -694,13 +688,13 @@ describe("Wissens-KI – Einstellungen, Quellen und Lokal-only", () => {
 
     let res = await api("GET", "/api/knowledge/status");
     expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
-    // 5 auswertbare Quellen: Raw-Notiz, Audio-Cloud, Audio-Lokal, Textnotiz, Tagebuch;
+    // 6 auswertbare Quellen: Raw-Notiz, zwei Audio-Notizen, Textnotiz, Tagebuch;
     // das Rohtranskript der Notiz ist ausgeschlossen (kanonisches Transkript),
     // das Rohtranskript der Tagebuch-Aufnahme ist eine eigene Vault-Quelle.
     expect(res.body.sourcesTotal).toBe(6);
-    expect(res.body.sourcesEligible).toBe(5);
-    expect(res.body.localOnlyExcluded).toBe(1);
-    expect(res.body.pending).toBe(5);
+    expect(res.body.sourcesEligible).toBe(6);
+    expect(res.body).not.toHaveProperty("localOnlyExcluded");
+    expect(res.body.pending).toBe(6);
     expect(res.body.distilled).toBe(0);
     expect(res.body.entityPages).toBeGreaterThan(0);
 
@@ -753,35 +747,31 @@ describe("Wissens-KI – Einstellungen, Quellen und Lokal-only", () => {
     expect(res.statusCode).toBe(404);
     expect(res.body.error.code).toBe("KNOWLEDGE_SOURCE_NOT_FOUND");
 
-    // Lokal-only: Bewertung blockiert, Sync überspringt.
-    res = await api("POST", `/api/knowledge/notes/${local.noteId}/evaluate`, {});
-    expect(res.statusCode).toBe(409);
-    expect(res.body.error.code).toBe("LOCAL_ONLY_EXCLUDED");
-
-    res = await api("POST", "/api/knowledge/sync", {});
+    // Ehemals lokal markierte Audio-Notiz: ohne Opt-in auswertbar.
+    res = await api("GET", `/api/knowledge/notes/${local.noteId}`);
     expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
-    expect(res.body).toEqual({ queued: 5, alreadyDone: 0, skippedLocalOnly: 1 });
-    await drainKnowledgeJobs(ownerId);
-    res = await api("GET", "/api/knowledge/status");
-    expect(res.body.distilled).toBe(5);
-    expect(res.body.pending).toBe(0);
-
-    // Mit Opt-in wird die lokale Quelle freigegeben und sync lädt nur sie nach.
-    res = await api("PUT", "/api/knowledge/settings", { includeLocalOnly: true });
-    expect(res.statusCode).toBe(200);
-    res = await api("GET", "/api/knowledge/status");
-    expect(res.body.sourcesTotal).toBe(6);
-    expect(res.body.sourcesEligible).toBe(6);
-    expect(res.body.localOnlyExcluded).toBe(0);
-    expect(res.body.distilled).toBe(5);
-    res = await api("POST", "/api/knowledge/sync", {});
-    expect(res.body).toEqual({ queued: 1, alreadyDone: 5, skippedLocalOnly: 0 });
+    expect(res.body.transcript).not.toHaveProperty("privacy");
+    expect(res.body.transcript).not.toHaveProperty("localOnly");
+    expect(res.body.evaluation.blockReason).toBeNull();
+    res = await api("POST", `/api/knowledge/notes/${local.noteId}/evaluate`, {});
+    expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
     await drainKnowledgeJobs(ownerId);
     res = await api("GET", `/api/knowledge/notes/${local.noteId}`);
     expect(res.statusCode).toBe(200);
     expect(res.body.evaluation.status).toBe("done");
     expect(res.body.evaluation.provider).toBe("gwdg");
     expect(res.body.evaluation.model).toBeTruthy();
+
+    // Sync lädt die übrigen Quellen nach; die lokale Quelle ist bereits frisch.
+    res = await api("POST", "/api/knowledge/sync", {});
+    expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
+    expect(res.body).toEqual({ queued: 5, alreadyDone: 1 });
+    await drainKnowledgeJobs(ownerId);
+    res = await api("GET", "/api/knowledge/status");
+    expect(res.body.distilled).toBe(6);
+    expect(res.body.pending).toBe(0);
+    expect(res.body.sourcesEligible).toBe(6);
+    expect(res.body).not.toHaveProperty("localOnlyExcluded");
   });
 });
 
@@ -832,7 +822,8 @@ describe("Wissens-KI – Destillat, Anker, Dossier und Auto-Fill", () => {
     expect(res.body.transcript.hasTranscript).toBe(true);
     expect(res.body.transcript.version).toBe(1);
     expect(res.body.transcript.speakerLabels).toEqual(["SPEAKER_00", "SPEAKER_01"]);
-    expect(res.body.transcript.privacy).toBe("cloud");
+    expect(res.body.transcript).not.toHaveProperty("privacy");
+    expect(res.body.transcript).not.toHaveProperty("localOnly");
 
     await drainKnowledgeJobs(ownerId);
 
@@ -1010,7 +1001,6 @@ describe("Wissens-KI – Destillat, Anker, Dossier und Auto-Fill", () => {
     insertRecording(ownerId, {
       id: recordingId,
       ownerId: noteId,
-      privacy: "cloud",
       transcriptRawPath: rawPath,
     });
     writeRaw(ownerId, {

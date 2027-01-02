@@ -317,8 +317,24 @@ describe("Wiki-Compiler", () => {
     expect(readDerivedFile(ownerId, "wiki/index.md")).toContain("Noch keine Quellen");
     const purposeFm = derivedFm(ownerId, "wiki/purpose.md");
     expect(purposeFm).toMatchObject({ kind: "wiki_purpose", generated_by: "taskmaster-wiki-compiler" });
+    const peopleIndexFm = derivedFm(ownerId, "wiki/people/index.md");
+    expect(peopleIndexFm).toMatchObject({
+      kind: "wiki_page",
+      title: "Personen",
+      topic: "person_index",
+      entity_type: "person",
+      entity_count: 0,
+      ai_entity_count: 0,
+    });
     const log = readDerivedFile(ownerId, "wiki/log.md") as string;
-    expect(log).toContain("# Änderungsprotokoll");
+    const logParsed = parseVaultMarkdown(log);
+    expect(logParsed.frontmatter).toMatchObject({
+      kind: "wiki_log",
+      title: "Änderungsprotokoll",
+      generated_by: "taskmaster-wiki-compiler",
+    });
+    expect(logParsed.body).not.toContain("# Änderungsprotokoll");
+    expect(logParsed.body).not.toContain("Jeder Eintrag dokumentiert");
     expect(log).toContain("0 Quellen, 0 Themen, 0 Personen, 0 Orte, 0 Organisationen, 0 Muster, 9 Seiten");
     expect(log).toContain("7 neu, 2 aktualisiert");
     expect(log).not.toContain("Noch keine Einträge");
@@ -327,9 +343,14 @@ describe("Wiki-Compiler", () => {
       kind: "pending_cards",
       conflict_count: 0,
       merge_count: 0,
+      card_count: 0,
       source_fingerprint: result.sourceFingerprint,
     });
-    expect(readDerivedFile(ownerId, "reviews/pending-cards.md")).toContain("## Keine offenen Prüfkarten");
+    const pendingRaw = readDerivedFile(ownerId, "reviews/pending-cards.md") as string;
+    const pendingParsed = parseVaultMarkdown(pendingRaw);
+    expect(pendingParsed.body).not.toContain("# Offene Prüfkarten");
+    expect(pendingParsed.body).not.toContain("Automatisch erzeugt beim Wiki-Lauf");
+    expect(pendingRaw).toContain("## Keine offenen Prüfkarten");
     expect(existsSync(path.join(userVaultDir(ownerId), "wiki", ".compiler-state.json"))).toBe(true);
 
     const after = await statusOf();
@@ -366,9 +387,18 @@ describe("Wiki-Compiler", () => {
     const page = pageRes.json();
     expect(page).toMatchObject({ path: "wiki/index.md", title: "Wissensbibliothek", kind: "wiki_index" });
     expect(page.sha256).toMatch(/^[0-9a-f]{64}$/);
-    expect(page.body).toContain("# Wissensbibliothek");
+    expect(page.body).toContain("## Einstieg");
+    expect(page.body).toContain("Noch keine Quellen");
+    expect(page.body).not.toContain("# Wissensbibliothek");
     expect(page.frontmatter.generated_by).toBe("taskmaster-wiki-compiler");
     expect(page.bytes).toBeGreaterThan(0);
+
+    // Allgemeine Erklärungen stehen auf der Zweck-Seite, nicht auf Index/Entitätsübersichten.
+    const purposeParsed = parseVaultMarkdown(readDerivedFile(ownerId, "wiki/purpose.md") as string);
+    expect(purposeParsed.body).not.toContain("# Zweck");
+    expect(purposeParsed.body).toContain("Seiten unter `wiki/` sind abgeleitete Artefakte");
+    expect(purposeParsed.body).toContain("KI-Entitätserkennung ist ausgeschaltet");
+    expect(purposeParsed.body).toContain("Manuell geänderte Wiki-Seiten werden **nicht überschrieben**");
   });
 
   it("kompiliert Themen, Personen, Ereignisse, Zeitachse und Muster deterministisch aus Raw-Quellen", async () => {
@@ -421,49 +451,76 @@ describe("Wiki-Compiler", () => {
     ]);
     expect(result.pendingCards).toEqual({ total: 0, conflicts: [], merges: [] });
 
-    // Themen-Seite: Quellen, Schreibweisen, Frontmatter.
+    // Themen-Seite: content-first (Quellenliste), Metadaten im Frontmatter.
     const themeRaw = readDerivedFile(ownerId, "wiki/themes/teamarbeit.md") as string;
     const theme = parseVaultMarkdown(themeRaw);
     expect(theme.frontmatter).toMatchObject({
       kind: "wiki_page",
       title: "Thema: Teamarbeit",
       topic: "theme",
+      entity_type: "theme",
       slug: "teamarbeit",
       source_count: 3,
+      first_seen: "2026-10-05",
+      last_seen: "2026-11-20",
+      months: ["2026-10", "2026-11"],
+      origin: "explicit",
       generated_by: "taskmaster-wiki-compiler",
       source_fingerprint: result.sourceFingerprint,
       sources: [n1.path, n2.path, n3.path],
     });
-    expect(theme.body).toContain("# Thema: Teamarbeit");
+    expect(theme.body.startsWith("## Quellen")).toBe(true);
+    expect(theme.body).not.toMatch(/^# /m);
+    expect(theme.body).not.toContain("Dieses Thema wurde deterministisch");
+    expect(theme.body).not.toContain("Keine KI");
+    expect(theme.body).not.toContain("**Quellen:**");
+    expect(theme.body).not.toContain("Weitere Schreibweisen");
+    expect(theme.body).not.toContain("**Erkennung:**");
     expect(theme.body).toContain("Teamworkshop");
     expect(theme.body).toContain("Retrospektive");
     expect(theme.body).toContain("Fokuswoche");
     expect(theme.body).toContain(n1.path);
     expect(theme.body).not.toContain(tr.path);
+    expect(theme.body).toContain("[← Wiki-Übersicht](../index.md) · [Alle Themen](index.md)");
 
     // Personen-Seite aus Frontmatter und Wiki-Links.
     const person = parseVaultMarkdown(readDerivedFile(ownerId, "wiki/people/anna-meyer.md") as string);
     expect(person.frontmatter).toMatchObject({
       topic: "person",
+      entity_type: "person",
       slug: "anna-meyer",
       source_count: 3,
+      months: ["2026-10", "2026-11"],
+      origin: "explicit",
       sources: [n1.path, n2.path, n3.path],
     });
-    expect(person.body).toContain("# Person: Anna Meyer");
+    expect(person.body.startsWith("## Quellen")).toBe(true);
+    expect(person.body).not.toContain("# Person: Anna Meyer");
+    expect(person.body).not.toContain("Diese Person wurde deterministisch");
 
-    // Muster: Schwelle 3 Quellen + 2 Monate.
+    // Muster: Schwelle 3 Quellen + 2 Monate; Regeltext steht auf der Zweck-Seite.
     const themePattern = parseVaultMarkdown(
       readDerivedFile(ownerId, "wiki/patterns/thema-teamarbeit.md") as string
     );
     expect(themePattern.frontmatter).toMatchObject({
+      title: "Muster: Thema „Teamarbeit“",
       topic: "pattern",
       pattern_type: "theme",
       target_slug: "teamarbeit",
       count: 3,
+      entity_count: 3,
+      pattern_source_count: 3,
+      pattern_months: 2,
       months: ["2026-10", "2026-11"],
     });
-    expect(themePattern.body).toContain("Muster: Thema „Teamarbeit“");
-    expect(themePattern.body).toContain("**3 Quellen**");
+    expect(themePattern.body.startsWith("## Quellen")).toBe(true);
+    expect(themePattern.body).not.toMatch(/^# /m);
+    expect(themePattern.body).not.toContain("regelbasiert erkannt");
+    expect(themePattern.body).not.toContain("Schwelle:");
+    expect(themePattern.body).not.toContain("Enthalten:");
+    expect(themePattern.body).toContain("Teamworkshop");
+    expect(themePattern.body).toContain(n1.path);
+    expect(themePattern.body).toContain("[← Muster-Übersicht](index.md)");
     const personPattern = parseVaultMarkdown(
       readDerivedFile(ownerId, "wiki/patterns/person-anna-meyer.md") as string
     );
@@ -471,33 +528,49 @@ describe("Wiki-Compiler", () => {
       pattern_type: "person",
       target_slug: "anna-meyer",
       count: 3,
+      entity_count: 3,
+      pattern_source_count: 3,
+      pattern_months: 2,
       months: ["2026-10", "2026-11"],
     });
     expect(themePattern.body).not.toContain("Achtsamkeit");
 
-    // Ereignisse: nach Monat gruppiert, inkl. Transkript.
+    // Ereignisse: nach Monat gruppiert, inkl. Transkript; keine Erklärtexte im Body.
     const oct = parseVaultMarkdown(readDerivedFile(ownerId, "wiki/events/2026-10.md") as string);
     expect(oct.frontmatter).toMatchObject({
       topic: "event",
       period: "2026-10",
       source_count: 1,
+      event_group_count: 1,
       sources: [n1.path],
     });
+    expect(oct.body.startsWith("## 2026-10-05")).toBe(true);
+    expect(oct.body).not.toMatch(/^# /m);
+    expect(oct.body).not.toContain("Datumssortierte Quellen");
     expect(oct.body).toContain("## 2026-10-05");
     expect(oct.body).toContain("Teamworkshop");
     const nov = parseVaultMarkdown(readDerivedFile(ownerId, "wiki/events/2026-11.md") as string);
     expect(nov.frontmatter).toMatchObject({
       period: "2026-11",
       source_count: 3,
+      event_group_count: 3,
       sources: [n2.path, n3.path, tr.path],
     });
     expect(nov.body).toContain("## 2026-11-12");
     expect(nov.body).toContain("## 2026-11-20");
     expect(nov.body).toContain("## 2026-11-25");
     expect(nov.body).toContain("Transkript Gespräch");
-    const eventsIndex = readDerivedFile(ownerId, "wiki/events/index.md") as string;
-    expect(eventsIndex).toContain("Ereignisse 2026-10");
-    expect(eventsIndex).toContain("Ereignisse 2026-11");
+    const eventsIndex = parseVaultMarkdown(readDerivedFile(ownerId, "wiki/events/index.md") as string);
+    expect(eventsIndex.frontmatter).toMatchObject({
+      topic: "event_index",
+      periods: 2,
+      event_group_count: 2,
+      source_count: 4,
+    });
+    expect(eventsIndex.body).not.toMatch(/^# /m);
+    expect(eventsIndex.body).not.toContain("Alle datierten Quellen nach Monaten");
+    expect(eventsIndex.body).toContain("Ereignisse 2026-10");
+    expect(eventsIndex.body).toContain("Ereignisse 2026-11");
     expect(existsSync(path.join(userVaultDir(ownerId), "wiki", "events", "undatiert.md"))).toBe(false);
 
     // Zeitachse: Jahr → Monate, Themen, Personen, alle Quellen.
@@ -506,40 +579,85 @@ describe("Wiki-Compiler", () => {
       topic: "timeline",
       year: "2026",
       source_count: 4,
+      month_count: 2,
       months: ["2026-10", "2026-11"],
       sources: [n1.path, n2.path, n3.path, tr.path],
     });
-    expect(year.body).toContain("Zeitachse 2026");
+    expect(year.body.startsWith("## Monate")).toBe(true);
+    expect(year.body).not.toMatch(/^# /m);
+    expect(year.body).not.toContain("Quellen dieses Jahres:");
     expect(year.body).toContain("Ereignisse 2026-10");
     expect(year.body).toContain("Ereignisse 2026-11");
     expect(year.body).toContain("Teamarbeit");
     expect(year.body).toContain("Anna Meyer");
-    const timelineIndex = readDerivedFile(ownerId, "wiki/timeline/index.md") as string;
-    expect(timelineIndex).toContain("Zeitachse 2026");
+    const timelineIndex = parseVaultMarkdown(readDerivedFile(ownerId, "wiki/timeline/index.md") as string);
+    expect(timelineIndex.frontmatter).toMatchObject({
+      topic: "timeline_index",
+      years: ["2026"],
+      year_count: 1,
+      source_count: 4,
+      undated_count: 0,
+    });
+    expect(timelineIndex.body).not.toMatch(/^# /m);
+    expect(timelineIndex.body).not.toContain("Jahresübersichten mit Monaten");
+    expect(timelineIndex.body).toContain("Zeitachse 2026");
 
-    // Übersicht und Zweck.
+    // Übersicht und Zweck: content-first, Erklärungen auf der Zweck-Seite.
     const indexRaw = readDerivedFile(ownerId, "wiki/index.md") as string;
     const index = parseVaultMarkdown(indexRaw);
     expect(index.frontmatter).toMatchObject({
       kind: "wiki_index",
+      title: "Wissensbibliothek",
       source_count: 4,
+      first_seen: "2026-10-05",
+      last_seen: "2026-11-25",
       theme_count: 3,
       people_count: 1,
       pattern_count: 2,
       event_group_count: 2,
       timeline_count: 1,
     });
-    expect(index.body).toContain("**4 Quellen**");
+    expect(index.body.startsWith("## Einstieg")).toBe(true);
+    expect(index.body).not.toMatch(/^# /m);
+    expect(index.body).not.toContain("Deterministisch aus deinen Vault-Quellen");
+    expect(index.body).not.toContain("## Hinweise");
+    expect(index.body).not.toContain("abgeleitete Artefakte");
+    expect(index.body).toContain("## Einstieg");
+    expect(index.body).toContain("## Zeitraum");
+    expect(index.body).toContain("**Quellen:** 4");
+    expect(index.body).toContain("**Zeitraum:** 2026-10-05 bis 2026-11-25");
+    expect(index.body).toContain("**Ereignisgruppen:** 2 (alle datiert)");
+    expect(index.body).toContain("**Jahresübersichten:** 1");
     expect(index.body).toContain("Themen (3)");
     expect(index.body).toContain("Personen (1)");
     expect(index.body).toContain("[Muster](patterns/index.md) – 2");
     expect(index.body).toContain("Achtsamkeit");
-    const purpose = readDerivedFile(ownerId, "wiki/purpose.md") as string;
-    expect(purpose).toContain("Quellen:** 4");
-    expect(purpose).toContain("Themen:** 3");
-    expect(purpose).toContain("Personen:** 1");
-    expect(purpose).toContain("Wiederkehrende Muster:** 2");
-    expect(purpose).toContain("2026-10-05 bis 2026-11-25");
+
+    const purposeParsed = parseVaultMarkdown(readDerivedFile(ownerId, "wiki/purpose.md") as string);
+    const purposeBody = purposeParsed.body;
+    expect(purposeParsed.frontmatter).toMatchObject({
+      kind: "wiki_purpose",
+      title: "Zweck",
+      source_count: 4,
+      first_seen: "2026-10-05",
+      last_seen: "2026-11-25",
+    });
+    expect(purposeBody).not.toMatch(/^# /m);
+    expect(purposeBody).not.toContain("# Zweck");
+    expect(purposeBody).toContain("Quellen:** 4");
+    expect(purposeBody).toContain("Themen:** 3");
+    expect(purposeBody).toContain("Personen:** 1");
+    expect(purposeBody).toContain("Wiederkehrende Muster:** 2");
+    expect(purposeBody).toContain("2026-10-05 bis 2026-11-25");
+    // Die früheren allgemeinen Intros/Hinweise leben jetzt auf der Zweck-Seite.
+    expect(purposeBody).toContain("mindestens 3 Quellen und mindestens 2 verschiedenen Monaten");
+    expect(purposeBody).toContain("Ereignisse:** Alle Quellen werden nach Monat gruppiert");
+    expect(purposeBody).toContain("Zeitachsen:** Jahresübersichten mit Monaten");
+    expect(purposeBody).toContain("Explizite Marker werden deterministisch extrahiert und bleiben autoritativ");
+    expect(purposeBody).toContain("Manuell geänderte Wiki-Seiten werden **nicht überschrieben**");
+    expect(purposeBody).toContain("KI-entstandene Entitäten werden ausgeblendet, bleiben aber im Vault gespeichert");
+    expect(purposeBody).toContain("Reflexions-Chats sind eigene Raw-Quellen");
+    expect(purposeBody).toContain("Seiten unter `wiki/` sind abgeleitete Artefakte");
 
     // Protokoll und Prüfkarten.
     const log = readDerivedFile(ownerId, "wiki/log.md") as string;
@@ -551,6 +669,14 @@ describe("Wiki-Compiler", () => {
 
     // Raw-Dateien sind unverändert.
     expect(snapshotDir(ownerId, "raw")).toEqual(rawBefore);
+
+    // Keine generierte Seite dupliziert den Frontmatter-Titel als H1.
+    for (const [relPath, raw] of Object.entries(snapshotDerived(ownerId))) {
+      if (!relPath.endsWith(".md")) continue;
+      const parsed = parseVaultMarkdown(raw);
+      expect(parsed.body, `${relPath} sollte keinen H1 im Body haben`).not.toMatch(/^# /m);
+      expect(parsed.frontmatter.title, `${relPath} sollte einen Frontmatter-Titel haben`).toBeTruthy();
+    }
 
     // Status und Detail-API.
     const after = await statusOf();
@@ -573,7 +699,8 @@ describe("Wiki-Compiler", () => {
       frontmatter: { generated_by: "taskmaster-wiki-compiler", slug: "teamarbeit" },
     });
     expect(themeRes.json().sha256).toBe(sha256Hex(themeRaw));
-    expect(themeRes.json().body).toContain("# Thema: Teamarbeit");
+    expect(themeRes.json().body).toContain("## Quellen");
+    expect(themeRes.json().body).not.toContain("# Thema: Teamarbeit");
 
     const pages = await pagesOf();
     expect(pages.total).toBe(20);
@@ -685,14 +812,23 @@ describe("Wiki-Compiler", () => {
       compiledAt: first.compiledAt,
     });
 
-    // Parallele Kompilierungen auf einem frischen Vault: genau ein Lauf schreibt.
+    // Parallele Kompilierungen auf einem frischen Vault: Der Bereich „wiki“ ist
+    // exklusiv (withUserActivity). Genau ein Lauf schreibt; der zweite bekommt
+    // entweder 200 als No-op (falls er nach dem ersten startet) oder
+    // 409 USER_ACTIVITY_BUSY (falls er währenddessen ankommt).
     const parallelId = await seedUser("wiki_parallel");
     const parallelToken = await login("wiki_parallel@wikicompiler.test");
     await writeRawEntry(parallelId, { date: "2026-11-01", title: "Parallel", tags: ["Nebenläufig"], body: "Text." });
     const [a, b] = await Promise.all([compile(parallelToken), compile(parallelToken)]);
-    expect(a.statusCode).toBe(200);
-    expect(b.statusCode).toBe(200);
-    const changedFlags = [a.json().changed, b.json().changed].filter(Boolean);
+    const responses = [a, b];
+    const okResponses = responses.filter((response) => response.statusCode === 200);
+    const busyResponses = responses.filter((response) => response.statusCode === 409);
+    expect(okResponses).toHaveLength(1);
+    expect(busyResponses.length === 1 || okResponses.length === 2).toBe(true);
+    for (const busy of busyResponses) {
+      expect(busy.json().error.code).toBe("USER_ACTIVITY_BUSY");
+    }
+    const changedFlags = okResponses.map((response) => response.json().changed).filter(Boolean);
     expect(changedFlags).toHaveLength(1);
     const parallelStatus = await statusOf(parallelToken);
     expect(parallelStatus).toMatchObject({ compiled: true, stale: false, sourceCount: 1, compiledSourceCount: 1 });
@@ -797,6 +933,57 @@ describe("Wiki-Compiler", () => {
     expect(snapshotDir(ownerId, "raw")).toEqual(rawBefore);
   });
 
+  it("entfernt beim nächsten Änderungslauf den alten H1-/Intro-Kopf aus bestehenden Protokollen", async () => {
+    await writeRawEntry(ownerId, {
+      date: "2026-11-10",
+      title: "Erste Teamnotiz",
+      tags: ["Teamarbeit"],
+      body: "Erster Gedanke.",
+    });
+    await compileOk();
+    const currentLog = readDerivedFile(ownerId, "wiki/log.md") as string;
+    const legacyHeader = [
+      "---",
+      "kind: wiki_log",
+      'title: "Änderungsprotokoll"',
+      "generated_by: taskmaster-wiki-compiler",
+      "---",
+      "",
+      "# Änderungsprotokoll",
+      "",
+      "Jeder Eintrag dokumentiert einen tatsächlichen Wiki-Lauf mit Änderungen (Quellenstand, Seiten, Prüfkarten). Läufe ohne Änderungen werden nicht protokolliert.",
+    ].join("\n");
+    const legacyEntries = currentLog.slice(currentLog.indexOf("\n\n## "));
+    writeDerivedFile(ownerId, "wiki/log.md", `${legacyHeader}${legacyEntries}`);
+
+    // Noch kein Quellenwechsel: Der No-op lässt das Protokoll byte-identisch.
+    const legacySnapshot = readDerivedFile(ownerId, "wiki/log.md") as string;
+    const noop = await compileOk();
+    expect(noop.changed).toBe(false);
+    expect(readDerivedFile(ownerId, "wiki/log.md")).toBe(legacySnapshot);
+
+    // Nächste echte Änderung: alter Kopf wird ersetzt, alte und neue Einträge bleiben.
+    await writeRawEntry(ownerId, {
+      date: "2026-12-01",
+      title: "Zweite Teamnotiz",
+      tags: ["Teamarbeit"],
+      body: "Neuer Gedanke.",
+    });
+    const changed = await compileOk();
+    expect(changed.changed).toBe(true);
+    const normalizedRaw = readDerivedFile(ownerId, "wiki/log.md") as string;
+    const normalized = parseVaultMarkdown(normalizedRaw);
+    expect(normalizedRaw).not.toContain("# Änderungsprotokoll");
+    expect(normalizedRaw).not.toContain("Jeder Eintrag dokumentiert");
+    expect(normalized.body).not.toMatch(/^# /m);
+    expect(normalized.body.match(/^- Quellenstand/gm) ?? []).toHaveLength(2);
+    expect(normalized.frontmatter).toMatchObject({
+      kind: "wiki_log",
+      title: "Änderungsprotokoll",
+      generated_by: "taskmaster-wiki-compiler",
+    });
+  });
+
   it("überschreibt manuell geänderte Seiten nicht, meldet einen Konflikt und löst ihn nach Entfernen der Seite auf", async () => {
     await writeRawEntry(ownerId, {
       date: "2026-11-10",
@@ -836,7 +1023,7 @@ describe("Wiki-Compiler", () => {
     expect(pendingRaw).toContain("`wiki/themes/teamarbeit.md`");
     expect(pendingRaw).toContain("## Konflikte");
     expect(pendingRaw).toContain("manuell geändert");
-    expect(derivedFm(ownerId, "reviews/pending-cards.md")).toMatchObject({ conflict_count: 1, merge_count: 0 });
+    expect(derivedFm(ownerId, "reviews/pending-cards.md")).toMatchObject({ conflict_count: 1, merge_count: 0, card_count: 1 });
 
     const status = await statusOf();
     expect(status).toMatchObject({ compiled: true, stale: false, sourceCount: 2, compiledSourceCount: 2 });
@@ -986,7 +1173,9 @@ describe("Wiki-Compiler", () => {
       sources: [a.path, b.path, c.path],
     });
     expect(theme.frontmatter.aliases).toHaveLength(2);
-    expect(theme.body).toContain("Weitere Schreibweisen");
+    expect(theme.frontmatter.months).toEqual(["2026-11"]);
+    expect(theme.body).not.toContain("Weitere Schreibweisen");
+    expect(theme.body).toContain("## Quellen");
     const person = parseVaultMarkdown(readDerivedFile(ownerId, "wiki/people/anna-meyer.md") as string);
     expect(person.frontmatter).toMatchObject({ slug: "anna-meyer", source_count: 2, sources: [a.path, b.path] });
     expect(person.frontmatter.aliases).toEqual(["Anna-Meyer"]);
@@ -1003,7 +1192,7 @@ describe("Wiki-Compiler", () => {
     expect(pending).toContain("`anna-meyer`");
     expect(pending).toContain("`team-arbeit`");
     expect(pending).toContain("„Team Arbeit“");
-    expect(derivedFm(ownerId, "reviews/pending-cards.md")).toMatchObject({ conflict_count: 0, merge_count: 2 });
+    expect(derivedFm(ownerId, "reviews/pending-cards.md")).toMatchObject({ conflict_count: 0, merge_count: 2, card_count: 2 });
 
     const status = await statusOf();
     expect(status.pendingCards.total).toBe(2);

@@ -1,8 +1,13 @@
 import axios from "axios";
-import { startLoading, stopLoading } from "./loadingTracker";
 
 declare module "axios" {
   export interface AxiosRequestConfig {
+    /**
+     * Historischer Marker aus der Zeit des globalen Ladeoverlays. Overlay und
+     * Loading-Tracker sind entfernt; das Flag ist ein harmloser No-op, damit
+     * bestehende Aufrufer (z. B. Audio-/Transkriptions-Polls) weiter
+     * kompilieren. Bereiche zeigen ihren Busy-Zustand lokal über `BusyArea`.
+     */
     skipLoadingIndicator?: boolean;
   }
 }
@@ -30,17 +35,12 @@ client.interceptors.request.use((config) => {
   if (accessToken) {
     config.headers.Authorization = `Bearer ${accessToken}`;
   }
-  if (!config.skipLoadingIndicator) startLoading();
   return config;
 });
 
 client.interceptors.response.use(
-  (response) => {
-    if (!response.config.skipLoadingIndicator) stopLoading();
-    return response;
-  },
+  (response) => response,
   async (error) => {
-    if (!error.config?.skipLoadingIndicator) stopLoading();
     const original = error.config;
     const url = original?.url ?? "";
 

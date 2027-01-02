@@ -202,7 +202,7 @@ describe("Vault-Audioablage", () => {
     expect(row.rawPath).toBe(first.complete.rawPath);
     expect(row.sha256).toBe(first.complete.sha256);
     expect(row.backend).toBe("parakeet");
-    expect(row.privacy).toBe("local_only");
+    expect(row).not.toHaveProperty("privacy");
     expect(row.status).toBe("ready");
 
     const rawFile = path.join(userVaultDir(ownerId), ...first.complete.rawPath.split("/"));

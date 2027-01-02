@@ -12,6 +12,7 @@ import { AudioSettingsSection } from "../components/settings/AudioSettingsSectio
 import { AiModelSelector } from "../components/settings/AiModelSelector";
 import { EntityRecognitionSection } from "../components/settings/EntityRecognitionSection";
 import { KnowledgeSettingsSection } from "../components/settings/KnowledgeSettingsSection";
+import { ReflectionPresetsSection } from "../components/settings/ReflectionPresetsSection";
 import {
   updateDefaultPrivate, updateHabitConfirm, updateTranscriptionLanguage,
   saveAiKey, setAiProvider, clearAiKey, updatePomodoroSettings,
@@ -495,6 +496,8 @@ export function SettingsPage() {
           })}
         </RadioGroup>
       </Paper>
+
+      <ReflectionPresetsSection />
 
       <EntityRecognitionSection refreshSignal={entityRefreshSignal} />
 

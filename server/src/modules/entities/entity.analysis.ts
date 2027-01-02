@@ -21,6 +21,7 @@ import {
   type ExtractionMention,
   type ExtractionResult,
 } from "./entity.extract.js";
+import { buildEvidenceQuote } from "./entity.evidence.js";
 import {
   addEntityAlias,
   entityIgnoredLabels,
@@ -33,7 +34,6 @@ import {
   getEntityAiSettings,
   isEntityAiEffectivelyEnabled,
   saveEntityAiSettings,
-  type EntityAiSettings,
 } from "./entity.settings.js";
 import {
   ENTITY_TYPES,
@@ -89,12 +89,8 @@ function pendingPaths(
     .map((source) => source.path);
 }
 
-function eligibleSourceMap(
-  userId: string,
-  settings: EntityAiSettings
-): { map: Map<string, EntityAnalysisSource>; excludedLocalOnly: number } {
-  const { sources, excludedLocalOnly } = listEntityAnalysisSources(userId, settings.includeLocalOnly);
-  return { map: new Map(sources.map((source) => [source.path, source])), excludedLocalOnly };
+function eligibleSourceMap(userId: string): Map<string, EntityAnalysisSource> {
+  return new Map(listEntityAnalysisSources(userId).map((source) => [source.path, source]));
 }
 
 interface RunSnapshot {
@@ -247,7 +243,7 @@ async function prepareNextSource(userId: string): Promise<RunSnapshot | null> {
     }
 
     const analysis = registry.analysis;
-    const { map: sources } = eligibleSourceMap(userId, settings);
+    const sources = eligibleSourceMap(userId);
 
     // 4. Pausen prüfen / ggf. automatisch fortsetzen.
     if (analysis.state === "paused") {
@@ -444,6 +440,9 @@ function makeOccurrence(
   return {
     rawPath: snapshot.path,
     surface: mention.surface,
+    // Beleg deterministisch aus dem analysierten Quelltext schneiden – nie
+    // aus der Modellantwort übernehmen.
+    quote: buildEvidenceQuote(snapshot.source.body, mention.surface),
     confidence: mention.typeConfidence,
     provider: snapshot.provider,
     model: actualModel,
@@ -616,6 +615,7 @@ async function applySourceResult(
         );
         if (previousOccurrence) {
           previousOccurrence.surface = input.occurrence.surface;
+          previousOccurrence.quote = input.occurrence.quote ?? null;
           previousOccurrence.confidence = Math.max(previousOccurrence.confidence, input.occurrence.confidence);
           previousOccurrence.typeConfidence = Math.max(
             previousOccurrence.typeConfidence ?? 0,
@@ -682,6 +682,7 @@ async function applySourceResult(
         id: uuid(),
         rawPath: snapshot.path,
         surface,
+        quote: buildEvidenceQuote(snapshot.source.body, surface),
         confidence,
         provider: snapshot.provider,
         model: actualModel,

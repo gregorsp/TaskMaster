@@ -9,6 +9,39 @@ interface WikiMarkdownProps {
   currentPath: string;
   onNavigate: (path: string) => void;
   onLinkIssue: (message: string) => void;
+  /**
+   * Titel der Seite, wie er bereits in der Seiten-Überschrift steht. Ein
+   * führendes, identisches Markdown-H1 wird ausgeblendet (Defensive, falls der
+   * Compiler noch einen Titel im Body ausliefert; die Überschrift bleibt die
+   * Chrome-Überschrift).
+   */
+  title?: string | null;
+}
+
+function normalizeHeadingText(value: string): string {
+  return value
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[*_`~]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * Entfernt ein führendes H1 aus dem Body, wenn es denselben Titel wie die
+ * Seiten-Überschrift trägt. Andere H1 (oder fehlende Titelangabe) bleiben
+ * unangetastet.
+ */
+export function stripLeadingDuplicateHeading(
+  body: string,
+  title: string | null | undefined
+): string {
+  const normalizedTitle = normalizeHeadingText(title ?? "");
+  if (!normalizedTitle) return body;
+  const match = /^\s*#\s+(.+?)\s*(?:\r?\n|$)/.exec(body);
+  if (!match) return body;
+  if (normalizeHeadingText(match[1] ?? "") !== normalizedTitle) return body;
+  return body.slice(match[0].length).replace(/^(?:\r?\n)+/, "");
 }
 
 export type WikiHrefResolution =
@@ -148,7 +181,14 @@ const markdownStyles = {
  * an den Browser weitergereicht, sondern als Seitenwechsel im Wiki behandelt.
  * Externe `http(s)`-Links öffnen in einem neuen Tab.
  */
-export function WikiMarkdown({ body, currentPath, onNavigate, onLinkIssue }: WikiMarkdownProps) {
+export function WikiMarkdown({
+  body,
+  currentPath,
+  onNavigate,
+  onLinkIssue,
+  title,
+}: WikiMarkdownProps) {
+  const content = useMemo(() => stripLeadingDuplicateHeading(body, title), [body, title]);
   const components = useMemo<Components>(
     () => ({
       a({ node: _node, href, children, ...rest }) {
@@ -208,7 +248,7 @@ export function WikiMarkdown({ body, currentPath, onNavigate, onLinkIssue }: Wik
   return (
     <Box sx={markdownStyles}>
       <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
-        {body}
+        {content}
       </ReactMarkdown>
     </Box>
   );

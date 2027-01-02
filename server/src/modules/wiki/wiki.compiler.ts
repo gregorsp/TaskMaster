@@ -1,7 +1,4 @@
 import { config } from "../../config.js";
-import { eq } from "drizzle-orm";
-import { getDb } from "../../db/client.js";
-import { recordings } from "../../db/schema.js";
 import {
   commitVaultChanges,
   ensureVaultInitialized,
@@ -28,7 +25,7 @@ import {
   entityRegistryFingerprint,
   readEntityRegistry,
 } from "../entities/entity.registry.js";
-import { getEntityAiSettings, isEntityAiEffectivelyEnabled } from "../entities/entity.settings.js";
+import { isEntityAiEffectivelyEnabled } from "../entities/entity.settings.js";
 import {
   ENTITY_TYPES,
   ENTITY_TYPE_FOLDERS,
@@ -319,41 +316,13 @@ export interface EntityAnalysisSource {
 }
 
 /**
- * Quellen für die KI-Entitätserkennung: dieselben Wiki-Quellen, aber
- * `local_only`-Transkripte nur mit ausdrücklichem Opt-in. Die Privacy-Markierung
- * liegt an der Aufnahme, nicht im Transkript-Frontmatter; daher wird die
- * recording_id über die aktuelle recordings-Tabelle aufgelöst (nur Metadatum,
- * kein Inhalts-Lesepfad an der Vault-Migration vorbei).
+ * Quellen für die KI-Entitätserkennung: dieselben Wiki-Quellen wie der
+ * Compiler; jede aktuelle Quelle ist analysierbar.
  */
-export function listEntityAnalysisSources(
-  userId: string,
-  includeLocalOnly: boolean
-): { sources: EntityAnalysisSource[]; excludedLocalOnly: number } {
-  let localOnlyIds = new Set<string>();
-  if (!includeLocalOnly) {
-    try {
-      const rows = getDb()
-        .select({ id: recordings.id })
-        .from(recordings)
-        .where(eq(recordings.privacy, "local_only"))
-        .all();
-      localOnlyIds = new Set(rows.map((row) => row.id));
-    } catch {
-      localOnlyIds = new Set();
-    }
-  }
-  let excludedLocalOnly = 0;
+export function listEntityAnalysisSources(userId: string): EntityAnalysisSource[] {
   const sources: EntityAnalysisSource[] = [];
   for (const entry of listRawMarkdown(userId)) {
     if (EXCLUDED_SOURCE_KINDS.has(entry.summary.kind)) continue;
-    const recordingId =
-      typeof entry.frontmatter.recording_id === "string"
-        ? entry.frontmatter.recording_id
-        : entry.summary.sourceId ?? null;
-    if (!includeLocalOnly && recordingId && localOnlyIds.has(recordingId)) {
-      excludedLocalOnly += 1;
-      continue;
-    }
     const labelSource: CompilerSource = {
       path: entry.summary.rawPath,
       kind: entry.summary.kind,
@@ -385,10 +354,6 @@ export function listEntityAnalysisSources(
     });
   }
   for (const source of listNonVaultKnowledgeSources(userId)) {
-    if (!includeLocalOnly && source.localOnly) {
-      excludedLocalOnly += 1;
-      continue;
-    }
     const labelSource = compilerSourceFromKnowledgeSource(source);
     const explicitLabels = Object.fromEntries(
       ENTITY_TYPES.map((type) => [
@@ -412,12 +377,12 @@ export function listEntityAnalysisSources(
     });
   }
   sources.sort((a, b) => a.path.localeCompare(b.path));
-  return { sources, excludedLocalOnly };
+  return sources;
 }
 
 /** Pfade, die aktuell für die KI-Entitätserkennung zugelassen sind. */
-export function getAiEligibleSourcePaths(userId: string, includeLocalOnly: boolean): Set<string> {
-  return new Set(listEntityAnalysisSources(userId, includeLocalOnly).sources.map((source) => source.path));
+export function getAiEligibleSourcePaths(userId: string): Set<string> {
+  return new Set(listEntityAnalysisSources(userId).map((source) => source.path));
 }
 
 function effectiveEntityFingerprint(
@@ -699,8 +664,8 @@ function collectEffectiveEntities(
             return !ignored.has(normalizeEntityLabel(mention.surface));
           })
         : [];
-      // Datenschutz: Wurden alle KI-Erwähnungen einer rein KI-entstandenen
-      // Entität durch Opt-out (z. B. local_only) ausgeblendet, bleibt die
+      // Wurden alle KI-Erwähnungen einer rein KI-entstandenen Entität
+      // ausgeblendet (Quelle entfernt oder Label ignoriert), bleibt die
       // Entität in der Registry, erscheint aber nicht im Wiki/der Liste.
       if (
         enabled &&
@@ -855,9 +820,7 @@ interface EntityTypeMeta {
   plural: string;
   folder: string;
   patternPrefix: string;
-  markers: string;
   emptyHint: string;
-  indexDescription: string;
 }
 
 const ENTITY_TYPE_META: Record<EntityType, EntityTypeMeta> = {
@@ -866,44 +829,32 @@ const ENTITY_TYPE_META: Record<EntityType, EntityTypeMeta> = {
     plural: "Themen",
     folder: "themes",
     patternPrefix: "thema",
-    markers: "Frontmatter-`tags` und Inline-Hashtags `#thema`",
     emptyHint:
       "Noch keine Themen erkannt. Schreibe in Notizen/Tagebuch z. B. `#thema` oder ergänze `tags: [thema]` im Frontmatter einer Raw-Datei; optional schlägt die KI-Entitätserkennung (opt-in) fehlende Themen vor. Anschließend neu kompilieren.",
-    indexDescription:
-      "Alle Themen, die in deinen Vault-Quellen über Frontmatter-`tags` oder Inline-Hashtags vorkommen, mit Anzahl und Quellen. KI-erkannte Einträge sind als solche gekennzeichnet.",
   },
   person: {
     singular: "Person",
     plural: "Personen",
     folder: "people",
     patternPrefix: "person",
-    markers: "Frontmatter-`people` und `[[Name]]`-Verweise",
     emptyHint:
       "Noch keine Personen erkannt. Nutze z. B. `[[Name]]` in einer Notiz oder `people: [Name]` im Frontmatter; optional erkennt die KI-Entitätserkennung (opt-in) Personen auch ohne Marker. Anschließend neu kompilieren.",
-    indexDescription:
-      "Alle Personen, die in deinen Vault-Quellen über Frontmatter-`people` oder `[[Name]]`-Verweise vorkommen, mit Anzahl und Quellen. KI-erkannte Einträge sind als solche gekennzeichnet.",
   },
   place: {
     singular: "Ort",
     plural: "Orte",
     folder: "places",
     patternPrefix: "ort",
-    markers: "Frontmatter-`places`",
     emptyHint:
       "Noch keine Orte erkannt. Lege Orte manuell im Wiki-Untermenü „Entitäten“ an oder aktiviere die KI-Entitätserkennung (opt-in); optional akzeptiert der Compiler auch Frontmatter-`places`.",
-    indexDescription:
-      "Alle Orte aus expliziten Frontmatter-`places`, manuell angelegten Entitäten und KI-erkannten Erwähnungen, mit Anzahl und Quellen. KI-erkannte Einträge sind als solche gekennzeichnet.",
   },
   organization: {
     singular: "Organisation",
     plural: "Organisationen",
     folder: "organizations",
     patternPrefix: "organisation",
-    markers: "Frontmatter-`organizations`",
     emptyHint:
       "Noch keine Organisationen erkannt. Lege Organisationen manuell im Wiki-Untermenü „Entitäten“ an oder aktiviere die KI-Entitätserkennung (opt-in); optional akzeptiert der Compiler auch Frontmatter-`organizations`.",
-    indexDescription:
-      "Alle Organisationen aus explizitem Frontmatter-`organizations`, manuell angelegten Entitäten und KI-erkannten Erwähnungen, mit Anzahl und Quellen. KI-erkannte Einträge sind als solche gekennzeichnet.",
   },
 };
 
@@ -932,49 +883,10 @@ function isRecurring(entity: EntityRecord): boolean {
   return entity.count >= 3 && (entity.months.length >= 2 || entity.count >= 5);
 }
 
-function entityIntro(entity: EntityRecord, type: EntityType): string {
-  const meta = ENTITY_TYPE_META[type];
-  if (entity.ai) {
-    if (entity.explicit) {
-      return `Explizite Marker für diese ${meta.singular} (${meta.markers}) wurden deterministisch extrahiert und bleiben autoritativ. Zusätzlich enthält die Entität **KI-erkannte** Erwähnungen (Selbsteinschätzung des Modells, nicht kalibriert); die KI ergänzt nur und überschreibt keine Marker.`;
-    }
-    if (entity.origin === "manual") {
-      return `Diese ${meta.singular} wurde manuell im Wiki-Untermenü „Entitäten“ angelegt und enthält zusätzlich **KI-erkannte** Erwähnungen (Selbsteinschätzung des Modells, nicht kalibriert).`;
-    }
-    return `Diese ${meta.singular} wurde von der **KI** erkannt (opt-in). Prozentwerte sind Selbsteinschätzung des Modells, nicht kalibriert; Herkunft und Sicherheit stehen bei jeder Erwähnung. Explizite Marker bleiben autoritativ.`;
-  }
-  if (entity.origin === "manual" || entity.manual) {
-    return `Diese ${meta.singular} wurde manuell im Wiki-Untermenü „Entitäten“ angelegt. Keine KI, keine Bewertung.`;
-  }
-  if (type === "theme") {
-    return "Dieses Thema wurde deterministisch aus deinen Vault-Quellen extrahiert (Frontmatter `tags` und Inline-Hashtags `#thema`). Keine KI, keine Bewertung.";
-  }
-  if (type === "person") {
-    return "Diese Person wurde deterministisch aus deinen Vault-Quellen extrahiert (Frontmatter `people` und `[[Name]]`-Verweise). Keine KI, keine Bewertung.";
-  }
-  return `Diese ${meta.singular} wurde deterministisch aus expliziten Markern (${meta.markers}) deiner Vault-Quellen extrahiert. Keine KI, keine Bewertung.`;
-}
-
 function entityPage(entity: EntityRecord, type: EntityType, fingerprint: string): string {
   const meta = ENTITY_TYPE_META[type];
   const title = `${meta.singular}: ${entity.label}`;
-  const lines = [
-    `# ${title}`,
-    "",
-    entityIntro(entity, type),
-    "",
-    `- **Quellen:** ${entity.count}`,
-    ...(entity.ai
-      ? [`- **Aufschlüsselung:** ${entity.explicitSources.length} explizit, ${entity.aiOnlySources.length} KI`]
-      : []),
-    `- **Zeitraum:** ${entity.firstDate ?? "ohne Datum"}${entity.lastDate && entity.lastDate !== entity.firstDate ? ` bis ${entity.lastDate}` : ""}`,
-    ...(entity.months.length > 0 ? [`- **Monate:** ${entity.months.join(", ")}`] : []),
-    ...(entity.aliases.length > 0 ? [`- **Weitere Schreibweisen:** ${entity.aliases.join(", ")}`] : []),
-    ...(entity.ai ? ["- **Erkennung:** teils oder vollständig **KI-erkannt** (opt-in); Prozente sind Modell-Selbsteinschätzung, nicht kalibriert."] : []),
-    "",
-    "## Quellen",
-    "",
-  ];
+  const lines = ["## Quellen", ""];
   if (entity.sources.length > 0) {
     lines.push(...entitySourceListBlock(entity));
   } else {
@@ -995,6 +907,7 @@ function entityPage(entity: EntityRecord, type: EntityType, fingerprint: string)
       source_count: entity.count,
       first_seen: entity.firstDate ?? undefined,
       last_seen: entity.lastDate ?? undefined,
+      months: entity.months,
       origin: entity.origin,
       ...(entity.ai
         ? {
@@ -1015,11 +928,10 @@ function entityPage(entity: EntityRecord, type: EntityType, fingerprint: string)
 function entityIndexPage(type: EntityType, records: EntityRecord[], fingerprint: string): string {
   const meta = ENTITY_TYPE_META[type];
   const title = meta.plural;
-  const lines = [`# ${title}`, "", meta.indexDescription, ""];
+  const lines: string[] = [];
   if (records.length === 0) {
     lines.push(meta.emptyHint, "");
   } else {
-    lines.push(`Insgesamt ${records.length} ${meta.plural}.`, "");
     for (const record of records) {
       const months = record.months.length > 0 ? ` · ${record.months.length} Monat${record.months.length === 1 ? "" : "e"}` : "";
       const breakdown = record.ai
@@ -1037,6 +949,9 @@ function entityIndexPage(type: EntityType, records: EntityRecord[], fingerprint:
       kind: "wiki_page",
       title,
       topic: `${type}_index`,
+      entity_type: type,
+      entity_count: records.length,
+      ai_entity_count: records.filter((record) => record.ai).length,
       generated_by: GENERATED_BY,
       source_fingerprint: fingerprint,
     },
@@ -1050,15 +965,6 @@ function patternPage(pattern: PatternRecord, fingerprint: string): string {
   const typeLabel = meta.singular;
   const title = `Muster: ${typeLabel} „${entity.label}“`;
   const lines = [
-    `# ${title}`,
-    "",
-    `Dieses Muster wurde regelbasiert erkannt: ${typeLabel === "Thema" ? "Das Thema" : typeLabel === "Person" ? "Die Person" : `Die ${typeLabel}`} kommt in **${entity.count} Quellen** über **${entity.months.length} Monat${entity.months.length === 1 ? "" : "e"}** vor.`,
-    "",
-    "Schwelle: mindestens 3 Quellen und mindestens 2 verschiedene Monate – oder mindestens 5 Quellen. Die Regel selbst ist deterministisch und keine KI-Interpretation; bei aktivierter KI-Entitätserkennung zählen gespeicherte KI-Erwähnungen mit (Prozente: Selbsteinschätzung des Modells, nicht kalibriert). Das ist keine Wertung.",
-    ...(entity.ai
-      ? ["", `Enthalten: ${entity.explicitSources.length} explizit markierte und ${entity.aiOnlySources.length} ausschließlich KI-erkannte Quellen.`]
-      : []),
-    "",
     "## Quellen",
     "",
     ...entitySourceListBlock(entity),
@@ -1073,6 +979,9 @@ function patternPage(pattern: PatternRecord, fingerprint: string): string {
       pattern_type: pattern.type,
       target_slug: entity.slug,
       count: entity.count,
+      entity_count: entity.count,
+      pattern_source_count: entity.count,
+      pattern_months: entity.months.length,
       months: entity.months,
       ...(entity.ai
         ? {
@@ -1090,12 +999,7 @@ function patternPage(pattern: PatternRecord, fingerprint: string): string {
 }
 
 function patternsIndexPage(patterns: PatternRecord[], fingerprint: string): string {
-  const lines = [
-    "# Muster",
-    "",
-    "Regelbasierte Wiederkehr-Muster aus deinen Vault-Quellen. Die Schwellen-Regel ist deterministisch; bei aktivierter KI-Entitätserkennung zählen gespeicherte KI-Erwähnungen mit. Eine Beobachtung wird als Muster geführt, wenn sie in **mindestens 3 Quellen und mindestens 2 verschiedenen Monaten** vorkommt – oder in **mindestens 5 Quellen**. Prozente sind Selbsteinschätzung des Modells, nicht kalibriert.",
-    "",
-  ];
+  const lines: string[] = [];
   if (patterns.length === 0) {
     lines.push("Noch keine wiederkehrenden Muster erkannt. Mit mehr datierten Quellen erscheinen hier wiederkehrende Themen, Personen, Orte und Organisationen.", "");
   }
@@ -1123,6 +1027,7 @@ function patternsIndexPage(patterns: PatternRecord[], fingerprint: string): stri
       kind: "wiki_page",
       title: "Muster",
       topic: "pattern_index",
+      pattern_count: patterns.length,
       generated_by: GENERATED_BY,
       source_fingerprint: fingerprint,
     },
@@ -1145,12 +1050,7 @@ function buildEventPages(sources: CompilerSource[], fingerprint: string): { page
   for (const key of keys) {
     const list = groups.get(key)!;
     const title = key === "undatiert" ? "Ereignisse ohne Datum" : `Ereignisse ${key}`;
-    const lines = [
-      `# ${title}`,
-      "",
-      "Datumssortierte Quellen aus deinem Vault, deterministisch gruppiert (keine KI).",
-      "",
-    ];
+    const lines: string[] = [];
     const byDate = new Map<string, CompilerSource[]>();
     for (const source of list) {
       const dateKey = source.date ?? "ohne Datum";
@@ -1172,6 +1072,7 @@ function buildEventPages(sources: CompilerSource[], fingerprint: string): { page
           topic: "event",
           period: key,
           source_count: list.length,
+          event_group_count: byDate.size,
           generated_by: GENERATED_BY,
           source_fingerprint: fingerprint,
           sources: sourcesFrontmatter(list),
@@ -1181,12 +1082,7 @@ function buildEventPages(sources: CompilerSource[], fingerprint: string): { page
     );
   }
 
-  const indexLines = [
-    "# Ereignisse",
-    "",
-    "Alle datierten Quellen nach Monaten. Monatsspalten sind chronologisch sortiert; die Übersicht zeigt die neuesten zuerst.",
-    "",
-  ];
+  const indexLines: string[] = [];
   if (keys.length === 0) {
     indexLines.push("Noch keine Quellen vorhanden. Sobald Notizen, Tagebuch- oder Meditationsquellen im Vault liegen, erscheinen sie hier.", "");
   } else {
@@ -1207,6 +1103,8 @@ function buildEventPages(sources: CompilerSource[], fingerprint: string): { page
         title: "Ereignisse",
         topic: "event_index",
         periods: keys.length,
+        event_group_count: keys.length,
+        source_count: sources.length,
         generated_by: GENERATED_BY,
         source_fingerprint: fingerprint,
       },
@@ -1242,14 +1140,7 @@ function buildTimelinePages(
         byType[type].filter((entity) => entity.sources.some((source) => source.date?.startsWith(`${year}-`))).slice(0, 8),
       ])
     ) as Record<EntityType, EntityRecord[]>;
-    const lines = [
-      `# Zeitachse ${year}`,
-      "",
-      `Quellen dieses Jahres: ${list.length}. Die Monatsseiten mit Auszügen findest du unter [Ereignisse](../events/index.md).`,
-      "",
-      "## Monate",
-      "",
-    ];
+    const lines = ["## Monate", ""];
     for (const month of months) {
       const count = list.filter((source) => source.date?.startsWith(month)).length;
       lines.push(`- ${linkTo(`Ereignisse ${month}`, `../events/${month}.md`)} – ${count} Quelle${count === 1 ? "" : "n"}`);
@@ -1284,6 +1175,7 @@ function buildTimelinePages(
           topic: "timeline",
           year,
           source_count: list.length,
+          month_count: months.length,
           months,
           generated_by: GENERATED_BY,
           source_fingerprint: fingerprint,
@@ -1294,12 +1186,7 @@ function buildTimelinePages(
     );
   }
 
-  const indexLines = [
-    "# Zeitachsen",
-    "",
-    "Jahresübersichten mit Monaten, häufigen Themen, Personen, Orten und Organisationen sowie allen Quellen des Jahres.",
-    "",
-  ];
+  const indexLines: string[] = [];
   if (years.length === 0) {
     indexLines.push("Noch keine datierten Quellen vorhanden.", "");
   } else {
@@ -1322,6 +1209,9 @@ function buildTimelinePages(
         title: "Zeitachsen",
         topic: "timeline_index",
         years,
+        year_count: years.length,
+        source_count: sources.length,
+        undated_count: undated,
         generated_by: GENERATED_BY,
         source_fingerprint: fingerprint,
       },
@@ -1351,15 +1241,9 @@ function buildPurposePage(
   const placeList = byType.place;
   const organizationList = byType.organization;
   const lines = [
-    "# Zweck",
+    "## Worum es geht",
     "",
     "Diese Wissensbibliothek wird **deterministisch** aus deinen eigenen Vault-Quellen kompiliert – ohne KI-Aufrufe und ohne externe Aufrufe zur Kompilierzeit. Sie fasst Notizen, Tagebucheinträge, Meditationsnotizen, Transkripte und Dokumente zu Themen, Personen, Orten, Organisationen, Ereignissen, Zeitachsen und wiederkehrenden Mustern zusammen. Rohdaten unter `raw/` werden dabei nie verändert.",
-    ...(aiEnabled
-      ? [
-          "",
-          "Die optionale **KI-Entitätserkennung** ist aktiviert. Sie liefert gespeicherte, als KI-erkannt gekennzeichnete Erwähnungen aus der Vault-Registry; der Compiler selbst ruft keine KI auf. Prozente sind Selbsteinschätzung des Modells und nicht kalibriert. Explizite Marker bleiben autoritativ.",
-        ]
-      : []),
     "",
     "## Was deine Quellen zeigen",
     "",
@@ -1370,22 +1254,41 @@ function buildPurposePage(
     `- **Orte:** ${placeList.length}${placeList.length > 0 ? ` – u. a. ${placeList.slice(0, 6).map((place) => place.label).join(", ")}` : ""}`,
     `- **Organisationen:** ${organizationList.length}${organizationList.length > 0 ? ` – u. a. ${organizationList.slice(0, 6).map((org) => org.label).join(", ")}` : ""}`,
     `- **Wiederkehrende Muster:** ${patterns.length}`,
+    `- **Quellenstand:** \`${fingerprint.slice(0, 16)}\``,
+    "",
+    "## Aufbau der Wissensbibliothek",
+    "",
+    "- **Einstieg:** Die [Wissensbibliothek](index.md) bündelt die Einstiege, Zähler und den Zeitraum.",
+    "- **Themen, Personen, Orte, Organisationen:** Jede Entität hat eine Seite mit allen Quellen; die Übersichtsseiten listen jede Entität mit Quellenanzahl, Aufschlüsselung (explizit/KI) und Monaten.",
+    "- **Muster:** Wiederkehrende Themen, Personen, Orte und Organisationen werden als Muster geführt. Eine Beobachtung wird als Muster geführt, wenn sie in **mindestens 3 Quellen und mindestens 2 verschiedenen Monaten** vorkommt – oder in **mindestens 5 Quellen**. Die Regel ist deterministisch und keine KI-Interpretation; bei aktivierter KI-Entitätserkennung zählen gespeicherte KI-Erwähnungen mit. Ein Muster ist eine Beobachtung, keine Wertung.",
+    "- **Ereignisse:** Alle Quellen werden nach Monat gruppiert und nach Datum sortiert; undatierte Quellen stehen unter „Ereignisse ohne Datum“. Die Gruppierung ist deterministisch und keine KI.",
+    "- **Zeitachsen:** Jahresübersichten mit Monaten, häufigen Themen, Personen, Orten und Organisationen sowie allen Quellen des Jahres.",
+    "- **Änderungsprotokoll:** Jeder Wiki-Lauf mit tatsächlichen Änderungen wird protokolliert; Läufe ohne Änderungen werden nicht festgehalten.",
+    "- **Offene Prüfkarten:** Seitenkonflikte und unsichere Schreibweisen-Merges aus expliziten Markern; offene KI-Fragen stehen im Wiki-Untermenü „Entitäten“.",
     "",
     "## Arbeitsweise",
     "",
     "- Themen entstehen aus Frontmatter-`tags` und Inline-Hashtags (`#thema`), Personen aus Frontmatter-`people` und `[[Name]]`-Verweisen; Orte/Organisationen optional aus Frontmatter-`places`/`organizations`.",
+    "- Explizite Marker werden deterministisch extrahiert und bleiben autoritativ. Manuell im Wiki-Untermenü „Entitäten“ angelegte Entitäten werden dargestellt, auch ohne Marker.",
+    "- Schreibweisen, die auf dieselbe Seiten-ID (Slug) fallen, werden deterministisch unter dem häufigsten Label zusammengeführt; unsichere Merges erscheinen als Prüfkarten.",
     ...(aiEnabled
       ? [
-          "- Zusätzlich ergänzt die KI-Entitätserkennung Personen, Themen, Orte und Organisationen aus dem Freitext. KI-erkannte Erwähnungen sind mit „KI-erkannt“, Prozentwert, Quelllink und Anbieter/Modell gekennzeichnet; offene KI-Fragen stehen im Wiki-Untermenü „Entitäten“, nicht in den Prüfkarten.",
+          "- Die optionale **KI-Entitätserkennung** ist aktiviert. Sie ergänzt Personen, Themen, Orte und Organisationen aus dem Freitext und liefert gespeicherte, als KI-erkannt gekennzeichnete Erwähnungen aus der Vault-Registry; der Compiler selbst ruft keine KI auf. Die KI ergänzt nur und überschreibt keine expliziten Marker.",
+          "- KI-erkannte Erwähnungen sind mit „KI-erkannt“, Prozentwert, Quelllink und Anbieter/Modell gekennzeichnet; Prozente sind Selbsteinschätzung des Modells und nicht kalibriert. Offene KI-Fragen stehen im Wiki-Untermenü „Entitäten“, nicht in den Prüfkarten.",
           "- KI-Ergebnisse sind gespeicherte Registry-Daten; der Compiler bleibt deterministisch und führt keine Modellaufrufe aus. Ein Modellwechsel löst keine automatische Neu-Analyse aus.",
         ]
       : [
-          "- Die KI-Entitätserkennung ist ausgeschaltet; nur explizite Marker und manuell angelegte Entitäten werden dargestellt.",
+          "- Die KI-Entitätserkennung ist ausgeschaltet; nur explizite Marker und manuell angelegte Entitäten werden dargestellt. KI-entstandene Entitäten werden ausgeblendet, bleiben aber im Vault gespeichert.",
         ]),
-    "- Ereignisse werden nach Monat gruppiert, Zeitachsen nach Jahr. Wiederkehrende Themen, Personen, Orte und Organisationen werden als Muster geführt (Schwelle: mindestens 3 Quellen und 2 Monate oder mindestens 5 Quellen).",
-    "- Konflikte und unsichere Schreibweisen-Merges aus expliziten Markern stehen in [den offenen Prüfkarten](../reviews/pending-cards.md) statt still überschrieben zu werden.",
-    "- Reflexions-Chats werden nicht in die Wissensbibliothek eingerechnet; sie bleiben eigene Raw-Quellen.",
-    "- Die Wiki-Seiten sind abgeleitet und werden bei jeder Kompilierung neu erzeugt. Eigene Inhalte gehören in Raw-Quellen, nicht in generierte Wiki-Seiten.",
+    "- Reflexions-Chats sind eigene Raw-Quellen und werden nicht in die Wissensbibliothek, Themen, Personen oder Muster eingerechnet.",
+    "- Das Wiki ist eine lesende Übersicht: Es verändert keine Raw-Quellen und trifft keine Bewertung über Personen, Themen oder Organisationen.",
+    "",
+    "## Hinweise und Grenzen",
+    "",
+    "- Seiten unter `wiki/` sind abgeleitete Artefakte und werden bei jeder Kompilierung neu erzeugt. Eigene Inhalte gehören in Raw-Quellen, nicht in generierte Wiki-Seiten.",
+    "- Manuell geänderte Wiki-Seiten werden **nicht überschrieben**; sie bleiben unangetastet und erscheinen als Konflikt in [den offenen Prüfkarten](../reviews/pending-cards.md). Löse den Konflikt bewusst auf: eigene Änderung in eine Raw-Quelle überführen oder die Seite entfernen bzw. auf den letzten Compiler-Stand zurücksetzen und erneut kompilieren.",
+    "- Seitenkonflikte und unsichere Schreibweisen-Merges werden nicht still überschrieben. Offene KI-Fragen (z. B. „Ist Conny dieselbe Person wie Cornelia?“) stehen im Wiki-Untermenü **Entitäten**, nicht in den Prüfkarten.",
+    "- Prozente und Konfidenzen der KI-Entitätserkennung sind Selbsteinschätzung des Modells und nicht kalibriert; sie sind keine Garantie für Korrektheit.",
     "",
     "[← Wiki-Übersicht](index.md)",
   ];
@@ -1396,6 +1299,8 @@ function buildPurposePage(
       generated_by: GENERATED_BY,
       source_fingerprint: fingerprint,
       source_count: sources.length,
+      first_seen: dated[0] ?? undefined,
+      last_seen: dated[dated.length - 1] ?? undefined,
     },
     lines.join("\n")
   );
@@ -1407,7 +1312,6 @@ function buildIndexPage(
   patterns: PatternRecord[],
   eventKeys: string[],
   years: string[],
-  aiEnabled: boolean,
   fingerprint: string
 ): string {
   const themes = byType.theme;
@@ -1417,10 +1321,6 @@ function buildIndexPage(
   const dated = sources.map((source) => source.date).filter((date): date is string => Boolean(date)).sort();
   const range = dated.length > 0 ? `${dated[0]} bis ${dated[dated.length - 1]}` : "noch kein datierter Zeitraum";
   const lines = [
-    "# Wissensbibliothek",
-    "",
-    `Deterministisch aus deinen Vault-Quellen kompiliert (keine KI-Aufrufe beim Kompilieren${aiEnabled ? "; optionale KI-Entitätserkennung aktiv, gespeicherte KI-Daten sind gekennzeichnet" : "; KI-Entitätserkennung aus"}; Stand \`${fingerprint.slice(0, 16)}\`). **${sources.length} Quellen**, Zeitraum ${range}.`,
-    "",
     "## Einstieg",
     "",
     "- [Zweck](purpose.md)",
@@ -1468,26 +1368,17 @@ function buildIndexPage(
     lines.push("");
   }
   lines.push("## Zeitraum", "");
-  if (eventKeys.length === 0) {
-    lines.push("Noch keine Quellen. Sobald Raw-Quellen im Vault liegen (Notizen, Tagebuch, Meditation, Transkripte, Dokumente), kann das Wiki kompiliert werden.", "");
+  if (sources.length === 0) {
+    lines.push("Noch keine Quellen.", "");
   } else {
     lines.push(
-      `- ${eventKeys.length} Ereignisgruppe${eventKeys.length === 1 ? "" : "n"} (${eventKeys.includes("undatiert") ? "inkl. undatierter Quellen" : "alle datiert"})`,
-      `- ${years.length} Jahresübersicht${years.length === 1 ? "" : "en"}`,
+      `- **Quellen:** ${sources.length}`,
+      `- **Zeitraum:** ${range}`,
+      `- **Ereignisgruppen:** ${eventKeys.length} (${eventKeys.includes("undatiert") ? "inkl. undatierter Quellen" : "alle datiert"})`,
+      `- **Jahresübersichten:** ${years.length}`,
       ""
     );
   }
-  lines.push(
-    "## Hinweise",
-    "",
-    "- Seiten unter `wiki/` sind abgeleitete Artefakte; eigene Inhalte gehören in Raw-Quellen.",
-    "- Manuell geänderte Wiki-Seiten werden nicht überschrieben; sie erscheinen als Konflikt in den Prüfkarten.",
-    aiEnabled
-      ? "- KI-erkannte Entitäten/Erwähnungen sind mit „KI-erkannt“, Prozentwert und Herkunft gekennzeichnet; offene KI-Fragen stehen im Wiki-Untermenü „Entitäten“."
-      : "- Die KI-Entitätserkennung ist ausgeschaltet; KI-entstandene Entitäten werden ausgeblendet, bleiben aber im Vault gespeichert.",
-    "- Reflexions-Chats sind eigene Raw-Quellen und werden nicht in Themen/Muster eingerechnet.",
-    ""
-  );
   return serializeVaultMarkdown(
     {
       kind: "wiki_index",
@@ -1495,6 +1386,8 @@ function buildIndexPage(
       generated_by: GENERATED_BY,
       source_fingerprint: fingerprint,
       source_count: sources.length,
+      first_seen: dated[0] ?? undefined,
+      last_seen: dated[dated.length - 1] ?? undefined,
       theme_count: themes.length,
       people_count: people.length,
       place_count: places.length,
@@ -1564,7 +1457,6 @@ function buildWikiModel(
       patterns,
       events.keys,
       timeline.years,
-      aiEnabled,
       fingerprint
     )
   );
@@ -1633,10 +1525,7 @@ function renderPendingCards(conflicts: WikiConflictCard[], merges: WikiMergeCard
       a.slug.localeCompare(b.slug)
   );
   const lines = [
-    "# Offene Prüfkarten",
-    "",
-    "Automatisch erzeugt beim Wiki-Lauf. Manuell geänderte oder kollidierende Wiki-Seiten werden **nicht still überschrieben**; sie bleiben unangetastet, bis du den Konflikt bewusst auflöst.",
-    "Diese Liste enthält Seitenkonflikte und unsichere Schreibweisen-Merges aus expliziten Markern. Offene KI-Fragen (z. B. „Ist Conny dieselbe Person wie Cornelia?“) stehen im Wiki-Untermenü **Entitäten**, nicht in den Prüfkarten.",
+    "Seitenkonflikte und unsichere Schreibweisen-Merges aus expliziten Markern. Offene KI-Fragen stehen im Wiki-Untermenü **Entitäten**.",
     "",
     `Quellenstand \`${fingerprint.slice(0, 16)}\` · Konflikte: ${sortedConflicts.length} · Unsichere Merges: ${sortedMerges.length}`,
     "",
@@ -1682,6 +1571,7 @@ function renderPendingCards(conflicts: WikiConflictCard[], merges: WikiMergeCard
       source_fingerprint: fingerprint,
       conflict_count: sortedConflicts.length,
       merge_count: sortedMerges.length,
+      card_count: sortedConflicts.length + sortedMerges.length,
     },
     lines.join("\n")
   );
@@ -1693,6 +1583,11 @@ const LOG_HEADER = [
   'title: "Änderungsprotokoll"',
   `generated_by: ${GENERATED_BY}`,
   "---",
+].join("\n");
+
+/** Früherer Kopf (H1 + Erklärtext) – wird beim nächsten Änderungslauf ersetzt. */
+const LEGACY_LOG_HEADER = [
+  LOG_HEADER,
   "",
   "# Änderungsprotokoll",
   "",
@@ -1703,7 +1598,12 @@ function buildLog(existing: string | null, entry: string): string {
   const scaffold = getVaultScaffoldContent(WIKI_LOG_PATH);
   const isFresh = !existing || existing === scaffold || existing.includes("Noch keine Einträge.");
   if (isFresh) return `${LOG_HEADER}\n\n${entry}\n`;
-  return `${existing.replace(/\s+$/, "")}\n\n${entry}\n`;
+  // Bestehende Protokolle aus älteren Versionen verlieren H1 und Introtext,
+  // ihre Einträge bleiben erhalten (append-only).
+  const normalized = existing.startsWith(LEGACY_LOG_HEADER)
+    ? `${LOG_HEADER}${existing.slice(LEGACY_LOG_HEADER.length)}`
+    : existing;
+  return `${normalized.replace(/\s+$/, "")}\n\n${entry}\n`;
 }
 
 function timestampLabel(date: Date): string {
@@ -1728,9 +1628,8 @@ async function compileUnlocked(userId: string, options: { now?: Date }): Promise
   const sources = loadCompilerSources(userId);
   const fingerprint = sourceFingerprint(sources);
   const registry = readEntityRegistry(userId);
-  const entitySettings = getEntityAiSettings(userId);
   const entityAiEnabled = isEntityAiEffectivelyEnabled(userId);
-  const aiEligiblePaths = getAiEligibleSourcePaths(userId, entitySettings.includeLocalOnly);
+  const aiEligiblePaths = getAiEligibleSourcePaths(userId);
   const entityFingerprint = effectiveEntityFingerprint(registry, entityAiEnabled, aiEligiblePaths);
   const previous = readState(userId);
   const model = buildWikiModel(sources, fingerprint, registry, entityAiEnabled, aiEligiblePaths);
@@ -1892,9 +1791,8 @@ export function getWikiStatus(userId: string): WikiStatus {
   const sources = loadCompilerSources(userId);
   const currentFingerprint = sourceFingerprint(sources);
   const registry = readEntityRegistry(userId);
-  const entitySettings = getEntityAiSettings(userId);
   const entityAiEnabled = isEntityAiEffectivelyEnabled(userId);
-  const aiEligiblePaths = getAiEligibleSourcePaths(userId, entitySettings.includeLocalOnly);
+  const aiEligiblePaths = getAiEligibleSourcePaths(userId);
   const currentEntityFingerprint = effectiveEntityFingerprint(registry, entityAiEnabled, aiEligiblePaths);
   const state = readState(userId);
   if (!state) {
@@ -1929,9 +1827,8 @@ export function getWikiStatus(userId: string): WikiStatus {
 export function listEffectiveEntityViews(userId: string): EffectiveEntityView[] {
   const sources = loadCompilerSources(userId);
   const registry = readEntityRegistry(userId);
-  const settings = getEntityAiSettings(userId);
   const enabled = isEntityAiEffectivelyEnabled(userId);
-  const aiEligiblePaths = getAiEligibleSourcePaths(userId, settings.includeLocalOnly);
+  const aiEligiblePaths = getAiEligibleSourcePaths(userId);
   const { byType } = collectEffectiveEntities(sources, registry, enabled, aiEligiblePaths);
   const result: EffectiveEntityView[] = [];
   for (const type of ENTITY_TYPES) {

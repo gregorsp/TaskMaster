@@ -25,7 +25,6 @@ import { VaultError } from "./vault.types.js";
  */
 
 export type AudioBackend = "saia" | "local" | "parakeet";
-export type AudioPrivacy = "cloud" | "local_only";
 
 export type RecordingRow = typeof recordings.$inferSelect;
 

@@ -27,6 +27,7 @@ import { vaultRoutes } from "./modules/vault/vault.routes.js";
 import { entityRoutes } from "./modules/entities/entity.routes.js";
 import { knowledgeRoutes } from "./modules/knowledge/knowledge.routes.js";
 import { migrationRoutes } from "./modules/migration/migration.routes.js";
+import { activityRoutes } from "./modules/activity/activity.routes.js";
 import { SCHEMA_VERSION } from "./db/version.js";
 import path from "node:path";
 import { existsSync, createReadStream } from "node:fs";
@@ -137,6 +138,7 @@ export async function buildApp(opts?: { migrationMode?: boolean; onMigrationDone
     await app.register(vaultRoutes, { prefix: "/api/vault" });
     await app.register(entityRoutes, { prefix: "/api/vault/entities" });
     await app.register(knowledgeRoutes, { prefix: "/api/knowledge" });
+    await app.register(activityRoutes, { prefix: "/api/activity" });
   }
 
   const publicDir = path.join(process.cwd(), "public");

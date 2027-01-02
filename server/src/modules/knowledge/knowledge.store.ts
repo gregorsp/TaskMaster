@@ -6,7 +6,6 @@ import { getDb } from "../../db/client.js";
 import { userKnowledgeSettings } from "../../db/schema.js";
 import { getDefaultAiProvider, getAiKeyFlags } from "../ai/keyStore.js";
 import type { AiProvider } from "../ai/types.js";
-import { getEntityAiSettings, saveEntityAiSettings } from "../entities/entity.settings.js";
 import { isEntityType, type EntityType } from "../entities/entity.types.js";
 import { commitVaultChanges } from "../vault/vault.git.js";
 import { resolveUserVaultPath } from "../vault/vault.paths.js";
@@ -247,7 +246,6 @@ export function normalizeDistillate(raw: unknown): KnowledgeDistillate | null {
       ? value.topics.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
       : [],
     units,
-    localOnly: Boolean(value.localOnly),
   };
 }
 
@@ -335,7 +333,6 @@ function normalizeWikiPage(raw: unknown): StoredKnowledgeWikiPage | null {
       sources: numberOrZero(coverageRaw.sources),
       units: numberOrZero(coverageRaw.units),
       sourcesUsed: numberOrZero(coverageRaw.sourcesUsed),
-      localOnlyExcluded: numberOrZero(coverageRaw.localOnlyExcluded),
     },
     summary: normalizeBlocks(value.summary),
     prose: normalizeProse(value.prose),
@@ -482,7 +479,6 @@ function readSettingFlags(userId: string): { autoEvaluateMitschnitte: boolean; a
 
 export function getKnowledgeSettings(userId: string): KnowledgeSettingsView {
   const flags = readSettingFlags(userId);
-  const entitySettings = getEntityAiSettings(userId);
   let aiProvider: AiProvider | null = null;
   let hasAiKey = false;
   try {
@@ -495,7 +491,6 @@ export function getKnowledgeSettings(userId: string): KnowledgeSettingsView {
   return {
     autoEvaluateMitschnitte: flags.autoEvaluateMitschnitte,
     autoMaintainWiki: flags.autoMaintainWiki,
-    includeLocalOnly: entitySettings.includeLocalOnly,
     aiProvider,
     hasAiKey,
   };
@@ -503,7 +498,7 @@ export function getKnowledgeSettings(userId: string): KnowledgeSettingsView {
 
 export function updateKnowledgeSettings(
   userId: string,
-  patch: { autoEvaluateMitschnitte?: boolean; autoMaintainWiki?: boolean; includeLocalOnly?: boolean }
+  patch: { autoEvaluateMitschnitte?: boolean; autoMaintainWiki?: boolean }
 ): KnowledgeSettingsView {
   const db = getDb();
   if (patch.autoEvaluateMitschnitte !== undefined || patch.autoMaintainWiki !== undefined) {
@@ -545,10 +540,6 @@ export function updateKnowledgeSettings(
         })
         .run();
     }
-  }
-  if (patch.includeLocalOnly !== undefined) {
-    const current = getEntityAiSettings(userId);
-    saveEntityAiSettings(userId, { ...current, includeLocalOnly: patch.includeLocalOnly });
   }
   return getKnowledgeSettings(userId);
 }

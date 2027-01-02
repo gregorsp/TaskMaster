@@ -25,7 +25,7 @@ import {
   getKnowledgeSourceByKey,
   parseKnowledgeSourceKey,
 } from "./knowledge.sources.js";
-import { getKnowledgeSettings, readDistillates } from "./knowledge.store.js";
+import { readDistillates } from "./knowledge.store.js";
 import {
   KNOWLEDGE_SOURCE_TYPES,
   TASK_SUGGESTION_ACTIONS,
@@ -551,7 +551,7 @@ function loadFailedTaskSuggestions(userId: string): TaskSuggestionFailure[] {
     let meta = suggestionMeta.get(job.targetKey);
     if (!meta) {
       try {
-        const source = getKnowledgeSourceByKey(userId, job.targetKey, { includeLocalOnly: true });
+        const source = getKnowledgeSourceByKey(userId, job.targetKey);
         if (source) meta = { title: source.title, date: source.date };
       } catch {
         // Quelle nicht mehr lesbar → Fallback auf den Schlüssel.
@@ -1127,13 +1127,9 @@ export async function runTaskSuggestionsJob(userId: string, sourceKey: string): 
     return;
   }
 
-  const settings = getKnowledgeSettings(userId);
   let source = null;
   try {
-    source =
-      collectKnowledgeSources(userId, settings.includeLocalOnly).sources.find(
-        (candidate) => candidate.key === sourceKey
-      ) ?? null;
+    source = collectKnowledgeSources(userId).find((candidate) => candidate.key === sourceKey) ?? null;
   } catch {
     source = null;
   }

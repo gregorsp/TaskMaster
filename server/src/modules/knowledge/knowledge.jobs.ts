@@ -4,7 +4,6 @@ import { getDb } from "../../db/client.js";
 import { knowledgeJobs, notes, userKnowledgeSettings } from "../../db/schema.js";
 import { completeForUser } from "../ai/service.js";
 import { AiFailure } from "../ai/types.js";
-import { getEntityAiSettings } from "../entities/entity.settings.js";
 import { normalizeEntityLabel } from "../entities/entity.types.js";
 import { VaultError } from "../vault/vault.types.js";
 import { compileVaultWiki, listEffectiveEntityViews } from "../wiki/wiki.compiler.js";
@@ -429,16 +428,9 @@ async function runDistillateJob(
   userId: string,
   sourceKey: string
 ): Promise<{ kind: KnowledgeJobKind; targetKey: string } | null> {
-  const includeLocalOnly = getEntityAiSettings(userId).includeLocalOnly;
-  const collection = collectKnowledgeSources(userId, includeLocalOnly);
-  const source = collection.sources.find((candidate) => candidate.key === sourceKey);
+  const collection = collectKnowledgeSources(userId);
+  const source = collection.find((candidate) => candidate.key === sourceKey);
   if (!source) {
-    if (collection.all.some((candidate) => candidate.key === sourceKey)) {
-      throw new KnowledgeJobError(
-        "Die Quelle ist lokal-only und „Lokal-only Quellen einbeziehen“ ist ausgeschaltet.",
-        "LOCAL_ONLY_EXCLUDED"
-      );
-    }
     throw new KnowledgeJobError("Die Quelle existiert nicht mehr.", "SOURCE_NOT_FOUND");
   }
   const chunks = buildKnowledgeChunks(source);
@@ -476,8 +468,8 @@ async function runDistillateJob(
   const merged = mergeDistillationResults(parsedChunks);
   // Wurde die Quelle während der KI-Aufrufe gelöscht? Dann nichts speichern,
   // damit keine Geister-Destillate zurückbleiben.
-  const currentCollection = collectKnowledgeSources(userId, includeLocalOnly);
-  if (!currentCollection.all.some((candidate) => candidate.key === sourceKey)) {
+  const currentCollection = collectKnowledgeSources(userId);
+  if (!currentCollection.some((candidate) => candidate.key === sourceKey)) {
     throw new KnowledgeJobError("Die Quelle wurde während der Verarbeitung entfernt.", "SOURCE_NOT_FOUND");
   }
   const distillate: KnowledgeDistillate = {
@@ -498,7 +490,6 @@ async function runDistillateJob(
     occasion: merged.occasion,
     topics: merged.topics,
     units: merged.units,
-    localOnly: source.localOnly,
   };
   await mutateDistillates(userId, (items) => {
     items[source.key] = distillate;
@@ -513,7 +504,7 @@ async function runDistillateJob(
   }
   // Quellinhalt während des Laufs geändert? Dann direkt Folgejob einreihen.
   try {
-    const current = currentCollection.sources.find((candidate) => candidate.key === sourceKey);
+    const current = currentCollection.find((candidate) => candidate.key === sourceKey);
     if (current && current.canonicalHash !== source.canonicalHash) {
       return { kind: "distillate", targetKey: sourceKey };
     }
@@ -555,9 +546,8 @@ async function runWikiJob(userId: string, pagePath: string): Promise<void> {
   if (!target) {
     throw new KnowledgeJobError("Die Entitätsseite existiert nicht mehr (Entität entfernt oder umbenannt).", "ENTITY_NOT_FOUND");
   }
-  const includeLocalOnly = getEntityAiSettings(userId).includeLocalOnly;
-  const collection = collectKnowledgeSources(userId, includeLocalOnly);
-  const eligibleByKey = new Map(collection.sources.map((source) => [source.key, source]));
+  const collection = collectKnowledgeSources(userId);
+  const eligibleByKey = new Map(collection.map((source) => [source.key, source]));
   const distillates = readDistillates(userId);
   const eligibleDistillates = Object.values(distillates).filter((distillate) => eligibleByKey.has(distillate.sourceKey));
   const totalUnits = eligibleDistillates.reduce((sum, distillate) => sum + distillate.units.length, 0);
@@ -606,8 +596,8 @@ async function runWikiJob(userId: string, pagePath: string): Promise<void> {
   const withCorrections = applyAcceptedCorrections(merged, acceptedCorrections);
   // Zwischenzeitlich gelöschte Quellen/Entitäten dürfen nicht in einer neu
   // gespeicherten Seite als Geister-Belege stehen bleiben.
-  const finalCollection = collectKnowledgeSources(userId, includeLocalOnly);
-  const finalEligibleKeys = new Set(finalCollection.sources.map((source) => source.key));
+  const finalCollection = collectKnowledgeSources(userId);
+  const finalEligibleKeys = new Set(finalCollection.map((source) => source.key));
   const citedSourceKeys = new Set(
     [
       ...withCorrections.summary,
@@ -622,19 +612,18 @@ async function runWikiJob(userId: string, pagePath: string): Promise<void> {
       "SOURCE_REMOVED"
     );
   }
-  if (!finalCollection.sources.length && citedSourceKeys.size > 0) {
+  if (!finalCollection.length && citedSourceKeys.size > 0) {
     throw new KnowledgeJobError("Die Quellen sind nicht mehr verfügbar.", "SOURCE_REMOVED");
   }
   if (!listEntityPageTargets(userId).some((candidate) => candidate.pagePath === pagePath)) {
     throw new KnowledgeJobError("Die Entitätsseite existiert nicht mehr.", "ENTITY_NOT_FOUND");
   }
-  const currentSourceHashes = new Map(collection.sources.map((source) => [source.key, source.canonicalHash]));
+  const currentSourceHashes = new Map(collection.map((source) => [source.key, source.canonicalHash]));
   const inputFingerprint = computeWikiInputFingerprint(target.entity, relevant, currentSourceHashes);
   const coverage = computeWikiCoverage({
-    totalEligibleSources: collection.sources.length,
+    totalEligibleSources: collection.length,
     totalUnits,
     relevantUnits: relevant,
-    localOnlyExcluded: collection.excludedLocalOnly,
   });
   const page: StoredKnowledgeWikiPage = {
     pagePath,
@@ -804,10 +793,9 @@ export async function maybeAutoProcessSource(
     const settings = getKnowledgeSettings(userId);
     if (!settings.autoEvaluateMitschnitte) return { queued: false };
     if (!settings.aiProvider || !settings.hasAiKey) return { queued: false };
-    const includeLocalOnly = getEntityAiSettings(userId).includeLocalOnly;
-    const collection = collectKnowledgeSources(userId, includeLocalOnly);
-    const source = collection.sources.find((candidate) => candidate.key === sourceKey);
-    // Kein auswertbarer Inhalt, kein Transkript oder lokal-only und nicht freigegeben.
+    const collection = collectKnowledgeSources(userId);
+    const source = collection.find((candidate) => candidate.key === sourceKey);
+    // Kein auswertbarer Inhalt oder kein Transkript.
     if (!source) return { queued: false };
     const distillate = readDistillates(userId)[source.key];
     if (distillate && distillate.inputSha256 === source.canonicalHash) {
@@ -881,10 +869,10 @@ export async function runAutoProcessSweep(options: { userId?: string } = {}): Pr
       // läuft automatisch wieder an, sobald Schlüssel/Anbieter da sind.
       if (!settings.aiProvider || !settings.hasAiKey) continue;
       result.users += 1;
-      const collection = collectKnowledgeSources(userId, settings.includeLocalOnly);
+      const collection = collectKnowledgeSources(userId);
       const distillates = readDistillates(userId);
       if (settings.autoEvaluateMitschnitte) {
-        for (const source of collection.sources) {
+        for (const source of collection) {
           const distillate = distillates[source.key];
           const actionItems = distillate?.units.filter((unit) => unit.type === "action_item") ?? [];
           if (!distillate || distillate.inputSha256 !== source.canonicalHash) {

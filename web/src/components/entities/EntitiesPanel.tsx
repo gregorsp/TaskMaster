@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link as RouterLink } from "react-router-dom";
+import { Link as RouterLink, useSearchParams } from "react-router-dom";
 import {
   Alert,
   Box,
@@ -8,6 +8,7 @@ import {
   CircularProgress,
   LinearProgress,
   Paper,
+  Skeleton,
   Stack,
   Typography,
   type AlertColor,
@@ -51,8 +52,10 @@ import {
   type SplitEntityInput,
 } from "../../api/entitiesApi";
 import { AI_PROVIDER_LABELS } from "../../api/aiModelsApi";
+import { useActivity } from "../../context/ActivityContext";
 import { useNotify } from "../../context/NotifyContext";
 import { formatDateTime } from "../../utils/format";
+import { BusyArea } from "../common/BusyArea";
 import { EntityCard } from "./EntityCard";
 import { QuestionCard } from "./QuestionCard";
 import {
@@ -65,6 +68,7 @@ import {
 } from "./EntityDialogs";
 import {
   buildExplicitLabelSet,
+  normalizeEntityLabel,
   sortEntitiesByConfidence,
   sortQuestionsByConfidence,
 } from "./entitiesShared";
@@ -153,6 +157,30 @@ function EmptyState({ title, description }: EmptyStateProps) {
   );
 }
 
+/** Lokaler Lade-Platzhalter der Entitätenliste (kein leeres Vollbild-Spinner). */
+function EntityListSkeleton() {
+  return (
+    <Stack spacing={1.5} aria-hidden="true">
+      {[0, 1, 2].map((index) => (
+        <Paper key={index} variant="outlined" sx={{ p: { xs: 1.75, sm: 2 }, borderRadius: 2 }}>
+          <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+            <Skeleton variant="text" width={180} height={30} />
+            <Skeleton variant="rounded" width={74} height={24} />
+            <Skeleton variant="rounded" width={92} height={24} />
+          </Stack>
+          <Skeleton variant="text" width="70%" sx={{ mt: 0.75 }} />
+          <Skeleton variant="text" width="45%" />
+          <Stack direction="row" spacing={1} sx={{ mt: 1 }}>
+            <Skeleton variant="rounded" width={92} height={32} />
+            <Skeleton variant="rounded" width={112} height={32} />
+            <Skeleton variant="rounded" width={84} height={32} />
+          </Stack>
+        </Paper>
+      ))}
+    </Stack>
+  );
+}
+
 interface SummaryTileProps {
   label: string;
   value: string;
@@ -189,6 +217,11 @@ function SummaryTile({ label, value, hint }: SummaryTileProps) {
  */
 export function EntitiesPanel() {
   const notify = useNotify();
+  const { activities, isAreaBusy, lastCompletedAt } = useActivity();
+  const [searchParams, setSearchParams] = useSearchParams();
+
+  const activityBusy = isAreaBusy("entities");
+  const entitiesActivity = activities.find((activity) => activity.area === "entities") ?? null;
 
   const [snapshot, setSnapshot] = useState<EntitySnapshot | null>(null);
   const [loading, setLoading] = useState(true);
@@ -209,6 +242,37 @@ export function EntitiesPanel() {
   const pollInFlightRef = useRef(false);
   const initialLoadStartedRef = useRef(false);
   const busyRef = useRef<string | null>(null);
+  const activityBusyRef = useRef(activityBusy);
+  activityBusyRef.current = activityBusy;
+  const wasActivityBusyRef = useRef(false);
+  const previousCompletedAtRef = useRef<string | null>(lastCompletedAt);
+  const controlsDisabledRef = useRef(false);
+
+  /* ------------------------------ Busy-Zustand ----------------------------- */
+
+  const initialLoading = loading && snapshot === null;
+  const localAnalysisRunning = Boolean(snapshot && snapshot.analysis.state === "running");
+  // Lokale Aktion/Laden ODER eine (auch fremde) Aktivität im Bereich „entities“
+  // (z. B. laufende Entitätsanalyse auf einem anderen Gerät). Der eigene
+  // Snapshot kennt den laufenden Analysezustand bereits vor dem nächsten
+  // Activity-Poll; das ist derselbe abgeleitete Zustand wie `isAreaBusy`.
+  const areaBusy = Boolean(
+    initialLoading || refreshing || busy !== null || activityBusy || localAnalysisRunning
+  );
+  /** Alle mutierenden Entitäts-/Fragen-Bedienelemente sperren, solange der Bereich belegt ist. */
+  const controlsDisabled = areaBusy;
+  controlsDisabledRef.current = controlsDisabled;
+  const busyLabel =
+    entitiesActivity?.label ??
+    (initialLoading || refreshing
+      ? "Entitäten werden geladen…"
+      : busy !== null
+        ? "Wird verarbeitet…"
+        : activityBusy
+          ? "Entitätsanalyse läuft…"
+          : localAnalysisRunning && snapshot
+            ? `Entitätsanalyse läuft (${snapshot.analysis.processed}/${snapshot.analysis.total})`
+            : undefined);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -217,8 +281,9 @@ export function EntitiesPanel() {
     };
   }, []);
 
-  const loadSnapshot = useCallback(async (kind: "initial" | "manual" | "poll") => {
+  const loadSnapshot = useCallback(async (kind: "initial" | "manual" | "poll" | "activity") => {
     if (kind === "poll" && (pollInFlightRef.current || busyRef.current !== null)) return;
+    if (kind === "activity" && busyRef.current !== null) return;
     if (kind === "initial" && initialLoadStartedRef.current) return;
     if (kind === "initial") initialLoadStartedRef.current = true;
     if (kind === "poll") pollInFlightRef.current = true;
@@ -236,7 +301,7 @@ export function EntitiesPanel() {
     } catch (err) {
       if (!mountedRef.current || seq <= appliedSeqRef.current) return;
       const message = getEntityApiErrorMessage(err, LOAD_ERROR_FALLBACK);
-      if (kind === "poll") setPollError(message);
+      if (kind === "poll" || kind === "activity") setPollError(message);
       else setLoadError(message);
     } finally {
       if (kind === "poll") pollInFlightRef.current = false;
@@ -275,6 +340,73 @@ export function EntitiesPanel() {
     return () => window.clearInterval(timer);
   }, [shouldPoll, loadSnapshot]);
 
+  // Endet eine (auch fremde) Aktivität im Bereich „entities“, den Snapshot
+  // still nachladen – die Liste zeigt dann die auf dem anderen Gerät
+  // entstandenen Entitäten/Fragen, ohne den Inhalt zu leeren.
+  useEffect(() => {
+    const wasBusy = wasActivityBusyRef.current;
+    const previousCompletedAt = previousCompletedAtRef.current;
+    wasActivityBusyRef.current = activityBusy;
+    previousCompletedAtRef.current = lastCompletedAt;
+    if (wasBusy && !activityBusy) {
+      void loadSnapshot("activity");
+      return;
+    }
+    if (lastCompletedAt && lastCompletedAt !== previousCompletedAt && !activityBusy) {
+      void loadSnapshot("activity");
+    }
+  }, [activityBusy, lastCompletedAt, loadSnapshot]);
+
+  // Einstieg von der Entitäts-Wiki-Seite: `?tab=entitaeten&mergeEntity=<slug>
+  // [&mergeType=<typ>]` öffnet den bestehenden Zusammenführen-Dialog für die
+  // passende Entität. Die Parameter werden danach entfernt (replace), sodass
+  // der Dialog bei einem Reload nicht erneut aufgeht und andere Parameter
+  // (z. B. `tab=entitaeten`) erhalten bleiben.
+  const mergeEntityParam = searchParams.get("mergeEntity");
+  const mergeTypeParam = searchParams.get("mergeType");
+  const clearMergeParams = useCallback(() => {
+    setSearchParams(
+      (previous) => {
+        const next = new URLSearchParams(previous);
+        next.delete("mergeEntity");
+        next.delete("mergeType");
+        return next;
+      },
+      { replace: true }
+    );
+  }, [setSearchParams]);
+
+  useEffect(() => {
+    if (!snapshot || mergeEntityParam === null) return;
+    if (busyRef.current !== null || controlsDisabled) return;
+    const rawSlug = mergeEntityParam.trim();
+    const slug = rawSlug.toLowerCase();
+    const typeFilter =
+      mergeTypeParam && (ENTITY_TYPES as readonly string[]).includes(mergeTypeParam)
+        ? (mergeTypeParam as EntityType)
+        : null;
+    const ignoredEntityIds = new Set(
+      snapshot.ignored.map((entry) => entry.entityId).filter((id): id is string => Boolean(id))
+    );
+    const candidates = snapshot.entities.filter(
+      (entity) =>
+        !ignoredEntityIds.has(entity.id) && (!typeFilter || entity.type === typeFilter)
+    );
+    const normalizedName = normalizeEntityLabel(rawSlug);
+    const match =
+      candidates.find((entity) => entity.slug === rawSlug) ??
+      candidates.find((entity) => entity.slug.toLowerCase() === slug) ??
+      (normalizedName
+        ? candidates.find((entity) => normalizeEntityLabel(entity.name) === normalizedName)
+        : undefined);
+    // Parameter in jedem Fall verbrauchen – auch wenn keine Entität passt oder
+    // sie ignoriert ist, damit kein toter Deep-Link zurückbleibt.
+    clearMergeParams();
+    if (!rawSlug || !match) return;
+    setActionError(null);
+    setDialog({ kind: "merge", entity: match });
+  }, [snapshot, mergeEntityParam, mergeTypeParam, busy, activityBusy, controlsDisabled, clearMergeParams]);
+
   const runAction = useCallback(
     async (
       key: string,
@@ -282,7 +414,12 @@ export function EntitiesPanel() {
       successMessage: string | ((next: EntitySnapshot) => string),
       severity: AlertColor = "success"
     ): Promise<EntitySnapshot | null> => {
-      if (busyRef.current !== null) return null;
+      // Analyse-Steuerung (Abbrechen/Weiter/Retry) muss auch dann bedienbar
+      // bleiben, wenn der Bereich wegen einer laufenden Analyse als „busy“
+      // gilt; alle Entitäts-/Fragen-Mutationen sind dagegen gesperrt.
+      if (busyRef.current !== null || (controlsDisabledRef.current && !key.startsWith("analysis:"))) {
+        return null;
+      }
       busyRef.current = key;
       setBusy(key);
       setActionError(null);
@@ -317,7 +454,7 @@ export function EntitiesPanel() {
     kind: "rename" | "changeType" | "merge" | "split" | "remove",
     entity: EffectiveEntityView
   ) => {
-    if (busyRef.current !== null) return;
+    if (busyRef.current !== null || controlsDisabledRef.current) return;
     setActionError(null);
     setDialog({ kind, entity });
   };
@@ -329,7 +466,7 @@ export function EntitiesPanel() {
   };
 
   const openManualDialog = () => {
-    if (busyRef.current !== null) return;
+    if (busyRef.current !== null || controlsDisabledRef.current) return;
     setActionError(null);
     setManualOpen(true);
   };
@@ -720,9 +857,6 @@ export function EntitiesPanel() {
               [
                 `${summary.pending} ausstehend`,
                 summary.failed > 0 ? `${summary.failed} fehlgeschlagen` : null,
-                summary.localOnlyExcluded > 0
-                  ? `${summary.localOnlyExcluded} lokal-only ausgeschlossen`
-                  : null,
               ]
                 .filter(Boolean)
                 .join(" · ")
@@ -913,6 +1047,9 @@ export function EntitiesPanel() {
           künftigen Zuordnungen berücksichtigt.
         </Typography>
 
+        {/* Fragen-/Entitätsliste: bleibt sichtbar, wird bei lokaler oder
+            fremder Aktivität aber abgedimmt und gesperrt. */}
+        <BusyArea busy={areaBusy} label={busyLabel}>
         <Stack
           direction="row"
           spacing={1}
@@ -929,12 +1066,12 @@ export function EntitiesPanel() {
                 key={definition.key}
                 label={`${definition.label} (${definition.count})`}
                 onClick={() => {
-                  if (busyRef.current !== null) return;
+                  if (controlsDisabledRef.current) return;
                   setFilter(definition.key);
                   setVisibleCount(PAGE_SIZE);
                   setActionError(null);
                 }}
-                disabled={busy !== null}
+                disabled={controlsDisabled}
                 color={active ? "primary" : "default"}
                 variant={active ? "filled" : "outlined"}
               />
@@ -979,7 +1116,7 @@ export function EntitiesPanel() {
                     question={question}
                     entities={snap.entities}
                     explicitLabels={explicitLabels}
-                    actionsDisabled={busy !== null}
+                    actionsDisabled={controlsDisabled}
                     busyAction={
                       questionBusy?.questionId === question.id
                         ? questionBusy.action
@@ -1035,7 +1172,7 @@ export function EntitiesPanel() {
                     <EntityCard
                       key={entity.id}
                       entity={entity}
-                      actionsDisabled={busy !== null}
+                      actionsDisabled={controlsDisabled}
                       onRename={(target) => openEntityDialog("rename", target)}
                       onChangeType={(target) => openEntityDialog("changeType", target)}
                       onMerge={(target) => openEntityDialog("merge", target)}
@@ -1150,7 +1287,7 @@ export function EntitiesPanel() {
                           variant="outlined"
                           onClick={() => handleUnignore(entry)}
                           loading={busy === unignoreKey}
-                          disabled={busy !== null}
+                          disabled={controlsDisabled}
                           aria-label={`Ignorieren für ${entry.label} aufheben`}
                         >
                           Aufheben
@@ -1163,6 +1300,7 @@ export function EntitiesPanel() {
             )}
           </Box>
         )}
+        </BusyArea>
       </Box>
     );
   };
@@ -1218,39 +1356,39 @@ export function EntitiesPanel() {
             variant="contained"
             startIcon={<AddIcon />}
             onClick={openManualDialog}
-            disabled={busy !== null}
+            disabled={controlsDisabled}
           >
             Manuell hinzufügen
           </Button>
         </Stack>
       </Stack>
 
-      {loading && !snapshot ? (
-        <Paper variant="outlined" sx={{ p: 5, textAlign: "center", borderRadius: 2 }}>
-          <CircularProgress size={28} aria-label="Entitäten werden geladen" />
-          <Typography variant="body2" color="text.secondary" sx={{ mt: 1.5 }}>
-            Entitäten werden geladen…
-          </Typography>
-        </Paper>
-      ) : !snapshot ? (
-        loadError ? (
-          <Alert
-            severity="error"
-            action={
-              <Button
-                color="inherit"
-                size="small"
-                onClick={retryLoad}
-                loading={loading}
-                disabled={loading}
-              >
-                Erneut versuchen
-              </Button>
-            }
-          >
-            {loadError}
-          </Alert>
-        ) : null
+      {!snapshot ? (
+        // Erstes Laden: lokaler Ladebereich mit Skelett statt eines leeren
+        // Vollbild-Spinners. Bei einem Fehler bleibt die Fehlermeldung mit
+        // „Erneut versuchen“ sichtbar.
+        <BusyArea busy={areaBusy} label={busyLabel} sx={{ mt: 0 }}>
+          {loadError && !loading ? (
+            <Alert
+              severity="error"
+              action={
+                <Button
+                  color="inherit"
+                  size="small"
+                  onClick={retryLoad}
+                  loading={loading}
+                  disabled={controlsDisabled || loading}
+                >
+                  Erneut versuchen
+                </Button>
+              }
+            >
+              {loadError}
+            </Alert>
+          ) : (
+            <EntityListSkeleton />
+          )}
+        </BusyArea>
       ) : (
         renderContent(snapshot)
       )}
@@ -1258,7 +1396,7 @@ export function EntitiesPanel() {
       {dialog?.kind === "rename" && (
         <RenameEntityDialog
           entity={dialog.entity}
-          busy={busy === "rename"}
+          busy={busy === "rename" || activityBusy}
           error={actionError}
           onClose={closeDialog}
           onSubmit={(name) => {
@@ -1269,7 +1407,7 @@ export function EntitiesPanel() {
       {dialog?.kind === "changeType" && (
         <ChangeEntityTypeDialog
           entity={dialog.entity}
-          busy={busy === "changeType"}
+          busy={busy === "changeType" || activityBusy}
           error={actionError}
           onClose={closeDialog}
           onSubmit={(type) => {
@@ -1281,7 +1419,7 @@ export function EntitiesPanel() {
         <MergeEntityDialog
           entity={dialog.entity}
           candidates={mergeCandidates}
-          busy={busy === "merge"}
+          busy={busy === "merge" || activityBusy}
           error={actionError}
           onClose={closeDialog}
           onSubmit={(input) => {
@@ -1292,7 +1430,7 @@ export function EntitiesPanel() {
       {dialog?.kind === "split" && (
         <SplitEntityDialog
           entity={dialog.entity}
-          busy={busy === "split"}
+          busy={busy === "split" || activityBusy}
           error={actionError}
           onClose={closeDialog}
           onSubmit={(input) => {
@@ -1303,7 +1441,7 @@ export function EntitiesPanel() {
       {dialog?.kind === "remove" && (
         <RemoveEntityDialog
           entity={dialog.entity}
-          busy={busy === "remove"}
+          busy={busy === "remove" || activityBusy}
           error={actionError}
           onClose={closeDialog}
           onConfirm={() => {
@@ -1313,7 +1451,7 @@ export function EntitiesPanel() {
       )}
       {manualOpen && (
         <ManualEntityDialog
-          busy={busy === "manual"}
+          busy={busy === "manual" || activityBusy}
           error={actionError}
           onClose={closeManualDialog}
           onSubmit={(input) => {

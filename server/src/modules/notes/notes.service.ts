@@ -146,7 +146,6 @@ function recordingsDto(
     language: recording.language,
     status: recording.status,
     backend: recording.backend,
-    privacy: recording.privacy,
     transcriptRawPath: recording.transcriptRawPath,
     backendModel: recording.backendModel,
     startedAt: recording.startedAt,

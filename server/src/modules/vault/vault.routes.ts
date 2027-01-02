@@ -25,7 +25,20 @@ import {
   getWikiStatus,
   listWikiPages,
 } from "../wiki/wiki.compiler.js";
-import { runReflectionChat } from "../reflection/reflection.service.js";
+import { withUserActivity } from "../activity/activity.service.js";
+import {
+  createReflectionPreset,
+  deleteReflectionPreset,
+  getReflectionPresetList,
+  resetReflectionPreset,
+  setDefaultReflectionPreset,
+  updateReflectionPreset,
+} from "../reflection/reflection.presets.js";
+import {
+  getReflectionPresetPromptPreview,
+  runReflectionAnalysis,
+  runReflectionChat,
+} from "../reflection/reflection.service.js";
 
 /**
  * Vault-API. Alle Endpunkte sind ausschließlich an die angemeldete Sitzung
@@ -168,7 +181,11 @@ export async function vaultRoutes(app: FastifyInstance) {
 
   app.post("/wiki/compile", async (request) => {
     const user = request.user as { id: string };
-    return compileVaultWiki(user.id);
+    return withUserActivity(
+      user.id,
+      { key: "wiki:compile", area: "wiki", label: "Wiki wird kompiliert" },
+      () => compileVaultWiki(user.id)
+    );
   });
 
   app.get("/wiki/pages", async (request) => {
@@ -188,10 +205,62 @@ export async function vaultRoutes(app: FastifyInstance) {
     return page;
   });
 
-  // -- Phase 6: Reflexions-/Mentoring-Chat (nur eigener Vault) ----------------
+  // -- Reflexion: Presets, Analyse → Chat (nur eigener Vault, owner-only) -----
+
+  app.get("/reflections/presets", async (request) => {
+    const user = request.user as { id: string };
+    return getReflectionPresetList(user.id);
+  });
+
+  app.put("/reflections/presets/default", async (request) => {
+    const user = request.user as { id: string };
+    return setDefaultReflectionPreset(user.id, request.body ?? {});
+  });
+
+  app.post("/reflections/presets", async (request) => {
+    const user = request.user as { id: string };
+    return createReflectionPreset(user.id, request.body ?? {});
+  });
+
+  app.post("/reflections/presets/:id/reset", async (request) => {
+    const user = request.user as { id: string };
+    const { id } = request.params as { id: string };
+    return resetReflectionPreset(user.id, id);
+  });
+
+  app.get("/reflections/presets/:id/prompt", async (request) => {
+    const user = request.user as { id: string };
+    const { id } = request.params as { id: string };
+    return getReflectionPresetPromptPreview(user.id, id);
+  });
+
+  app.put("/reflections/presets/:id", async (request) => {
+    const user = request.user as { id: string };
+    const { id } = request.params as { id: string };
+    return updateReflectionPreset(user.id, id, request.body ?? {});
+  });
+
+  app.delete("/reflections/presets/:id", async (request) => {
+    const user = request.user as { id: string };
+    const { id } = request.params as { id: string };
+    return deleteReflectionPreset(user.id, id);
+  });
+
+  app.post("/reflections/analysis", async (request) => {
+    const user = request.user as { id: string };
+    return withUserActivity(
+      user.id,
+      { key: "reflection:analysis", area: "reflection", label: "Reflexions-Analyse läuft" },
+      () => runReflectionAnalysis(user.id, request.body ?? {})
+    );
+  });
 
   app.post("/reflections/chat", async (request) => {
     const user = request.user as { id: string };
-    return runReflectionChat(user.id, request.body ?? {});
+    return withUserActivity(
+      user.id,
+      { key: "reflection:chat", area: "reflection", label: "Reflexions-Chat läuft" },
+      () => runReflectionChat(user.id, request.body ?? {})
+    );
   });
 }

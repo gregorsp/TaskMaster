@@ -208,8 +208,9 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
     void loadSnapshot("manual");
   }, [refreshSignal, loadSnapshot]);
 
-  // Der Schalter „Lokal-only Quellen“ ist mit dem Abschnitt „Wissen & Mitschnitte“
-  // geteilt; Änderungen dort spiegeln sich hier ohne Neuladen der Seite wider.
+  // Der Schalter „KI-Wiki automatisch pflegen“ ist mit dem Abschnitt
+  // „Wissen & Mitschnitte“ geteilt; Änderungen dort spiegeln sich hier ohne
+  // Neuladen der Seite wider.
   useEffect(() => {
     const handler = (event: Event) => {
       const detail = (event as CustomEvent<{ source?: string }>).detail;
@@ -407,25 +408,6 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
     if (next) setUnlockDialog(null);
   };
 
-  /* ------------------------------ Lokal-only ------------------------------- */
-
-  const handleIncludeLocalOnly = async (checked: boolean) => {
-    if (!snapshot || busyRef.current !== null) return;
-    const next = await runAction(
-      "localOnly",
-      () => updateEntitySettings({ includeLocalOnly: checked }),
-      checked
-        ? "Lokal-only Quellen werden in Analyse und KI-Auswertung einbezogen."
-        : "Lokal-only Quellen werden von Analyse und KI-Auswertung ausgeschlossen.",
-      checked ? "warning" : "info"
-    );
-    if (next) {
-      window.dispatchEvent(
-        new CustomEvent("taskmaster:knowledge-settings-changed", { detail: { source: "entity" } })
-      );
-    }
-  };
-
   /* ------------------------------- Schwellen ------------------------------- */
 
   const autoNumber = thresholdDraft ? parseThreshold(thresholdDraft.auto) : null;
@@ -555,7 +537,6 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
       settings.externalProviders.includes(settings.analysisProvider)
         ? settings.analysisProvider
         : snap.effectiveProvider;
-    const localExcluded = summary.localOnlyExcluded;
     const legacyRemaining = migration.pendingLegacy + migration.recordingsRemaining;
     const anyDialogOpen =
       enableDialogOpen || unlockDialog !== null || reanalyzeDialogOpen;
@@ -729,13 +710,6 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
                 color="error"
                 variant="outlined"
                 label={`${summary.failed} fehlgeschlagen`}
-              />
-            )}
-            {localExcluded > 0 && (
-              <Chip
-                size="small"
-                variant="outlined"
-                label={`${localExcluded} lokal-only ausgeschlossen`}
               />
             )}
           </Stack>
@@ -985,51 +959,6 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
 
         <Divider sx={{ my: 2.5 }} />
 
-        <Typography variant="subtitle2" fontWeight={600} gutterBottom>
-          Lokal-only Quellen
-        </Typography>
-        <FormControlLabel
-          control={
-            <Switch
-              checked={settings.includeLocalOnly}
-              onChange={(event) => {
-                void handleIncludeLocalOnly(event.target.checked);
-              }}
-              disabled={busy !== null}
-            />
-          }
-          label="Lokal-only Quellen einbeziehen"
-        />
-        <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 1 }}>
-          Standardmäßig aus: Quellen mit der Kennzeichnung „nur lokal“ bleiben von der
-          Entitätserkennung ausgeschlossen
-          {localExcluded > 0
-            ? ` (aktuell ${localExcluded} ${localExcluded === 1 ? "Quelle" : "Quellen"})`
-            : ""}
-          . Die Einstellung gilt auch für die Wissens-KI (Auswertung aller Quellen im Abschnitt
-          „Wissen &amp; Mitschnitte“) – beide Schalter steuern denselben Wert.
-        </Typography>
-        <Alert severity="warning" variant="outlined">
-          <strong>Datenschutz:</strong> Mit dem Einschalten werden auch lokal-only Inhalte an den
-          Analyse-Anbieter übertragen. Diese Einstellung gilt für die Entitätserkennung und die
-          Wissens-KI (Auswertung aller Quellen); die Audio-Privatsphäre-Grenze der Transkription bleibt
-          unberührt.
-        </Alert>
-        {settings.includeLocalOnly &&
-          (externalSelected ? (
-            <Alert severity="warning" sx={{ mt: 1 }}>
-              Lokal-only Quellen werden jetzt für Entitätserkennung und KI-Auswertung an{" "}
-              {providerName(snap.effectiveProvider)} übertragen und verlassen damit dein Homelab.
-            </Alert>
-          ) : (
-            <Alert severity="info" sx={{ mt: 1 }}>
-              Lokal-only Quellen werden jetzt in Analyse und KI-Auswertung einbezogen und an die
-              GWDG Academic Cloud (SAIA) übertragen.
-            </Alert>
-          ))}
-
-        <Divider sx={{ my: 2.5 }} />
-
         <Typography variant="subtitle1" fontWeight={600} gutterBottom>
           Schwellen
         </Typography>
@@ -1140,12 +1069,6 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
                 <Typography variant="body2" sx={{ mt: 0.75 }}>
                   {summary.failed} zuvor fehlgeschlagene {failedWord} werden nicht automatisch
                   erneut versucht; dafür gibt es den Button „Fehlgeschlagene erneut versuchen“.
-                </Typography>
-              )}
-              {localExcluded > 0 && (
-                <Typography variant="body2" sx={{ mt: 0.75 }}>
-                  {localExcluded} lokal-only {localExcluded === 1 ? "Quelle bleibt" : "Quellen bleiben"}{" "}
-                  ausgeschlossen (Schalter „Lokal-only Quellen einbeziehen“).
                 </Typography>
               )}
               {legacyRemaining > 0 && (
@@ -1308,12 +1231,6 @@ export function EntityRecognitionSection({ refreshSignal = 0 }: EntityRecognitio
               Drosselung gelten weiterhin; bei erreichtem Budget pausiert die Analyse und läuft
               automatisch weiter.
             </Alert>
-            {localExcluded > 0 && (
-              <Typography variant="body2" color="text.secondary" sx={{ mt: 1.5 }}>
-                {localExcluded} lokal-only {localExcluded === 1 ? "Quelle bleibt" : "Quellen bleiben"}{" "}
-                ausgeschlossen.
-              </Typography>
-            )}
             {actionError && (
               <Alert severity="error" sx={{ mt: 1.5 }} onClose={() => setActionError(null)}>
                 {actionError}

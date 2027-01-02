@@ -146,7 +146,7 @@ export function ReflectionSources({ sources, citedSourceIndexes }: ReflectionSou
         component="p"
         sx={{ mt: 0.75, mx: 0.5 }}
       >
-        Keine passenden Vault-Quellen gefunden – Antwort ohne Quellenbezug.
+        Keine passenden Vault-Quellen gefunden – ohne Quellenbezug.
       </Typography>
     );
   }

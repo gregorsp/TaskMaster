@@ -8,7 +8,7 @@ import { ThemeContextProvider } from "./context/ThemeContext";
 import { ModalStackProvider } from "./components/tasks/ModalStackProvider";
 import { PomodoroProvider } from "./pomodoro/PomodoroContext";
 import { ModalStackRenderer } from "./components/tasks/ModalStackRenderer";
-import { LoadingProvider } from "./context/LoadingContext";
+import { ActivityProvider } from "./context/ActivityContext";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { UpdateAvailableDialog } from "./components/UpdateAvailableDialog";
 import App from "./App";
@@ -42,7 +42,7 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
           <AuthProvider>
             <NotifyProvider>
               <ErrorBoundary>
-                <LoadingProvider>
+                <ActivityProvider>
                   <PomodoroProvider>
                     <ModalStackProvider>
                       <App />
@@ -50,7 +50,7 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
                       <UpdateAvailableDialog />
                     </ModalStackProvider>
                   </PomodoroProvider>
-                </LoadingProvider>
+                </ActivityProvider>
               </ErrorBoundary>
             </NotifyProvider>
           </AuthProvider>

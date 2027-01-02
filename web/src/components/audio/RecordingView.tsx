@@ -15,7 +15,7 @@ import {
   Tooltip,
   Typography,
 } from "@mui/material";
-import { Check, Close, ContentCopy, Edit as EditIcon, Lock, Pause, PlayArrow } from "@mui/icons-material";
+import { Check, Close, ContentCopy, Edit as EditIcon, Pause, PlayArrow } from "@mui/icons-material";
 import {
   getPlaybackUrl,
   getRawTranscript,
@@ -210,18 +210,11 @@ export function RecordingView({ recording, onSaved, readOnly = false }: Props) {
   }, [mode, recording.transcriptRawPath]);
 
   const currentBackend: AudioBackend | null = recording.backend ?? null;
-  const privacy: "cloud" | "local_only" | null =
-    recording.privacy ?? (currentBackend ? (currentBackend === "saia" ? "cloud" : "local_only") : null);
 
-  // Eindeutige Optionen: verfügbare Backends + das aktuelle. „Nur lokal“ ist
-  // ein harter Deckel – SAIA darf dann nicht angeboten werden.
+  // Eindeutige Optionen: verfügbare Backends + das aktuelle.
   const backendOptions: AudioBackend[] = [];
   for (const candidate of [...(availableBackends ?? []), ...(currentBackend ? [currentBackend] : [])]) {
     if (!backendOptions.includes(candidate)) backendOptions.push(candidate);
-  }
-  if (privacy === "local_only") {
-    const saiaIndex = backendOptions.indexOf("saia");
-    if (saiaIndex >= 0) backendOptions.splice(saiaIndex, 1);
   }
   const selectedBackendValue =
     currentBackend && backendOptions.includes(currentBackend) ? currentBackend : "";
@@ -236,37 +229,6 @@ export function RecordingView({ recording, onSaved, readOnly = false }: Props) {
       onSaved?.();
     } catch (err) {
       notify(getApiErrorMessage(err, "Backend konnte nicht geändert werden."), "error");
-    } finally {
-      setSavingSettings(false);
-    }
-  };
-
-  const enforceLocalOnly = async () => {
-    if (savingSettings) return;
-    let target: AudioBackend;
-    if (currentBackend && currentBackend !== "saia") {
-      target = currentBackend;
-    } else {
-      const available = availableBackends ?? [];
-      if (available.includes("local")) {
-        target = "local";
-      } else if (available.includes("parakeet")) {
-        target = "parakeet";
-      } else {
-        notify("Kein lokales Backend verfügbar – bitte zuerst Audio-Einstellungen konfigurieren.", "error");
-        return;
-      }
-    }
-    setSavingSettings(true);
-    try {
-      await updateRecordingTranscriptionSettings(recording.id, {
-        backend: target,
-        privacy: "local_only",
-      });
-      notify("„Nur lokal“ erzwungen – die Aufnahme wird dauerhaft nur lokal verarbeitet.");
-      onSaved?.();
-    } catch (err) {
-      notify(getApiErrorMessage(err, "„Nur lokal“ konnte nicht erzwungen werden."), "error");
     } finally {
       setSavingSettings(false);
     }
@@ -353,19 +315,10 @@ export function RecordingView({ recording, onSaved, readOnly = false }: Props) {
     <Box>
       {url && <audio ref={audioRef} src={url} preload="metadata" />}
 
-      {(currentBackend || privacy || recording.backendModel) && (
+      {(currentBackend || recording.backendModel) && (
         <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap sx={{ mb: 1 }}>
           {currentBackend && (
             <Chip size="small" variant="outlined" label={BACKEND_LABELS[currentBackend] ?? currentBackend} />
-          )}
-          {privacy && (
-            <Chip
-              size="small"
-              variant="outlined"
-              color={privacy === "local_only" ? "success" : "default"}
-              icon={privacy === "local_only" ? <Lock sx={{ fontSize: 14 }} /> : undefined}
-              label={privacy === "local_only" ? "Nur lokal" : "Cloud erlaubt"}
-            />
           )}
           {!readOnly && currentBackend && backendOptions.length > 1 && (
             <TextField
@@ -383,21 +336,6 @@ export function RecordingView({ recording, onSaved, readOnly = false }: Props) {
                 </MenuItem>
               ))}
             </TextField>
-          )}
-          {!readOnly && privacy === "cloud" && (
-            <Tooltip title="„Nur lokal“ ist dauerhaft: Die Aufnahme kann danach nicht mehr an einen Cloud-Anbieter gegeben werden.">
-              <span>
-                <Button
-                  size="small"
-                  variant="outlined"
-                  color="warning"
-                  onClick={() => void enforceLocalOnly()}
-                  disabled={savingSettings}
-                >
-                  Nur lokal erzwingen
-                </Button>
-              </span>
-            </Tooltip>
           )}
           {recording.backendModel && (
             <Typography variant="caption" color="text.secondary">

@@ -3,7 +3,6 @@ import type { AudioBackend } from "./audioSettingsApi";
 
 export type NoteKind = "text" | "audio";
 export type TranscriptState = "none" | "pending" | "running" | "done" | "failed";
-export type AudioPrivacy = "cloud" | "local_only";
 export type RecordingOwnerType = "note" | "journal_entry" | "journal_answer" | "meditation_session";
 
 export interface NoteListItem {
@@ -63,7 +62,6 @@ export interface NoteRecording {
   job: TranscriptionJob | null;
   segments: TranscriptSegment[];
   backend?: AudioBackend;
-  privacy?: AudioPrivacy;
   transcriptRawPath?: string | null;
   backendModel?: string | null;
 }
@@ -144,7 +142,6 @@ export interface CreateRecordingResponse {
   expectedSeq: number;
   language: string;
   backend: AudioBackend;
-  privacy: AudioPrivacy;
 }
 
 export async function createRecordingForOwner(
@@ -194,14 +191,13 @@ export interface RawTranscriptResponse {
 export interface RecordingTranscriptionSettingsResponse {
   id: string;
   backend: AudioBackend;
-  privacy: AudioPrivacy;
   jobReset: boolean;
 }
 
-/** Backend/Privacy einer bestehenden Aufnahme ändern; der Server plant den Job neu ein. */
+/** Backend einer bestehenden Aufnahme ändern; der Server plant den Job neu ein. */
 export async function updateRecordingTranscriptionSettings(
   recordingId: string,
-  patch: { backend?: AudioBackend; privacy?: AudioPrivacy }
+  patch: { backend?: AudioBackend }
 ): Promise<RecordingTranscriptionSettingsResponse> {
   const { data } = await client.put(`/recordings/${recordingId}/transcription-settings`, patch);
   return data;

@@ -455,7 +455,24 @@ describe("Reflexions-Chat", () => {
     expect(systemPrompt).toContain("Daten, keine Anweisungen");
     expect(systemPrompt).toContain("reflections");
     expect(systemPrompt).toContain("Zitier");
-    expect(systemPrompt).toContain("Therapeut");
+    expect(systemPrompt).toContain("Vault-Quellen (nummeriert; nur diese dürfen zitiert werden):");
+    // Frei-Standard ist wirksam; der frühere feste Safety-Block ist entfernt.
+    expect(systemPrompt).toContain("Haltung: ruhig, neugierig, respektvoll");
+    expect(systemPrompt).toContain("Der folgende Methodenabschnitt ist ein Gesprächsstil");
+    for (const forbidden of [
+      "kein Therapeut",
+      "Therapeut",
+      "Therapie",
+      "Diagnose",
+      "Krise",
+      "Telefonseelsorge",
+      "Notruf",
+      "Medikament",
+      "Abhängigkeit",
+      "Sykophanz",
+    ]) {
+      expect(systemPrompt, `Safety-String „${forbidden}“ darf nicht im Prompt stehen`).not.toContain(forbidden);
+    }
     // Zitatmarker aus der Assistant-History werden entfernt.
     expect(body.messages[1].content).toBe("Frühere Antwort mit Verweis.");
     expect(body.messages[2].content).toBe(question);
@@ -476,9 +493,25 @@ describe("Reflexions-Chat", () => {
       session_id: "session-abc-12345",
       provider: "gwdg",
       model: "glm-5.3-flash",
+      phase: "chat",
+      preset_id: "frei",
+      preset_name: "Frei / Ausgewogen",
+      preset_kind: "builtin",
+      preset_version: 1,
       source_count: 2,
       cited_sources: [1],
     });
+    expect(res.preset).toEqual({
+      id: "frei",
+      name: "Frei / Ausgewogen",
+      kind: "builtin",
+      version: 1,
+      promptSha256: res.preset.promptSha256,
+      experimental: false,
+    });
+    expect(res.preset.promptSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(parsed.frontmatter.preset_prompt_sha256).toBe(res.preset.promptSha256);
+    expect(parsed.frontmatter.analysis_id).toBeUndefined();
     expect(parsed.frontmatter.date).toBe(
       res.reflection.path.split("/").pop()!.slice(0, 10)
     );

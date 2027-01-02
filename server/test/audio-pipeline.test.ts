@@ -437,7 +437,7 @@ describe("Serverseitige Audio-Queue", () => {
     const seeded = await seedRecording(userId, Buffer.from("AUDIO-DATA-SAIA-1"));
     const before = recordingRow(seeded.recordingId);
     expect(before.backend).toBe("saia");
-    expect(before.privacy).toBe("cloud");
+    expect(before).not.toHaveProperty("privacy");
 
     const cleanups = { count: 0 };
     const saiaCalls: Array<Record<string, unknown>> = [];
@@ -555,14 +555,14 @@ describe("Serverseitige Audio-Queue", () => {
     expect(revisionsAfter.some((row) => row.rawPath === firstRevisionPath)).toBe(true);
   });
 
-  it("verarbeitet lokale Sidecar-Jobs, hält „Nur lokal“ als harten Deckel und isoliert Parakeet-Jobs", async () => {
+  it("verarbeitet lokale Sidecar-Jobs und isoliert Parakeet-Jobs", async () => {
     await saveAudioSettings(userId, {
       backend: "local",
       localEndpoint: "http://127.0.0.1:9000/v1",
       localModel: "whisper-small",
     });
     const localRecording = await seedRecording(userId, Buffer.from("AUDIO-DATA-LOCAL-1"));
-    expect(recordingRow(localRecording.recordingId)).toMatchObject({ backend: "local", privacy: "local_only" });
+    expect(recordingRow(localRecording.recordingId)).toMatchObject({ backend: "local" });
 
     const cleanups = { count: 0 };
     const localCalls: Array<Record<string, unknown>> = [];
@@ -572,7 +572,7 @@ describe("Serverseitige Audio-Queue", () => {
       preprocess: trimmedPreprocess(cleanups),
       saia: async () => {
         saiaCalled = true;
-        throw new Error("SAIA darf bei local_only nicht aufgerufen werden");
+        throw new Error("SAIA darf beim lokalen Sidecar nicht aufgerufen werden");
       },
       local: async (options) => {
         localCalls.push({ ...options });
@@ -605,19 +605,37 @@ describe("Serverseitige Audio-Queue", () => {
 
     // Parakeet-Aufnahme (Nutzer ohne GWDG-Key) wird von der Remote-Queue nicht angefasst.
     const parakeetRecording = await seedRecording(userWithoutKeyId, Buffer.from("AUDIO-DATA-PARAKEET-1"), "audio/ogg;codecs=opus");
-    expect(recordingRow(parakeetRecording.recordingId)).toMatchObject({ backend: "parakeet", privacy: "local_only" });
+    expect(recordingRow(parakeetRecording.recordingId)).toMatchObject({ backend: "parakeet" });
     const idle = await runAudioQueueOnce();
     expect(idle.outcome).toBe("idle");
     expect(jobRow(parakeetRecording.jobId)[0]).toBe("pending");
 
-    // Manipulierter Zustand: local_only + Backend saia → Queue verweigert den Cloud-Aufruf.
+    // Eine zuvor lokal verarbeitete Aufnahme darf auf SAIA umgestellt und in der
+    // Cloud transkribiert werden (kein Privacy-Deckel mehr).
     getDb().update(recordings).set({ backend: "saia" }).where(eq(recordings.id, localRecording.recordingId)).run();
     resetJob(userId, localRecording.jobId);
-    const blocked = await runAudioQueueOnce();
-    expect(blocked.outcome).toBe("failed");
-    expect(blocked.error).toContain("Nur lokal");
-    expect(saiaCalled).toBe(false);
-    expect(jobRow(localRecording.jobId)[0]).toBe("failed");
+    let saiaSwitchCalls = 0;
+    configureAudioQueueForTests({
+      maxAttempts: 2,
+      preprocess: trimmedPreprocess(cleanups),
+      acquire: async () => {},
+      saia: async () => {
+        saiaSwitchCalls += 1;
+        return {
+          segments: [{ startMs: 0, endMs: 400, text: "Cloud-Text", speaker: null }],
+          text: "Cloud-Text",
+          language: "de",
+          model: "whisper-large-v3",
+          providerRequestId: "req-switch",
+          backend: "saia",
+          durationSec: 0.4,
+        };
+      },
+    });
+    const cloud = await runAudioQueueOnce();
+    expect(cloud.outcome).toBe("done");
+    expect(saiaSwitchCalls).toBe(1);
+    expect(recordingRow(localRecording.recordingId)).toMatchObject({ backend: "saia", backendModel: "whisper-large-v3" });
   });
 
   it("wiederholt nur retryable Fehler bis maxAttempts und reiht unterbrochene Jobs beim Start wieder ein", async () => {

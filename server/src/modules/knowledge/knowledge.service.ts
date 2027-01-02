@@ -2,7 +2,6 @@ import { and, asc, eq } from "drizzle-orm";
 import { v7 as uuid } from "uuid";
 import { getDb } from "../../db/client.js";
 import { knowledgeJobs, notes } from "../../db/schema.js";
-import { getEntityAiSettings } from "../entities/entity.settings.js";
 import {
   isEntityType,
   normalizeEntityLabel,
@@ -41,7 +40,6 @@ import {
   computeSourceHash,
   getKnowledgeSourceByKey,
   isKnowledgeSourceKey,
-  type KnowledgeSourceCollection,
 } from "./knowledge.sources.js";
 import {
   commitKnowledgeVault,
@@ -55,7 +53,6 @@ import {
 } from "./knowledge.store.js";
 import {
   getCanonicalTranscriptForNote,
-  getNotePrivacy,
   type CanonicalTranscript,
 } from "./knowledge.transcripts.js";
 import {
@@ -73,6 +70,7 @@ import {
   type KnowledgeGraphView,
   type KnowledgeMitschnittEvaluation,
   type KnowledgeMitschnittView,
+  type KnowledgeSource,
   type KnowledgeSourceView,
   type KnowledgeStatusView,
   type KnowledgeSyncResult,
@@ -149,8 +147,6 @@ function emptyTranscriptView(): KnowledgeMitschnittView["transcript"] {
     createdAt: null,
     hasTranscript: false,
     speakerLabels: [],
-    privacy: null,
-    localOnly: false,
   };
 }
 
@@ -179,8 +175,7 @@ function loadKnowledgeJobs(userId: string): KnowledgeJobRow[] {
 /* --------------------------------- Status ---------------------------------- */
 
 interface WikiContext {
-  includeLocalOnly: boolean;
-  collection: KnowledgeSourceCollection;
+  collection: KnowledgeSource[];
   eligibleDistillates: KnowledgeDistillate[];
   currentSourceHashes: Map<string, string>;
   entities: EffectiveEntityView[];
@@ -188,21 +183,19 @@ interface WikiContext {
 
 function buildWikiContext(
   userId: string,
-  includeLocalOnly: boolean,
-  collection?: KnowledgeSourceCollection,
+  collection?: KnowledgeSource[],
   distillates?: Record<string, KnowledgeDistillate>
 ): WikiContext {
-  const resolvedCollection = collection ?? collectKnowledgeSources(userId, includeLocalOnly);
+  const resolvedCollection = collection ?? collectKnowledgeSources(userId);
   const resolvedDistillates = distillates ?? readDistillates(userId);
-  const eligibleKeys = new Set(resolvedCollection.sources.map((source) => source.key));
+  const eligibleKeys = new Set(resolvedCollection.map((source) => source.key));
   const eligibleDistillates = Object.values(resolvedDistillates).filter((distillate) =>
     eligibleKeys.has(distillate.sourceKey)
   );
   return {
-    includeLocalOnly,
     collection: resolvedCollection,
     eligibleDistillates,
-    currentSourceHashes: new Map(resolvedCollection.sources.map((source) => [source.key, source.canonicalHash])),
+    currentSourceHashes: new Map(resolvedCollection.map((source) => [source.key, source.canonicalHash])),
     entities: listEffectiveEntityViews(userId),
   };
 }
@@ -226,8 +219,7 @@ function isStoredWikiPageStale(page: StoredKnowledgeWikiPage, context: WikiConte
 }
 
 export function getKnowledgeStatus(userId: string): KnowledgeStatusView {
-  const settings = getKnowledgeSettings(userId);
-  const collection = collectKnowledgeSources(userId, settings.includeLocalOnly);
+  const collection = collectKnowledgeSources(userId);
   const distillates = readDistillates(userId);
   const wikiPages = readWikiPages(userId);
   const jobs = loadKnowledgeJobs(userId);
@@ -242,7 +234,7 @@ export function getKnowledgeStatus(userId: string): KnowledgeStatusView {
   let running = 0;
   let failed = 0;
   let stale = 0;
-  for (const source of collection.sources) {
+  for (const source of collection) {
     const distillate = distillates[source.key];
     const fresh = Boolean(distillate && distillate.inputSha256 === source.canonicalHash);
     const job = latestDistillateJobs.get(source.key);
@@ -254,7 +246,7 @@ export function getKnowledgeStatus(userId: string): KnowledgeStatusView {
     else pending += 1;
   }
 
-  const context = buildWikiContext(userId, settings.includeLocalOnly, collection, distillates);
+  const context = buildWikiContext(userId, collection, distillates);
   const currentWikiPaths = new Set(context.entities.map((entity) => entityWikiPath(entity)));
   let wikiGenerated = 0;
   let wikiStale = 0;
@@ -268,9 +260,8 @@ export function getKnowledgeStatus(userId: string): KnowledgeStatusView {
   }
 
   return {
-    sourcesTotal: collection.all.length,
-    sourcesEligible: collection.sources.length,
-    localOnlyExcluded: collection.excludedLocalOnly,
+    sourcesTotal: collection.length,
+    sourcesEligible: collection.length,
     distilled,
     pending,
     running,
@@ -287,12 +278,11 @@ export function getKnowledgeStatus(userId: string): KnowledgeStatusView {
 }
 
 export async function syncKnowledge(userId: string): Promise<KnowledgeSyncResult> {
-  const settings = getKnowledgeSettings(userId);
-  const collection = collectKnowledgeSources(userId, settings.includeLocalOnly);
+  const collection = collectKnowledgeSources(userId);
   const distillates = readDistillates(userId);
   let queued = 0;
   let alreadyDone = 0;
-  for (const source of collection.sources) {
+  for (const source of collection) {
     const distillate = distillates[source.key];
     if (distillate && distillate.inputSha256 === source.canonicalHash) {
       alreadyDone += 1;
@@ -301,7 +291,7 @@ export async function syncKnowledge(userId: string): Promise<KnowledgeSyncResult
     await enqueueDistillate(userId, source.key);
     queued += 1;
   }
-  return { queued, alreadyDone, skippedLocalOnly: collection.excludedLocalOnly };
+  return { queued, alreadyDone };
 }
 
 /* --------------------------- Mitschnitt / Destillat ------------------------ */
@@ -312,10 +302,8 @@ export function getMitschnittNoteView(userId: string, noteId: string): Knowledge
   const isAudio = note.kind === "audio";
   const isMitschnitt = isAudio && Boolean(note.isMitschnitt);
   const settings = getKnowledgeSettings(userId);
-  const includeLocalOnly = settings.includeLocalOnly;
 
   const canonical = isAudio ? getCanonicalTranscriptForNote(userId, noteId) : emptyCanonical();
-  const privacy = isAudio ? getNotePrivacy(userId, noteId) : { privacy: null as null, localOnly: false };
   const transcriptView: KnowledgeMitschnittView["transcript"] = isAudio
     ? {
         version: canonical.version,
@@ -323,8 +311,6 @@ export function getMitschnittNoteView(userId: string, noteId: string): Knowledge
         createdAt: canonical.createdAt,
         hasTranscript: canonical.hasTranscript,
         speakerLabels: canonical.speakerLabels,
-        privacy: privacy.privacy,
-        localOnly: privacy.localOnly,
       }
     : emptyTranscriptView();
 
@@ -332,8 +318,7 @@ export function getMitschnittNoteView(userId: string, noteId: string): Knowledge
   const distillate = readDistillates(userId)[key] ?? null;
   const latestJob = getLatestKnowledgeJob(userId, "distillate", key);
 
-  // Aktueller Quell-Hash für die Staleness-Bestimmung (auch wenn die Quelle
-  // lokal-only ist und damit gerade nicht freigegeben wäre). Direkt aus dem
+  // Aktueller Quell-Hash für die Staleness-Bestimmung. Direkt aus dem
   // kanonischen Transkript berechnet – ohne vollständige Quellen-Enumeration.
   let sourceHash: string | null = null;
   if (isAudio && canonical.hasTranscript && canonical.text) {
@@ -345,13 +330,11 @@ export function getMitschnittNoteView(userId: string, noteId: string): Knowledge
       segments: canonical.segments,
     });
   }
-  const sourceLocalOnly = privacy.localOnly;
   const fresh = Boolean(distillate && sourceHash && distillate.inputSha256 === sourceHash);
 
   let blockReason: string | null = null;
   if (!isMitschnitt) blockReason = "NOT_A_MITSCHNITT";
   else if (!canonical.hasTranscript || !canonical.text) blockReason = "TRANSCRIPT_NOT_READY";
-  else if (sourceLocalOnly && !includeLocalOnly) blockReason = "LOCAL_ONLY_EXCLUDED";
   else if (!settings.aiProvider) blockReason = "AI_PROVIDER_NOT_SET";
   else if (!settings.hasAiKey) blockReason = "AI_KEY_MISSING";
 
@@ -412,14 +395,6 @@ export async function evaluateNote(
     throw error(409, "TRANSCRIPT_NOT_READY", "Für diese Notiz liegt noch kein Transkript vor.");
   }
   const settings = getKnowledgeSettings(userId);
-  const privacy = getNotePrivacy(userId, noteId);
-  if (privacy.localOnly && !settings.includeLocalOnly) {
-    throw error(
-      409,
-      "LOCAL_ONLY_EXCLUDED",
-      "Diese Aufnahme ist lokal-only. Bitte zuerst „Lokal-only Quellen einbeziehen“ in den Wissens-Einstellungen aktivieren."
-    );
-  }
   if (!settings.aiProvider) {
     throw new AiFailure({
       code: "AI_PROVIDER_NOT_SET",
@@ -511,7 +486,7 @@ export function getKnowledgeSourceView(userId: string, sourceKey: string): Knowl
   if (!isKnowledgeSourceKey(sourceKey)) {
     throw error(400, "KNOWLEDGE_SOURCE_KEY_INVALID", "Ungültiger Quellenschlüssel.");
   }
-  const source = getKnowledgeSourceByKey(userId, sourceKey, { includeLocalOnly: true });
+  const source = getKnowledgeSourceByKey(userId, sourceKey);
   if (!source) throw error(404, "KNOWLEDGE_SOURCE_NOT_FOUND", "Quelle nicht gefunden.");
   return buildKnowledgeSourceView(source);
 }
@@ -574,10 +549,9 @@ export function getAiWikiPageView(userId: string, rawPagePath: string): Knowledg
     };
   }
 
-  const settings = getKnowledgeSettings(userId);
   const storedPage = readWikiPages(userId)[safe] ?? null;
   const pageCorrections = readCorrections(userId).filter((correction) => correction.pagePath === safe);
-  const context = buildWikiContext(userId, settings.includeLocalOnly);
+  const context = buildWikiContext(userId);
   const liveEntity = context.entities.find((entity) => entityWikiPath(entity) === safe) ?? null;
   const latestJob = getLatestKnowledgeJob(userId, "wiki", safe);
   const auditCorrections = sortedCorrections(pageCorrections);
@@ -742,14 +716,6 @@ export async function proposeKnowledgeCorrection(
       "Für diese Seite liegt noch keine KI-Wiki-Seite vor. Bitte zuerst die Seite generieren."
     );
   }
-  // Lokal-only-Schutz gilt auch für den Korrektur-Aufruf: Belege und
-  // Blockinhalte aus nicht freigegebenen Quellen dürfen nicht an die Cloud-KI
-  // gehen. `add` sendet keinen Blocktext; `replace` braucht den Block und wird
-  // daher blockiert, wenn er eine nicht freigegebene Quelle belegt.
-  const settings = getKnowledgeSettings(userId);
-  const eligibleSourceKeys = new Set(
-    collectKnowledgeSources(userId, settings.includeLocalOnly).sources.map((source) => source.key)
-  );
   const existingCorrections = readCorrections(userId).filter((correction) => correction.pagePath === safe);
   const accepted = existingCorrections.filter((correction) => correction.status === "accepted");
   const rendered = applyAcceptedCorrections(
@@ -788,25 +754,13 @@ export async function proposeKnowledgeCorrection(
         "Die Auswahl kommt im aktuellen Block nicht vor. Bitte Text innerhalb des Blocks markieren."
       );
     }
-    if (found.citations.some((citation) => !eligibleSourceKeys.has(citation.sourceKey))) {
-      throw error(
-        409,
-        "LOCAL_ONLY_EXCLUDED",
-        "Dieser Block belegt eine lokal-only Quelle. Bitte zuerst „Lokal-only Quellen einbeziehen“ aktivieren."
-      );
-    }
     block = { id: found.id, label: found.label ?? null, text: found.text };
     selectedText = selected;
     originalText = found.text;
     storedBlockId = found.id;
   } else {
     const blockId = typeof input.blockId === "string" ? input.blockId.trim() : "";
-    const candidate = blockId ? renderedBlocks.find((entry) => entry.id === blockId) : undefined;
-    // Als Kontext nur Blöcke senden, deren Belege aktuell freigegeben sind.
-    const found =
-      candidate && candidate.citations.every((citation) => eligibleSourceKeys.has(citation.sourceKey))
-        ? candidate
-        : undefined;
+    const found = blockId ? renderedBlocks.find((entry) => entry.id === blockId) : undefined;
     if (found) {
       block = { id: found.id, label: found.label ?? null, text: found.text };
       originalText = found.text;
@@ -817,11 +771,9 @@ export async function proposeKnowledgeCorrection(
     }
   }
 
-  const eligibleCitations = renderedBlocks
-    .flatMap((candidate) => candidate.citations)
-    .filter((citation) => eligibleSourceKeys.has(citation.sourceKey));
+  const allCitations = renderedBlocks.flatMap((candidate) => candidate.citations);
   const blockCitations = block ? renderedBlocks.find((candidate) => candidate.id === block?.id)?.citations ?? [] : [];
-  const evidenceSource = blockCitations.length > 0 ? blockCitations : eligibleCitations.slice(0, 12);
+  const evidenceSource = blockCitations.length > 0 ? blockCitations : allCitations.slice(0, 12);
   const evidence = evidenceSource.map((citation) => ({
     sourceTitle: citation.sourceTitle,
     sourceDate: citation.sourceDate,
@@ -1006,9 +958,8 @@ export function getKnowledgeGraph(userId: string, query: KnowledgeGraphQuery): K
   }
   const sourceFilter = typeof query.source === "string" && query.source.trim() ? query.source.trim() : null;
 
-  const settings = getKnowledgeSettings(userId);
-  const collection = collectKnowledgeSources(userId, settings.includeLocalOnly);
-  const eligibleKeys = new Set(collection.sources.map((source) => source.key));
+  const collection = collectKnowledgeSources(userId);
+  const eligibleKeys = new Set(collection.map((source) => source.key));
   const distillates = Object.values(readDistillates(userId))
     .filter((distillate) => eligibleKeys.has(distillate.sourceKey))
     .sort(compareDistillatesForGraph);

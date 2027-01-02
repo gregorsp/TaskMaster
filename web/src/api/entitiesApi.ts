@@ -48,7 +48,6 @@ export interface EntityAiSettings {
   analysisProvider: AiProvider;
   autoThreshold: number;
   questionThreshold: number;
-  includeLocalOnly: boolean;
   externalProviders: AiProvider[];
   updatedAt: string | null;
 }
@@ -58,7 +57,6 @@ export interface EntitySettingsPatch {
   analysisProvider?: AiProvider;
   autoThreshold?: number;
   questionThreshold?: number;
-  includeLocalOnly?: boolean;
   externalProviders?: Array<"gemini" | "deepseek">;
 }
 
@@ -86,6 +84,10 @@ export interface EffectiveEntityMention {
   id: string;
   rawPath: string;
   surface: string;
+  /** Wörtliches Belegzitat aus der Quelle (Bestandsdaten beim Snapshot nachgetragen). */
+  quote: string | null;
+  /** true, wenn sich die Quelle seit der Analyse geändert hat. */
+  quoteStale: boolean;
   confidence: number;
   provider: AiProvider;
   model: string;
@@ -130,6 +132,10 @@ export interface EntityQuestionOccurrenceDto {
   sourceTitle: string | null;
   sourceDate: string | null;
   surface: string;
+  /** Wörtliches Belegzitat aus der Quelle (Bestandsdaten beim Snapshot nachgetragen). */
+  quote: string | null;
+  /** true, wenn sich die Quelle seit der Analyse geändert hat. */
+  quoteStale: boolean;
   confidence: number;
   provider: AiProvider;
   model: string;
@@ -186,7 +192,6 @@ export interface EntitySnapshot {
     analyzed: number;
     pending: number;
     failed: number;
-    localOnlyExcluded: number;
     entities: number;
     explicitEntities: number;
     aiEntities: number;
@@ -205,7 +210,8 @@ export interface EntitySnapshot {
 }
 
 export type EntityQuestionAnswer =
-  | { action: "merge" | "separate" | "accept" | "ignore" | "later" }
+  | { action: "merge"; targetEntityId?: string }
+  | { action: "separate" | "accept" | "ignore" | "later" }
   | { action: "type"; type: EntityType };
 
 export interface ManualEntityInput {
@@ -353,6 +359,12 @@ const ENTITY_ERROR_MESSAGES: Record<string, string> = {
     "Kein Modell für die Entitätserkennung verfügbar. Bitte oben unter KI ein globales Modell wählen.",
   ENTITY_NOTE_TOO_LONG: "Der Hinweis darf höchstens 1000 Zeichen lang sein.",
   ENTITY_QUESTION_RESOLVED: "Diese Frage ist bereits entschieden.",
+  ENTITY_TARGET_MISSING: "Die Ziel-Entität existiert nicht mehr.",
+  ENTITY_TARGET_MISMATCH:
+    "Die Ziel-Entität hat einen anderen Typ. Nur Entitäten desselben Typs können zusammengeführt werden.",
+  ENTITY_TARGET_IGNORED:
+    "Die Ziel-Entität ist ignoriert. Bitte zuerst das Ignorieren aufheben.",
+  ENTITY_ANSWER_INVALID: "Diese Antwort ist für die Frage nicht gültig.",
 };
 
 /** Fehlermeldung der Entitäts-API lesen (Servermeldung hat Vorrang). */

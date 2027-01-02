@@ -45,7 +45,6 @@ const settingsPatchSchema = z
   .object({
     autoEvaluateMitschnitte: z.boolean().optional(),
     autoMaintainWiki: z.boolean().optional(),
-    includeLocalOnly: z.boolean().optional(),
   })
   .strict();
 

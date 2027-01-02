@@ -36,7 +36,6 @@ const settingsPatchSchema = z
     analysisProvider: aiProviderSchema.optional(),
     autoThreshold: z.number().int().min(1).max(100).optional(),
     questionThreshold: z.number().int().min(1).max(100).optional(),
-    includeLocalOnly: z.boolean().optional(),
     externalProviders: z.array(z.enum(["gemini", "deepseek"])).max(2).optional(),
   })
   .strict();
@@ -66,9 +65,14 @@ const answerSchema = z
   .object({
     action: z.enum(["merge", "separate", "accept", "type", "ignore", "later"]),
     type: entityTypeSchema.optional(),
+    /** Nur bei action=merge: abweichende, bestehende Ziel-Entität desselben Typs. */
+    targetEntityId: z.string().trim().min(1).max(200).optional(),
   })
   .refine((value) => value.action !== "type" || value.type !== undefined, {
     message: "Für action=type muss ein Typ angegeben werden.",
+  })
+  .refine((value) => value.targetEntityId === undefined || value.action === "merge", {
+    message: "targetEntityId ist nur bei action=merge erlaubt.",
   });
 
 const questionNoteSchema = z.object({
@@ -77,6 +81,11 @@ const questionNoteSchema = z.object({
 
 function parseAnswer(input: z.infer<typeof answerSchema>): EntityQuestionAnswer {
   if (input.action === "type") return { action: "type", type: input.type! };
+  if (input.action === "merge") {
+    return input.targetEntityId
+      ? { action: "merge", targetEntityId: input.targetEntityId }
+      : { action: "merge" };
+  }
   return { action: input.action };
 }
 

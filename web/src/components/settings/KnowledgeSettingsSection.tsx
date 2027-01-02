@@ -10,7 +10,6 @@ import {
   DialogContent,
   DialogContentText,
   DialogTitle,
-  Divider,
   FormControlLabel,
   LinearProgress,
   Link,
@@ -31,7 +30,7 @@ import { AI_PROVIDER_LABELS } from "../../api/aiModelsApi";
 import { getApiErrorMessage } from "../../api/apiError";
 import { useNotify } from "../../context/NotifyContext";
 
-type SettingKey = "autoEvaluateMitschnitte" | "autoMaintainWiki" | "includeLocalOnly";
+type SettingKey = "autoEvaluateMitschnitte" | "autoMaintainWiki";
 
 const LOAD_ERROR_FALLBACK = "Wissens-Einstellungen konnten nicht geladen werden.";
 const SAVE_ERROR_FALLBACK = "Einstellung konnte nicht gespeichert werden.";
@@ -45,9 +44,6 @@ const STATUS_POLL_INTERVAL_MS = 3000;
  *   über den Umfang.
  * - `autoMaintainWiki` aktiviert die Entitäts-KI, pflegt KI-Wissensseiten und
  *   kompiliert das Wiki gebündelt.
- * - `includeLocalOnly` ist das ausdrückliche Opt-in für lokal-only Quellen und
- *   mit der Entitäts-KI geteilt. Es gibt kein lokales Text-LLM; lokale
- *   Transkripte gehen nur mit diesem Opt-in an die Cloud-KI.
  *
  * Ist mindestens ein Automatik-Schalter aktiv, wird der Status (ausstehende/
  * laufende Quellen) alle ~3 s abgefragt, solange Arbeit aussteht. Fehler dieser
@@ -94,9 +90,8 @@ export function KnowledgeSettingsSection() {
     void load();
   }, [load]);
 
-  // Der Lokal-only-Schalter ist mit der Entitäts-KI geteilt, der Wiki-Schalter
-  // wirkt auf deren Aktivierung. Änderungen im Abschnitt „KI-Entitätserkennung“
-  // spiegeln sich hier ohne Neuladen wider.
+  // Der Wiki-Schalter wirkt auf die Aktivierung der Entitäts-KI. Änderungen im
+  // Abschnitt „KI-Entitätserkennung“ spiegeln sich hier ohne Neuladen wider.
   useEffect(() => {
     const handler = (event: Event) => {
       const detail = (event as CustomEvent<{ source?: string }>).detail;
@@ -183,19 +178,12 @@ export function KnowledgeSettingsSection() {
             : "Automatische Auswertung neuer Quellen ausgeschaltet.",
           checked ? "success" : "info"
         );
-      } else if (key === "autoMaintainWiki") {
+      } else {
         notify(
           checked
             ? "KI-Wiki-Automatik eingeschaltet – Entitäts-KI, KI-Seiten und Wiki werden im Hintergrund gepflegt; die Schwellen bleiben unverändert."
             : "KI-Wiki-Automatik ausgeschaltet.",
           checked ? "success" : "info"
-        );
-      } else {
-        notify(
-          checked
-            ? "Lokal-only Quellen werden in die KI-Auswertung einbezogen."
-            : "Lokal-only Quellen werden von der KI-Auswertung ausgeschlossen.",
-          checked ? "warning" : "info"
         );
       }
       // Entitäts-KI-Abschnitt über geänderte geteilte Werte/Wiki-Automatik informieren.
@@ -227,9 +215,7 @@ export function KnowledgeSettingsSection() {
     if (!mountedRef.current) return;
     if (current) {
       setStatus(current);
-      // Ausstehend sind unverarbeitete/zurückgebliebene Quellen; lokal-only
-      // ausgeschlossene Quellen werden nicht mitgezählt und nicht als "wird
-      // ausgewertet" angekündigt.
+      // Ausstehend sind unverarbeitete/zurückgebliebene Quellen.
       const eligibleOutstanding = Math.max(0, current.sourcesEligible - current.distilled);
       const outstanding = Math.max(current.pending, eligibleOutstanding);
       if (outstanding > 0) {
@@ -507,9 +493,6 @@ export function KnowledgeSettingsSection() {
                   >
                     Quellen: {status.distilled} von {status.sourcesEligible} ausgewertet
                     {status.stale > 0 ? ` · ${status.stale} veraltet` : ""}
-                    {status.localOnlyExcluded > 0
-                      ? ` · ${status.localOnlyExcluded} lokal-only ausgeschlossen (insgesamt ${status.sourcesTotal})`
-                      : ""}
                     {settings.autoMaintainWiki
                       ? ` · KI-Seiten: ${status.wikiGenerated}${
                           status.wikiStale > 0 ? ` (${status.wikiStale} veraltet)` : ""
@@ -532,37 +515,6 @@ export function KnowledgeSettingsSection() {
             </Box>
           )}
 
-          <Divider sx={{ my: 2 }} />
-
-          <FormControlLabel
-            control={
-              <Switch
-                checked={settings.includeLocalOnly}
-                onChange={(event) => void toggle("includeLocalOnly", event.target.checked)}
-                disabled={busy !== null}
-                inputProps={{
-                  "aria-label": "Lokal-only Quellen in KI-Auswertung einbeziehen",
-                }}
-              />
-            }
-            label="Lokal-only Quellen in KI-Auswertung einbeziehen"
-          />
-          <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 1.5 }}>
-            Standardmäßig aus: Transkripte von Aufnahmen mit der Kennzeichnung „Nur lokal“ bleiben
-            von der KI-Auswertung ausgeschlossen. Der Schalter ist mit der Entitäts-KI geteilt und
-            gilt auch für die Entitätserkennung.
-          </Typography>
-          <Alert severity="warning" variant="outlined">
-            <strong>Datenschutz:</strong> Mit dem Einschalten werden auch lokal-only Transkripte an
-            den Cloud-KI-Anbieter übertragen und verlassen damit dein Homelab. Es gibt kein lokales
-            Text-LLM; die Transkription bleibt unabhängig davon lokal möglich.
-          </Alert>
-          {settings.includeLocalOnly && (
-            <Alert severity="warning" sx={{ mt: 1 }}>
-              Lokal-only Transkripte werden jetzt zur KI-Auswertung an {providerName} übertragen.
-            </Alert>
-          )}
-
           {loadError && (
             <Alert
               severity="warning"
@@ -577,15 +529,6 @@ export function KnowledgeSettingsSection() {
             </Alert>
           )}
 
-          {settings.includeLocalOnly && (
-            <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1.5 }}>
-              Hinweis: Der Schalter „Lokal-only Quellen einbeziehen“ im Abschnitt
-              „KI-Entitätserkennung“ steuert denselben Wert.{" "}
-              <Link href="#entity-recognition" underline="hover">
-                Zur Entitätserkennung
-              </Link>
-            </Typography>
-          )}
         </Box>
       )}
 

@@ -58,7 +58,7 @@ async function main() {
   check("Server erreichbar (/api/health)", Boolean(health));
   if (!health) return;
 
-  check("Schema-Version 29", health.schemaVersion === 29, `schemaVersion=${health.schemaVersion}`);
+  check("Schema-Version 30", health.schemaVersion === 30, `schemaVersion=${health.schemaVersion}`);
   check("keine offene Migration", health.migrationRequired === false);
   check("Status ok", health.status === "ok", String(health.status));
 

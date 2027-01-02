@@ -255,7 +255,7 @@ async function saveDistillate(
   units: DistilledUnit[]
 ): Promise<{ sourceKey: string; distillate: KnowledgeDistillate }> {
   const sourceKey = `note:${noteId}`;
-  const source = getKnowledgeSourceByKey(userId, sourceKey, { includeLocalOnly: true });
+  const source = getKnowledgeSourceByKey(userId, sourceKey);
   if (!source) throw new Error(`Quelle ${sourceKey} fehlt`);
   const distillate: KnowledgeDistillate = {
     sourceKey,
@@ -275,7 +275,6 @@ async function saveDistillate(
     occasion: null,
     topics: [],
     units,
-    localOnly: false,
   };
   await mutateDistillates(userId, (items) => {
     items[sourceKey] = distillate;

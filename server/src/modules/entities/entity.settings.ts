@@ -14,7 +14,6 @@ export interface EntityAiSettings {
   analysisProvider: AiProvider;
   autoThreshold: number;
   questionThreshold: number;
-  includeLocalOnly: boolean;
   externalProviders: AiProvider[];
   updatedAt: string | null;
 }
@@ -25,7 +24,6 @@ export function defaultEntityAiSettings(): EntityAiSettings {
     analysisProvider: "gwdg",
     autoThreshold: 80,
     questionThreshold: 40,
-    includeLocalOnly: false,
     externalProviders: [],
     updatedAt: null,
   };
@@ -61,7 +59,6 @@ export function getEntityAiSettings(userId: string): EntityAiSettings {
       analysisProvider: isAiProvider(row.analysisProvider) ? row.analysisProvider : "gwdg",
       autoThreshold: row.autoThreshold,
       questionThreshold: row.questionThreshold,
-      includeLocalOnly: Boolean(row.includeLocalOnly),
       externalProviders: parseExternalProviders(row.externalProvidersJson),
       updatedAt:
         typeof row.updatedAt === "number" && Number.isFinite(row.updatedAt)
@@ -115,7 +112,6 @@ export function saveEntityAiSettings(userId: string, next: EntityAiSettings): En
     analysisProvider: next.analysisProvider,
     autoThreshold: next.autoThreshold,
     questionThreshold: next.questionThreshold,
-    includeLocalOnly: next.includeLocalOnly ? 1 : 0,
     externalProvidersJson: JSON.stringify(next.externalProviders),
     updatedAt: now.getTime(),
   };

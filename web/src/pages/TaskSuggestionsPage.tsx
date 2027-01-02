@@ -8,6 +8,7 @@ import {
   CircularProgress,
   Link as MuiLink,
   Paper,
+  Skeleton,
   Stack,
   Typography,
 } from "@mui/material";
@@ -31,6 +32,8 @@ import { listContexts, type TaskContext } from "../api/contextsApi";
 import type { CreateTaskInput } from "../api/tasksApi";
 import { getApiErrorMessage } from "../api/apiError";
 import { useNotify } from "../context/NotifyContext";
+import { useActivity } from "../context/ActivityContext";
+import { BusyArea } from "../components/common/BusyArea";
 import { Markdown } from "../components/common/Markdown";
 import { TaskForm, type TaskFormPrefill } from "../components/tasks/TaskForm";
 import { STATUS_LABELS } from "../components/tasks/gtd";
@@ -187,6 +190,25 @@ function OwnerHint({ owner }: { owner: string | null | undefined }) {
       <strong>Verantwortlich laut Quelle (Hinweis):</strong> {value} – die Aufgabe wird dir
       zugewiesen.
     </Typography>
+  );
+}
+
+/** Lokaler Lade-Platzhalter, solange die erste Vorschlagsliste geladen wird. */
+function SuggestionsSkeleton() {
+  return (
+    <Stack spacing={2} aria-hidden="true">
+      {[0, 1, 2].map((index) => (
+        <Paper key={index} variant="outlined" sx={{ p: { xs: 1.5, sm: 2 }, borderRadius: 2 }}>
+          <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1.25 }}>
+            <Skeleton variant="rounded" width={72} height={24} />
+            <Skeleton variant="text" width="38%" height={28} />
+          </Stack>
+          <Skeleton variant="text" width="80%" />
+          <Skeleton variant="text" width="55%" />
+          <Skeleton variant="rounded" height={56} sx={{ mt: 1 }} />
+        </Paper>
+      ))}
+    </Stack>
   );
 }
 
@@ -351,6 +373,15 @@ function SuggestionCard({
  */
 export function TaskSuggestionsPage() {
   const notify = useNotify();
+  const {
+    activities,
+    isAreaBusy,
+    lastCompletedAt,
+    refresh: refreshActivity,
+  } = useActivity();
+  const activityBusy = isAreaBusy("suggestions");
+  const suggestionsActivity =
+    activities.find((activity) => activity.area === "suggestions") ?? null;
   const [list, setList] = useState<TaskSuggestionList | null>(null);
   const [categories, setCategories] = useState<Category[]>([]);
   const [contexts, setContexts] = useState<TaskContext[]>([]);
@@ -366,6 +397,11 @@ export function TaskSuggestionsPage() {
 
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
+  const rejectingRef = useRef(false);
+  const retryingRef = useRef(false);
+  const busyRef = useRef(false);
+  const wasActivityBusyRef = useRef(activityBusy);
+  const previousCompletedAtRef = useRef<string | null>(lastCompletedAt);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -422,6 +458,36 @@ export function TaskSuggestionsPage() {
     };
   }, [load]);
 
+  // Cross-Device: Endet die Vorschlags-Verarbeitung (oder wurde sie zwischen
+  // zwei Abfragen abgeschlossen), die Liste still nachladen, damit auf einem
+  // anderen Gerät erzeugte Vorschläge erscheinen. Ein gemeinsamer Durchlauf
+  // verhindert doppelte Abfragen, wenn Busy-Ende und `lastCompletedAt`
+  // zusammenfallen.
+  useEffect(() => {
+    const wasBusy = wasActivityBusyRef.current;
+    const previousCompletedAt = previousCompletedAtRef.current;
+    wasActivityBusyRef.current = activityBusy;
+    previousCompletedAtRef.current = lastCompletedAt;
+    if (wasBusy && !activityBusy) {
+      void load("silent");
+      return;
+    }
+    if (lastCompletedAt && lastCompletedAt !== previousCompletedAt && !activityBusy) {
+      void load("silent");
+    }
+  }, [activityBusy, lastCompletedAt, load]);
+
+  // Übernahme-Dialoge liegen außerhalb der BusyArea und wären während einer
+  // (auch fremden) Verarbeitung sonst weiter bedienbar. Wird der Bereich belegt,
+  // schließen wir offene Dialoge; lokale Übernahmen lösen selbst keine
+  // Suggestions-Aktivität aus, sodass dadurch kein laufender Vorgang abbricht.
+  useEffect(() => {
+    if (!activityBusy) return;
+    setCreateSuggestion(null);
+    setUpdateSuggestion(null);
+    setCommentSuggestion(null);
+  }, [activityBusy]);
+
   // Kategorien/Kontexte für die Anzeige der KI-Felder (IDs → Namen).
   useEffect(() => {
     let cancelled = false;
@@ -472,6 +538,7 @@ export function TaskSuggestionsPage() {
   }, [list]);
 
   const handleAccept = useCallback((suggestion: TaskSuggestion) => {
+    if (busyRef.current) return;
     if (suggestion.action === "create_task") setCreateSuggestion(suggestion);
     else if (suggestion.action === "update_task") setUpdateSuggestion(suggestion);
     else if (suggestion.action === "comment_task") setCommentSuggestion(suggestion);
@@ -479,7 +546,8 @@ export function TaskSuggestionsPage() {
 
   const handleReject = useCallback(
     async (suggestion: TaskSuggestion) => {
-      if (rejectingId !== null) return;
+      if (rejectingRef.current || busyRef.current) return;
+      rejectingRef.current = true;
       setRejectingId(suggestion.id);
       setActionError(null);
       try {
@@ -497,16 +565,18 @@ export function TaskSuggestionsPage() {
         notify(message, "error");
         await load("silent");
       } finally {
+        rejectingRef.current = false;
         if (mountedRef.current) setRejectingId(null);
       }
     },
-    [load, notify, rejectingId]
+    [load, notify]
   );
 
   const handleRetry = useCallback(
     async (sourceKey?: string) => {
       const key = sourceKey ?? ALL_RETRY_KEY;
-      if (retrying !== null) return;
+      if (retryingRef.current || busyRef.current) return;
+      retryingRef.current = true;
       setRetrying(key);
       setActionError(null);
       try {
@@ -518,6 +588,10 @@ export function TaskSuggestionsPage() {
             : "Kein neuer Abgleich nötig – der Stand ist aktuell oder bereits eingereiht.",
           result.queued > 0 ? "success" : "info"
         );
+        // Der Server leitet den Suggestions-Busy-Status aus den neu
+        // eingereihten Knowledge-Jobs ab; sofort nachfragen, statt bis zum
+        // nächsten Activity-Poll zu warten.
+        void refreshActivity();
         await load("silent");
       } catch (err) {
         if (!mountedRef.current) return;
@@ -529,15 +603,21 @@ export function TaskSuggestionsPage() {
         notify(message, "error");
         await load("silent");
       } finally {
+        retryingRef.current = false;
         if (mountedRef.current) setRetrying(null);
       }
     },
-    [load, notify, retrying]
+    [load, notify, refreshActivity]
   );
 
   const handleSubmitCreateSuggestion = useCallback(
     async (input: CreateTaskInput) => {
       if (!createSuggestion) return;
+      if (busyRef.current) {
+        throw new Error(
+          "Die Vorschläge werden gerade verarbeitet. Bitte warte, bis der Vorgang abgeschlossen ist."
+        );
+      }
       await acceptTaskSuggestion(createSuggestion.id, {
         fields: input as unknown as Record<string, unknown>,
       });
@@ -564,6 +644,30 @@ export function TaskSuggestionsPage() {
 
   const initialLoading = loading && !list;
   const showLoadErrorOnly = !loading && !list && Boolean(loadError);
+
+  // Lokale Lade-/Aktionszustände und die (auch geräteübergreifende)
+  // Verarbeitung im Bereich „suggestions“ sperren und dimmen die Liste, statt
+  // einen globalen Overlay zu zeigen.
+  const busy = Boolean(
+    initialLoading ||
+      loading ||
+      refreshing ||
+      retrying !== null ||
+      rejectingId !== null ||
+      activityBusy
+  );
+  busyRef.current = busy;
+  const busyLabel = loading
+    ? "Vorschläge werden geladen …"
+    : refreshing
+      ? "Wird aktualisiert …"
+      : retrying !== null
+        ? "Erneut versuchen …"
+        : rejectingId !== null
+          ? "Vorschlag wird verworfen …"
+          : activityBusy
+            ? suggestionsActivity?.label ?? "To-do-Vorschläge werden erzeugt …"
+            : undefined;
 
   return (
     <Box sx={{ maxWidth: 1080, mx: "auto" }}>
@@ -621,7 +725,7 @@ export function TaskSuggestionsPage() {
             refreshing ? <CircularProgress size={14} color="inherit" /> : <RefreshIcon />
           }
           onClick={() => void load("manual")}
-          disabled={loading || refreshing}
+          disabled={busy}
           sx={{ flexShrink: 0 }}
         >
           Aktualisieren
@@ -643,7 +747,7 @@ export function TaskSuggestionsPage() {
               color="inherit"
               size="small"
               onClick={() => void load("manual")}
-              disabled={loading || refreshing}
+              disabled={busy}
             >
               Erneut versuchen
             </Button>
@@ -653,191 +757,186 @@ export function TaskSuggestionsPage() {
         </Alert>
       )}
 
-      {initialLoading && (
-        <Stack
-          direction="row"
-          spacing={1.5}
-          alignItems="center"
-          role="status"
-          aria-live="polite"
-          sx={{ py: 4, color: "text.secondary" }}
-        >
-          <CircularProgress size={20} />
-          <Typography variant="body2">Aufgaben-Vorschläge werden geladen…</Typography>
-        </Stack>
-      )}
+      <BusyArea busy={busy} label={busyLabel} block>
+        {initialLoading && <SuggestionsSkeleton />}
 
-      {showLoadErrorOnly && (
-        <Alert
-          severity="error"
-          action={
-            <Button color="inherit" size="small" onClick={() => void load("initial")}>
-              Erneut versuchen
-            </Button>
-          }
-        >
-          {loadError}
-        </Alert>
-      )}
-
-      {list && (
-        <>
-          {list.failed.length > 0 && (
-            <Box
-              component="section"
-              aria-labelledby="task-suggestion-failures-heading"
-              sx={{ mb: 3 }}
-            >
-              <Stack
-                direction="row"
-                spacing={1}
-                alignItems="center"
-                justifyContent="space-between"
-                flexWrap="wrap"
-                useFlexGap
-                sx={{ mb: 1 }}
+        {showLoadErrorOnly && (
+          <Alert
+            severity="error"
+            action={
+              <Button
+                color="inherit"
+                size="small"
+                onClick={() => void load("initial")}
+                disabled={busy}
               >
-                <Typography id="task-suggestion-failures-heading" variant="subtitle1" fontWeight={600}>
-                  Fehler beim Abgleich
-                </Typography>
-                {list.failed.length > 1 && (
-                  <Button
-                    size="small"
-                    variant="outlined"
-                    color="error"
-                    onClick={() => void handleRetry()}
-                    loading={retrying === ALL_RETRY_KEY}
-                    disabled={retrying !== null}
-                  >
-                    Alle erneut versuchen
-                  </Button>
-                )}
-              </Stack>
-              <Stack spacing={1}>
-                {list.failed.map((failure) => (
-                  <Alert
-                    key={failure.sourceKey}
-                    severity="error"
-                    variant="outlined"
-                    action={
-                      <Button
-                        color="inherit"
-                        size="small"
-                        onClick={() => void handleRetry(failure.sourceKey)}
-                        loading={retrying === failure.sourceKey}
-                        disabled={retrying !== null}
-                      >
-                        Erneut versuchen
-                      </Button>
-                    }
-                  >
-                    <Typography variant="subtitle2" fontWeight={600} component="div" sx={{ overflowWrap: "anywhere" }}>
-                      {failure.sourceTitle?.trim() || failure.sourceKey}
-                    </Typography>
-                    <Typography variant="body2" component="div" sx={{ mt: 0.25, overflowWrap: "anywhere" }}>
-                      {failure.error}
-                    </Typography>
-                    {(failure.sourceDate || failure.failedAt) && (
-                      <Typography variant="caption" color="text.secondary" component="div" sx={{ mt: 0.5 }}>
-                        {[
-                          failure.sourceDate ? formatDay(failure.sourceDate) : null,
-                          failure.failedAt ? `Stand ${formatDateTime(failure.failedAt)}` : null,
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </Typography>
-                    )}
-                  </Alert>
-                ))}
-              </Stack>
-            </Box>
-          )}
+                Erneut versuchen
+              </Button>
+            }
+          >
+            {loadError}
+          </Alert>
+        )}
 
-          {groups.length === 0 ? (
-            <Paper variant="outlined" sx={{ p: { xs: 3, sm: 5 }, textAlign: "center", borderRadius: 2 }}>
-              <TaskAltIcon sx={{ fontSize: 40, color: "text.secondary" }} />
-              <Typography variant="h6" sx={{ mt: 1 }}>
-                Keine offenen Aufgaben-Vorschläge
-              </Typography>
-              <Typography variant="body2" color="text.secondary" sx={{ mt: 0.75, maxWidth: 560, mx: "auto", lineHeight: 1.6 }}>
-                Sobald die KI aus Notizen, Meditationen, Tagebuch oder Vault neue To-dos erkennt,
-                erscheinen sie hier zur Entscheidung.
-              </Typography>
-            </Paper>
-          ) : (
-            <Stack spacing={3}>
-              {groups.map((group) => (
-                <Paper
-                  key={group.sourceKey}
-                  component="section"
-                  variant="outlined"
-                  aria-label={`Vorschläge aus ${group.sourceTitle?.trim() || group.sourceKey}`}
-                  sx={{ p: { xs: 1.5, sm: 2 }, borderRadius: 2 }}
+        {list && (
+          <>
+            {list.failed.length > 0 && (
+              <Box
+                component="section"
+                aria-labelledby="task-suggestion-failures-heading"
+                sx={{ mb: 3 }}
+              >
+                <Stack
+                  direction="row"
+                  spacing={1}
+                  alignItems="center"
+                  justifyContent="space-between"
+                  flexWrap="wrap"
+                  useFlexGap
+                  sx={{ mb: 1 }}
                 >
-                  <Stack
-                    direction="row"
-                    spacing={1}
-                    alignItems="center"
-                    flexWrap="wrap"
-                    useFlexGap
-                    sx={{ mb: 1.25 }}
-                  >
-                    <Chip
+                  <Typography id="task-suggestion-failures-heading" variant="subtitle1" fontWeight={600}>
+                    Fehler beim Abgleich
+                  </Typography>
+                  {list.failed.length > 1 && (
+                    <Button
                       size="small"
                       variant="outlined"
-                      label={SOURCE_TYPE_LABELS[group.sourceType] ?? group.sourceType}
-                    />
-                    <Typography
-                      variant="subtitle1"
-                      fontWeight={600}
-                      component="h2"
-                      sx={{ minWidth: 0, overflowWrap: "anywhere" }}
+                      color="error"
+                      onClick={() => void handleRetry()}
+                      loading={retrying === ALL_RETRY_KEY}
+                      disabled={busy}
                     >
-                      {group.sourceTitle?.trim() || "Ohne Titel"}
-                    </Typography>
-                    {group.sourceDate && (
-                      <Typography variant="caption" color="text.secondary">
-                        {formatDay(group.sourceDate)}
+                      Alle erneut versuchen
+                    </Button>
+                  )}
+                </Stack>
+                <Stack spacing={1}>
+                  {list.failed.map((failure) => (
+                    <Alert
+                      key={failure.sourceKey}
+                      severity="error"
+                      variant="outlined"
+                      action={
+                        <Button
+                          color="inherit"
+                          size="small"
+                          onClick={() => void handleRetry(failure.sourceKey)}
+                          loading={retrying === failure.sourceKey}
+                          disabled={busy}
+                        >
+                          Erneut versuchen
+                        </Button>
+                      }
+                    >
+                      <Typography variant="subtitle2" fontWeight={600} component="div" sx={{ overflowWrap: "anywhere" }}>
+                        {failure.sourceTitle?.trim() || failure.sourceKey}
                       </Typography>
-                    )}
-                    {group.sourcePath && (
-                      <MuiLink
-                        component={RouterLink}
-                        to={group.sourcePath}
-                        underline="hover"
-                        sx={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 0.5,
-                          ml: { sm: "auto" },
-                          fontSize: "0.8125rem",
-                        }}
-                      >
-                        Quelle öffnen
-                        <OpenInNewIcon sx={{ fontSize: 16 }} />
-                      </MuiLink>
-                    )}
-                  </Stack>
-                  <Stack spacing={1.25}>
-                    {group.items.map((suggestion) => (
-                      <SuggestionCard
-                        key={suggestion.id}
-                        suggestion={suggestion}
-                        categoryNames={categoryNames}
-                        contextNames={contextNames}
-                        rejecting={rejectingId === suggestion.id}
-                        actionsDisabled={rejectingId !== null}
-                        onAccept={handleAccept}
-                        onReject={(item) => void handleReject(item)}
+                      <Typography variant="body2" component="div" sx={{ mt: 0.25, overflowWrap: "anywhere" }}>
+                        {failure.error}
+                      </Typography>
+                      {(failure.sourceDate || failure.failedAt) && (
+                        <Typography variant="caption" color="text.secondary" component="div" sx={{ mt: 0.5 }}>
+                          {[
+                            failure.sourceDate ? formatDay(failure.sourceDate) : null,
+                            failure.failedAt ? `Stand ${formatDateTime(failure.failedAt)}` : null,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </Typography>
+                      )}
+                    </Alert>
+                  ))}
+                </Stack>
+              </Box>
+            )}
+
+            {groups.length === 0 ? (
+              <Paper variant="outlined" sx={{ p: { xs: 3, sm: 5 }, textAlign: "center", borderRadius: 2 }}>
+                <TaskAltIcon sx={{ fontSize: 40, color: "text.secondary" }} />
+                <Typography variant="h6" sx={{ mt: 1 }}>
+                  Keine offenen Aufgaben-Vorschläge
+                </Typography>
+                <Typography variant="body2" color="text.secondary" sx={{ mt: 0.75, maxWidth: 560, mx: "auto", lineHeight: 1.6 }}>
+                  Sobald die KI aus Notizen, Meditationen, Tagebuch oder Vault neue To-dos erkennt,
+                  erscheinen sie hier zur Entscheidung.
+                </Typography>
+              </Paper>
+            ) : (
+              <Stack spacing={3}>
+                {groups.map((group) => (
+                  <Paper
+                    key={group.sourceKey}
+                    component="section"
+                    variant="outlined"
+                    aria-label={`Vorschläge aus ${group.sourceTitle?.trim() || group.sourceKey}`}
+                    sx={{ p: { xs: 1.5, sm: 2 }, borderRadius: 2 }}
+                  >
+                    <Stack
+                      direction="row"
+                      spacing={1}
+                      alignItems="center"
+                      flexWrap="wrap"
+                      useFlexGap
+                      sx={{ mb: 1.25 }}
+                    >
+                      <Chip
+                        size="small"
+                        variant="outlined"
+                        label={SOURCE_TYPE_LABELS[group.sourceType] ?? group.sourceType}
                       />
-                    ))}
-                  </Stack>
-                </Paper>
-              ))}
-            </Stack>
-          )}
-        </>
-      )}
+                      <Typography
+                        variant="subtitle1"
+                        fontWeight={600}
+                        component="h2"
+                        sx={{ minWidth: 0, overflowWrap: "anywhere" }}
+                      >
+                        {group.sourceTitle?.trim() || "Ohne Titel"}
+                      </Typography>
+                      {group.sourceDate && (
+                        <Typography variant="caption" color="text.secondary">
+                          {formatDay(group.sourceDate)}
+                        </Typography>
+                      )}
+                      {group.sourcePath && (
+                        <MuiLink
+                          component={RouterLink}
+                          to={group.sourcePath}
+                          underline="hover"
+                          sx={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 0.5,
+                            ml: { sm: "auto" },
+                            fontSize: "0.8125rem",
+                          }}
+                        >
+                          Quelle öffnen
+                          <OpenInNewIcon sx={{ fontSize: 16 }} />
+                        </MuiLink>
+                      )}
+                    </Stack>
+                    <Stack spacing={1.25}>
+                      {group.items.map((suggestion) => (
+                        <SuggestionCard
+                          key={suggestion.id}
+                          suggestion={suggestion}
+                          categoryNames={categoryNames}
+                          contextNames={contextNames}
+                          rejecting={rejectingId === suggestion.id}
+                          actionsDisabled={busy}
+                          onAccept={handleAccept}
+                          onReject={(item) => void handleReject(item)}
+                        />
+                      ))}
+                    </Stack>
+                  </Paper>
+                ))}
+              </Stack>
+            )}
+          </>
+        )}
+      </BusyArea>
 
       {createSuggestion && (
         <TaskForm

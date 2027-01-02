@@ -37,6 +37,10 @@ import {
 } from "../src/modules/entities/entity.analysis.js";
 import { ENTITY_REGISTRY_PATH } from "../src/modules/entities/entity.registry.js";
 import { getEntityAiSettings } from "../src/modules/entities/entity.settings.js";
+import {
+  buildEvidenceQuote,
+  resolveEvidenceQuote,
+} from "../src/modules/entities/entity.evidence.js";
 
 const PASSWORD = "entityai123456";
 
@@ -288,7 +292,7 @@ function insertTextNote(userId: string, input: { title: string; body: string; cr
 
 function insertAudioNote(
   userId: string,
-  input: { title: string; segments: Array<{ text: string; startMs: number; endMs: number }>; privacy?: "cloud" | "local_only" }
+  input: { title: string; segments: Array<{ text: string; startMs: number; endMs: number }> }
 ): { noteId: string; recordingId: string } {
   const noteId = uuid();
   const recordingId = uuid();
@@ -317,7 +321,6 @@ function insertAudioNote(
       filename: `${recordingId}.webm`,
       mimeType: "audio/webm",
       status: "done",
-      privacy: input.privacy ?? "cloud",
       startedAt: createdAt,
       createdAt,
     })
@@ -737,7 +740,11 @@ describe("KI-Entitätserkennung – Erkennung & Wiki", () => {
     expect(snap.entities.map((entity: any) => entity.name)).toEqual(["Cornelia Meyer"]);
     expect(snap.entities[0]).toMatchObject({ explicit: true, ai: false, count: 1 });
     expect(readDerivedFile(ownerId, "wiki/people/conny.md")).toBeNull();
-    expect(readDerivedFile(ownerId, "wiki/people/cornelia-meyer.md")).toContain("Keine KI");
+    const beforeMergePage = parseVaultMarkdown(
+      readDerivedFile(ownerId, "wiki/people/cornelia-meyer.md") as string
+    );
+    expect(beforeMergePage.frontmatter).toMatchObject({ origin: "explicit", source_count: 1 });
+    expect(beforeMergePage.body).not.toContain("KI-erkannt");
 
     const answer = await request("POST", `/api/vault/entities/questions/${question.id}/answer`, { action: "merge" });
     expect(answer.statusCode, JSON.stringify(answer.body)).toBe(200);
@@ -775,7 +782,8 @@ describe("KI-Entitätserkennung – Erkennung & Wiki", () => {
     expect(page.body).toContain("GWDG");
     expect(page.body).toContain("qwen3.6-35b-a3b");
     expect(page.body).toContain("74 %");
-    expect(page.body).toContain("1 explizit, 1 KI");
+    expect(page.frontmatter).toMatchObject({ months: ["2026-12"] });
+    expect(page.body).not.toContain("1 explizit, 1 KI");
     expect(page.body).toContain(meditation.path);
     expect(page.body).not.toContain("Keine KI");
     expect(readDerivedFile(ownerId, "wiki/people/index.md")).toContain("(1 explizit, 1 KI)");
@@ -907,7 +915,8 @@ describe("KI-Entitätserkennung – Erkennung & Wiki", () => {
     });
     const page = parseVaultMarkdown(readDerivedFile(ownerId, "wiki/themes/teamarbeit.md") as string);
     expect(page.frontmatter).toMatchObject({ source_count: 2, explicit_source_count: 1, ai_source_count: 1, ai_recognized: true });
-    expect(page.body).toContain("1 explizit, 1 KI");
+    expect(page.body).not.toContain("1 explizit, 1 KI");
+    expect(readDerivedFile(ownerId, "wiki/themes/index.md")).toContain("(1 explizit, 1 KI)");
     expect(page.body).toContain("KI-erkannt");
     expect(page.body).toContain(free.path);
     expect(page.body).toContain(explicit.path);
@@ -1020,7 +1029,10 @@ describe("KI-Entitätserkennung – Erkennung & Wiki", () => {
     const connyEntity = conny.body.entities.find((entity: any) => entity.name === "Conny");
     const corneliaEntity = cornelia.body.entities.find((entity: any) => entity.name === "Cornelia");
     expect(connyEntity).toMatchObject({ origin: "manual", ai: false, explicit: false });
-    expect(readDerivedFile(ownerId, "wiki/people/conny.md")).toContain("manuell");
+    const connyPage = parseVaultMarkdown(readDerivedFile(ownerId, "wiki/people/conny.md") as string);
+    expect(connyPage.frontmatter).toMatchObject({ origin: "manual", slug: "conny", source_count: 0, months: [] });
+    expect(connyPage.body).toContain("## Quellen");
+    expect(connyPage.body).not.toContain("KI-erkannt");
 
     const merged = await request("POST", `/api/vault/entities/${corneliaEntity.id}/merge`, {
       sourceIds: [connyEntity.id],
@@ -1030,7 +1042,14 @@ describe("KI-Entitätserkennung – Erkennung & Wiki", () => {
     expect(merged.body.entities).toHaveLength(1);
     expect(merged.body.entities[0]).toMatchObject({ name: "Cornelia Meyer", origin: "manual" });
     expect(merged.body.entities[0].aliases).toEqual(expect.arrayContaining(["Conny", "Corni", "Cornelia"]));
-    expect(readDerivedFile(ownerId, "wiki/people/cornelia-meyer.md")).toContain("manuell");
+    const mergedPage = parseVaultMarkdown(readDerivedFile(ownerId, "wiki/people/cornelia-meyer.md") as string);
+    expect(mergedPage.frontmatter).toMatchObject({
+      origin: "manual",
+      slug: "cornelia-meyer",
+      source_count: 0,
+      months: [],
+    });
+    expect(mergedPage.body).toContain("## Quellen");
     expect(readDerivedFile(ownerId, "wiki/people/conny.md")).toBeNull();
 
     const canonicalId = merged.body.entities[0].id;
@@ -1090,7 +1109,7 @@ describe("KI-Entitätserkennung – Erkennung & Wiki", () => {
 });
 
 describe("KI-Entitätserkennung – Datenschutz, Automatik & Neu-Analyse", () => {
-  it("analysiert local_only-Transkripte nur mit Opt-in und blendet KI-Daten danach wieder aus", async () => {
+  it("analysiert Transkripte ehemals lokal markierter Aufnahmen ohne Opt-in und lehnt das alte includeLocalOnly-Feld ab", async () => {
     const note = await writeEntry(ownerId, { title: "Normal", body: "Mira war da." });
     const recordingId = uuid();
     getDb()
@@ -1105,53 +1124,42 @@ describe("KI-Entitätserkennung – Datenschutz, Automatik & Neu-Analyse", () =>
         mimeType: "audio/ogg;codecs=opus",
         startedAt: new Date("2026-12-01T12:00:00.000Z"),
         createdAt: new Date("2026-12-01T12:00:00.000Z"),
-        privacy: "local_only",
       })
       .run();
     const transcript = await writeEntry(ownerId, {
       kind: "transcript",
-      title: "Geheimes Gespräch",
+      title: "Gespräch",
       body: "Ich habe mit Frau Geheim gesprochen.",
       recordingId,
     });
     net.extractions.set(note.path, { mentions: [mention("Mira", "person", 86)] });
     net.extractions.set(transcript.path, { mentions: [mention("Frau Geheim", "person", 88)] });
 
-    let snap = await enableAi();
-    expect(snap.summary).toMatchObject({ sourcesTotal: 1, analyzed: 1, localOnlyExcluded: 1 });
-    expect(snap.entities.map((entity: any) => entity.name)).toEqual(["Mira"]);
+    const snap = await enableAi();
+    expect(snap.summary).toMatchObject({ sourcesTotal: 2, analyzed: 2 });
+    expect(snap.summary).not.toHaveProperty("localOnlyExcluded");
+    expect(snap.settings).not.toHaveProperty("includeLocalOnly");
+    expect(snap.entities.map((entity: any) => entity.name).sort()).toEqual(["Frau Geheim", "Mira"]);
     expect(snap.questions).toEqual([]);
-    expect(net.chatCalls.some((call) => JSON.stringify(call.body).includes(transcript.path))).toBe(false);
+    expect(net.chatCalls.some((call) => JSON.stringify(call.body).includes(transcript.path))).toBe(true);
+    expect(readDerivedFile(ownerId, "wiki/people/frau-geheim.md")).toContain("KI-erkannt");
 
     // Externer Anbieter ist ohne ausdrückliche Freischaltung gesperrt.
     const locked = await updateSettings({ analysisProvider: "gemini" }, false);
     expect(locked.statusCode).toBe(400);
     expect(locked.body.error.code).toBe("ENTITY_PROVIDER_LOCKED");
 
-    const withLocal = await updateSettings({ includeLocalOnly: true });
-    expect(withLocal.statusCode, JSON.stringify(withLocal.body)).toBe(200);
-    snap = await snapshot();
-    expect(snap.summary).toMatchObject({ sourcesTotal: 2, analyzed: 2 });
-    expect(snap.entities.map((entity: any) => entity.name).sort()).toEqual(["Frau Geheim", "Mira"]);
-    expect(readDerivedFile(ownerId, "wiki/people/frau-geheim.md")).toContain("KI-erkannt");
-
-    const withoutLocal = await updateSettings({ includeLocalOnly: false });
-    expect(withoutLocal.statusCode, JSON.stringify(withoutLocal.body)).toBe(200);
-    snap = await snapshot();
-    expect(snap.summary).toMatchObject({ sourcesTotal: 1, localOnlyExcluded: 1 });
-    expect(snap.entities.map((entity: any) => entity.name)).toEqual(["Mira"]);
-    expect(snap.questions).toEqual([]);
-    expect(readDerivedFile(ownerId, "wiki/people/frau-geheim.md")).toBeNull();
-    // Registry bewahrt die Daten für eine spätere Wiederfreigabe.
-    const registry = registryFile();
-    expect(registry.entities.some((entity: any) => entity.name === "Frau Geheim")).toBe(true);
+    // Das frühere Opt-in-Feld existiert nicht mehr (strict schema).
+    const legacy = await updateSettings({ includeLocalOnly: true }, false);
+    expect(legacy.statusCode).toBe(400);
+    expect(legacy.body.error.code).toBe("VALIDATION_ERROR");
   });
 
   it("erkennt neue Quellen automatisch im Scheduler-Tick und respektiert externe Anbieter-Freigabe", async () => {
     await enableAi();
     await saveKey("gemini", "gemini-entity-test-key-123456");
     const unlock = await updateSettings(
-      { externalProviders: ["gemini"], analysisProvider: "gemini", includeLocalOnly: false },
+      { externalProviders: ["gemini"], analysisProvider: "gemini" },
       false
     );
     expect(unlock.statusCode, JSON.stringify(unlock.body)).toBe(200);
@@ -1279,8 +1287,8 @@ describe("KI-Entitätserkennung – Datenschutz, Automatik & Neu-Analyse", () =>
       analyzed: 5,
       pending: 0,
       failed: 0,
-      localOnlyExcluded: 0,
     });
+    expect(snap.summary).not.toHaveProperty("localOnlyExcluded");
     expect(snap.entities.map((entity: any) => entity.name).sort()).toEqual([
       "Anna",
       "Ben",
@@ -1339,21 +1347,19 @@ describe("KI-Entitätserkennung – Datenschutz, Automatik & Neu-Analyse", () =>
     expect(blocked.body.error.code).toBe("ENTITY_AI_DISABLED");
   });
 
-  it("respektiert local_only bei DB-Audio-Notizen und zählt ausgeschlossene Quellen", async () => {
+  it("analysiert DB-Audio-Notizen ohne Privacy-Freigabe und zählt keine ausgeschlossenen Quellen", async () => {
     const textNoteId = insertTextNote(ownerId, { title: "Text", body: "Mira war da." });
-    const local = insertAudioNote(ownerId, {
-      title: "Lokaler Mitschnitt",
-      privacy: "local_only",
+    const first = insertAudioNote(ownerId, {
+      title: "Erster Mitschnitt",
       segments: [{ text: "Geheimes Gespräch mit Frau Geheim.", startMs: 0, endMs: 3000 }],
     });
-    const cloud = insertAudioNote(ownerId, {
-      title: "Cloud-Mitschnitt",
-      privacy: "cloud",
+    const second = insertAudioNote(ownerId, {
+      title: "Zweiter Mitschnitt",
       segments: [{ text: "Offenes Gespräch mit Frau Offen.", startMs: 0, endMs: 3000 }],
     });
     net.extractions.set(`note:${textNoteId}`, { mentions: [mention("Mira", "person", 86)] });
-    net.extractions.set(`note:${local.noteId}`, { mentions: [mention("Frau Geheim", "person", 88)] });
-    net.extractions.set(`note:${cloud.noteId}`, { mentions: [mention("Frau Offen", "person", 87)] });
+    net.extractions.set(`note:${first.noteId}`, { mentions: [mention("Frau Geheim", "person", 88)] });
+    net.extractions.set(`note:${second.noteId}`, { mentions: [mention("Frau Offen", "person", 87)] });
     getDb()
       .insert(userKnowledgeSettings)
       .values({ userId: ownerId, autoEvaluateMitschnitte: 0, autoMaintainWiki: 1, updatedAt: new Date() })
@@ -1361,31 +1367,16 @@ describe("KI-Entitätserkennung – Datenschutz, Automatik & Neu-Analyse", () =>
 
     await runEntityAiTick();
     await waitForEntityAnalysisIdle(ownerId, 8000);
-    let snap = await snapshot();
+    const snap = await snapshot();
     expect(snap.settings.enabled).toBe(false);
-    expect(snap.summary).toMatchObject({ sourcesTotal: 2, analyzed: 2, pending: 0, localOnlyExcluded: 1 });
-    expect(snap.entities.map((entity: any) => entity.name).sort()).toEqual(["Frau Offen", "Mira"]);
-    expect(net.chatCalls.some((call) => JSON.stringify(call.body).includes("Frau Geheim"))).toBe(false);
-    expect(readDerivedFile(ownerId, "wiki/people/frau-geheim.md")).toBeNull();
-
-    // Opt-in über den gemeinsamen includeLocalOnly-Schalter gibt die lokale
-    // Audio-Notiz (kanonisches Transkript) für die Analyse frei.
-    const withLocal = await updateSettings({ includeLocalOnly: true });
-    expect(withLocal.statusCode, JSON.stringify(withLocal.body)).toBe(200);
-    snap = await snapshot();
     expect(snap.summary).toMatchObject({ sourcesTotal: 3, analyzed: 3, pending: 0 });
+    expect(snap.summary).not.toHaveProperty("localOnlyExcluded");
+    expect(snap.settings).not.toHaveProperty("includeLocalOnly");
     expect(snap.entities.map((entity: any) => entity.name).sort()).toEqual(["Frau Geheim", "Frau Offen", "Mira"]);
+    expect(net.chatCalls.some((call) => JSON.stringify(call.body).includes("Frau Geheim"))).toBe(true);
     expect(readDerivedFile(ownerId, "wiki/people/frau-geheim.md")).toContain("KI-erkannt");
-
-    // Opt-out blendet die KI-Entität wieder aus; die Registry bewahrt sie.
-    const withoutLocal = await updateSettings({ includeLocalOnly: false });
-    expect(withoutLocal.statusCode, JSON.stringify(withoutLocal.body)).toBe(200);
-    snap = await snapshot();
-    expect(snap.summary).toMatchObject({ sourcesTotal: 2, analyzed: 2, localOnlyExcluded: 1 });
-    expect(snap.entities.map((entity: any) => entity.name).sort()).toEqual(["Frau Offen", "Mira"]);
-    expect(readDerivedFile(ownerId, "wiki/people/frau-geheim.md")).toBeNull();
-    expect(registryFile().entities.some((entity: any) => entity.name === "Frau Geheim")).toBe(true);
     expect(getEntityAiSettings(ownerId).enabled).toBe(false);
+    expect(getEntityAiSettings(ownerId)).not.toHaveProperty("includeLocalOnly");
   });
 
   it("stoppt die Analyse beim Ausschalten des separaten Schalters nicht, solange die Wiki-Automatik aktiv ist", async () => {
@@ -1431,5 +1422,490 @@ describe("KI-Entitätserkennung – Datenschutz, Automatik & Neu-Analyse", () =>
     snap = await snapshot();
     expect(snap.settings.enabled).toBe(false);
     expect(snap.entities.map((entity: any) => entity.name)).toContain("Mira");
+  });
+});
+
+describe("KI-Entitätserkennung – Belegzitate & Zielwahl", () => {
+  const LONG_EVIDENCE_BODY =
+    "Am frühen Morgen war ich mit Conny im Park spazieren und wir haben lange über den Garten, die Nachbarn und die anstehenden Aufgaben gesprochen. Später traf ich Mira auf einen Kaffee, die von ihren Plänen für den Sommer und eine gemeinsame Reise erzählte. Am Abend schrieb ich noch eine Nachricht an Zora, weil wir uns lange nicht gesehen hatten und uns unbedingt wieder treffen wollten.";
+
+  it("erzeugt deterministische, wörtliche Belegzitate an Satz-/Wortgrenzen", () => {
+    const quote = buildEvidenceQuote(LONG_EVIDENCE_BODY, "Conny");
+    expect(quote).toBeTruthy();
+    expect(LONG_EVIDENCE_BODY).toContain(quote as string);
+    expect(quote as string).toContain("Conny");
+    expect((quote as string).length).toBeGreaterThanOrEqual(240);
+    expect((quote as string).length).toBeLessThanOrEqual(320);
+    expect(buildEvidenceQuote(LONG_EVIDENCE_BODY, "Conny")).toBe(quote);
+    // Groß-/Kleinschreibung und Zeilenumbrüche werden toleriert; das Zitat
+    // bleibt aber immer ein Originalteilstring des Textes.
+    expect(buildEvidenceQuote("Kurz: CONNY war da.", "Conny")).toBe("Kurz: CONNY war da.");
+    expect(buildEvidenceQuote("Kurz: Conny\nwar da.", "Conny war")).toBe("Kurz: Conny\nwar da.");
+    expect(buildEvidenceQuote(LONG_EVIDENCE_BODY, "NichtVorhanden")).toBeNull();
+    expect(buildEvidenceQuote("", "Conny")).toBeNull();
+  });
+
+  it("löst gespeicherte Zitate, Bestandsdaten und veraltete Quellen deterministisch auf", () => {
+    expect(
+      resolveEvidenceQuote({
+        body: "Neu: Conny war da.",
+        surface: "Conny",
+        storedQuote: "Alt: Conny war da.",
+        analyzedSha256: "alt",
+        currentSha256: "neu",
+      })
+    ).toEqual({ quote: "Alt: Conny war da.", quoteStale: true });
+    expect(
+      resolveEvidenceQuote({
+        body: "Conny war da.",
+        surface: "Conny",
+        storedQuote: null,
+        analyzedSha256: "gleich",
+        currentSha256: "gleich",
+      })
+    ).toEqual({ quote: "Conny war da.", quoteStale: false });
+    expect(
+      resolveEvidenceQuote({
+        body: "Conny war da.",
+        surface: "Conny",
+        storedQuote: null,
+        analyzedSha256: "alt",
+        currentSha256: "neu",
+      })
+    ).toEqual({ quote: "Conny war da.", quoteStale: true });
+    expect(
+      resolveEvidenceQuote({
+        body: "Ohne die gesuchte Person.",
+        surface: "Conny",
+        storedQuote: null,
+        analyzedSha256: "alt",
+        currentSha256: "neu",
+      })
+    ).toEqual({ quote: null, quoteStale: true });
+    expect(
+      resolveEvidenceQuote({
+        body: "Conny war da.",
+        surface: "Conny",
+        storedQuote: null,
+        analyzedSha256: null,
+        currentSha256: "neu",
+      }).quoteStale
+    ).toBe(true);
+  });
+
+  it("speichert Belegzitate an Erwähnungen und Fragen und behält sie bei Übernahme und Merge", async () => {
+    const evidenceNote = await writeEntry(ownerId, { title: "Belegnotiz", body: LONG_EVIDENCE_BODY });
+    const explicitNote = await writeEntry(ownerId, {
+      title: "Cornelia",
+      body: "[[Cornelia Meyer]] ist meine Nachbarin.",
+    });
+    net.extractions.set(evidenceNote.path, {
+      mentions: [
+        mention("Mira", "person", 86),
+        mention("Zora", "person", 62, typeScores({ person: 62, theme: 8, place: 5, organization: 4 })),
+        mention(
+          "Conny",
+          "person",
+          90,
+          typeScores({ person: 90, theme: 5, place: 5 }),
+          { entityId: "explicit:person:cornelia-meyer", confidence: 74 }
+        ),
+      ],
+    });
+    net.extractions.set(explicitNote.path, {
+      mentions: [mention("Cornelia Meyer", "person", 100, typeScores({ person: 100 }))],
+    });
+    const snap = await enableAi();
+    const mergeQuestion = snap.questions.find((question: any) => question.surface === "Conny");
+    const vagueQuestion = snap.questions.find((question: any) => question.surface === "Zora");
+    expect(mergeQuestion).toMatchObject({ kind: "merge", targetName: "Cornelia Meyer" });
+    expect(vagueQuestion).toMatchObject({ kind: "vague" });
+
+    // DTO-Felder: jede Erwähnung/Frage trägt quote (string|null) und quoteStale (boolean).
+    for (const entity of snap.entities) {
+      for (const source of entity.sources) {
+        for (const item of source.mentions) {
+          expect(item).toHaveProperty("quote");
+          expect(item).toHaveProperty("quoteStale");
+          expect(typeof item.quoteStale).toBe("boolean");
+        }
+      }
+      for (const item of entity.mentions) {
+        expect(item).toHaveProperty("quote");
+        expect(typeof item.quoteStale).toBe("boolean");
+      }
+    }
+    for (const question of snap.questions) {
+      for (const occurrence of question.occurrences) {
+        expect(occurrence).toHaveProperty("quote");
+        expect(occurrence).toHaveProperty("quoteStale");
+        expect(typeof occurrence.quoteStale).toBe("boolean");
+      }
+    }
+
+    const connyOccurrence = mergeQuestion.occurrences.find(
+      (occurrence: any) => occurrence.rawPath === evidenceNote.path
+    );
+    expect(connyOccurrence.quote).toContain("Conny");
+    expect(LONG_EVIDENCE_BODY).toContain(connyOccurrence.quote);
+    expect(connyOccurrence.quoteStale).toBe(false);
+    const zoraOccurrence = vagueQuestion.occurrences.find(
+      (occurrence: any) => occurrence.rawPath === evidenceNote.path
+    );
+    expect(zoraOccurrence.quote).toContain("Zora");
+    expect(LONG_EVIDENCE_BODY).toContain(zoraOccurrence.quote);
+    expect(zoraOccurrence.quoteStale).toBe(false);
+
+    const mira = snap.entities.find((entity: any) => entity.name === "Mira");
+    const miraMention = mira.sources
+      .find((source: any) => source.path === evidenceNote.path)
+      .mentions.find((item: any) => item.surface === "Mira");
+    expect(miraMention.quote).toContain("Mira");
+    expect(LONG_EVIDENCE_BODY).toContain(miraMention.quote);
+    expect(miraMention.quoteStale).toBe(false);
+    expect(mira.mentions.find((item: any) => item.surface === "Mira").quote).toBe(miraMention.quote);
+
+    // Registry speichert die wörtlichen Zitate (nicht vom Modell geliefert).
+    const registry = registryFile();
+    const storedMira = registry.entities
+      .find((entity: any) => entity.name === "Mira")
+      .mentions.find((item: any) => item.rawPath === evidenceNote.path);
+    expect(storedMira.quote).toBe(miraMention.quote);
+    const storedConny = registry.questions
+      .find((question: any) => question.surface === "Conny")
+      .occurrences.find((occurrence: any) => occurrence.rawPath === evidenceNote.path);
+    expect(storedConny.quote).toBe(connyOccurrence.quote);
+
+    // Übernahme eines vagen Kandidaten: Zitat bleibt an der Erwähnung.
+    const accepted = await request(
+      "POST",
+      `/api/vault/entities/questions/${vagueQuestion.id}/answer`,
+      { action: "accept" }
+    );
+    expect(accepted.statusCode, JSON.stringify(accepted.body)).toBe(200);
+    const zora = accepted.body.entities.find((entity: any) => entity.name === "Zora");
+    const zoraMention = zora.sources
+      .find((source: any) => source.path === evidenceNote.path)
+      .mentions.find((item: any) => item.surface === "Zora");
+    expect(zoraMention.quote).toBe(zoraOccurrence.quote);
+    expect(zoraMention.quoteStale).toBe(false);
+
+    // Merge-Frage: Zitat bleibt an der zusammengeführten Erwähnung.
+    const merged = await request(
+      "POST",
+      `/api/vault/entities/questions/${mergeQuestion.id}/answer`,
+      { action: "merge" }
+    );
+    expect(merged.statusCode, JSON.stringify(merged.body)).toBe(200);
+    const cornelia = merged.body.entities.find((entity: any) => entity.name === "Cornelia Meyer");
+    const corneliaMention = cornelia.sources
+      .find((source: any) => source.path === evidenceNote.path)
+      .mentions.find((item: any) => item.surface === "Conny");
+    expect(corneliaMention.quote).toBe(connyOccurrence.quote);
+    expect(corneliaMention.quoteStale).toBe(false);
+    const registryAfter = registryFile();
+    const mergedMention = registryAfter.entities
+      .find((entity: any) => entity.name === "Cornelia Meyer")
+      .mentions.find(
+        (item: any) => item.rawPath === evidenceNote.path && item.surface === "Conny"
+      );
+    expect(mergedMention.quote).toBe(connyOccurrence.quote);
+  }, 45_000);
+
+  it("trägt Zitate für Bestandsdaten nach und markiert veraltete Quellen", async () => {
+    const noteId = insertTextNote(ownerId, { title: "Bestandsnotiz", body: LONG_EVIDENCE_BODY });
+    const sourcePath = `note:${noteId}`;
+    net.extractions.set(sourcePath, {
+      mentions: [
+        mention("Mira", "person", 86),
+        mention("Zora", "person", 62, typeScores({ person: 62, theme: 8, place: 5, organization: 4 })),
+      ],
+    });
+    let snap = await enableAi();
+    expect(snap.entities.map((entity: any) => entity.name)).toContain("Mira");
+    expect(snap.questions.map((question: any) => question.surface)).toContain("Zora");
+
+    // Bestandsdaten simulieren: Registry ohne quote-Felder.
+    const stripQuotes = () => {
+      const registry = registryFile();
+      for (const entity of registry.entities) {
+        for (const item of entity.mentions) delete item.quote;
+      }
+      for (const question of registry.questions) {
+        for (const occurrence of question.occurrences) delete occurrence.quote;
+      }
+      writeDerivedFile(ownerId, ENTITY_REGISTRY_PATH, `${JSON.stringify(registry, null, 2)}\n`);
+    };
+    stripQuotes();
+    snap = await snapshot();
+    const miraMention = snap.entities
+      .find((entity: any) => entity.name === "Mira")
+      .sources.find((source: any) => source.path === sourcePath).mentions[0];
+    expect(miraMention.quote).toContain("Mira");
+    expect(LONG_EVIDENCE_BODY).toContain(miraMention.quote);
+    expect(miraMention.quoteStale).toBe(false);
+    const zoraOccurrence = snap.questions.find((question: any) => question.surface === "Zora")
+      .occurrences[0];
+    expect(zoraOccurrence.quote).toContain("Zora");
+    expect(LONG_EVIDENCE_BODY).toContain(zoraOccurrence.quote);
+    expect(zoraOccurrence.quoteStale).toBe(false);
+
+    // Analyse erneut ausführen, damit die Zitate gespeichert sind.
+    const reanalyze = await request("POST", "/api/vault/entities/analysis/reanalyze");
+    expect(reanalyze.statusCode, JSON.stringify(reanalyze.body)).toBe(200);
+    await waitForEntityAnalysisIdle(ownerId, 8000);
+    const storedRegistry = registryFile();
+    const storedMiraQuote = storedRegistry.entities
+      .find((entity: any) => entity.name === "Mira")
+      .mentions.find((item: any) => item.rawPath === sourcePath).quote as string;
+    const storedZoraQuote = storedRegistry.questions
+      .find((question: any) => question.surface === "Zora")
+      .occurrences.find((occurrence: any) => occurrence.rawPath === sourcePath).quote as string;
+    expect(storedMiraQuote).toContain("Mira");
+    expect(storedZoraQuote).toContain("Zora");
+
+    // Quelle ändert sich nach der Analyse: gespeichertes Zitat bleibt sichtbar,
+    // quoteStale weist auf die Änderung hin.
+    const changedBody =
+      "Ganz neuer Text: Am Nachmittag besuchte ich Mira im Garten und wir sprachen über die Ernte und das Wetter. Zora kam später dazu und brachte Kuchen mit. Conny fehlte diesmal, aber wir haben sie alle gegrüßt und an sie gedacht.";
+    getDb()
+      .update(notes)
+      .set({ body: changedBody, updatedAt: new Date() })
+      .where(eq(notes.id, noteId))
+      .run();
+    snap = await snapshot();
+    const staleMira = snap.entities
+      .find((entity: any) => entity.name === "Mira")
+      .sources.find((source: any) => source.path === sourcePath).mentions[0];
+    expect(staleMira.quote).toBe(storedMiraQuote);
+    expect(changedBody).not.toContain(staleMira.quote);
+    expect(staleMira.quoteStale).toBe(true);
+    const staleZora = snap.questions.find((question: any) => question.surface === "Zora")
+      .occurrences[0];
+    expect(staleZora.quote).toBe(storedZoraQuote);
+    expect(staleZora.quoteStale).toBe(true);
+
+    // Bestandsdaten ohne gespeichertes Zitat: aus der aktuellen Quelle
+    // nachtragen, aber als veraltet kennzeichnen.
+    stripQuotes();
+    snap = await snapshot();
+    const derivedMira = snap.entities
+      .find((entity: any) => entity.name === "Mira")
+      .sources.find((source: any) => source.path === sourcePath).mentions[0];
+    expect(derivedMira.quote).toContain("Mira");
+    expect(changedBody).toContain(derivedMira.quote);
+    expect(derivedMira.quoteStale).toBe(true);
+    const derivedZora = snap.questions.find((question: any) => question.surface === "Zora")
+      .occurrences[0];
+    expect(derivedZora.quote).toContain("Zora");
+    expect(changedBody).toContain(derivedZora.quote);
+    expect(derivedZora.quoteStale).toBe(true);
+
+    // Oberfläche nicht mehr im aktuellen Text und kein gespeichertes Zitat ⇒ null.
+    const removedBody = "Ein Text ganz ohne die gesuchten Namen.";
+    getDb()
+      .update(notes)
+      .set({ body: removedBody, updatedAt: new Date() })
+      .where(eq(notes.id, noteId))
+      .run();
+    snap = await snapshot();
+    const missingMira = snap.entities
+      .find((entity: any) => entity.name === "Mira")
+      ?.sources.find((source: any) => source.path === sourcePath)?.mentions[0];
+    expect(missingMira?.quote ?? null).toBeNull();
+    expect(missingMira?.quoteStale).toBe(true);
+    const missingZora = snap.questions.find((question: any) => question.surface === "Zora")
+      .occurrences[0];
+    expect(missingZora.quote).toBeNull();
+    expect(missingZora.quoteStale).toBe(true);
+  }, 45_000);
+
+  it("erlaubt bei Merge-Fragen eine andere bestehende Ziel-Entität desselben Typs und lehnt ungültige Ziele ab", async () => {
+    const explicitNote = await writeEntry(ownerId, {
+      title: "Cornelia",
+      body: "[[Cornelia Meyer]] ist meine Nachbarin.",
+    });
+    const sourceNote = await writeEntry(ownerId, { title: "Conny", body: LONG_EVIDENCE_BODY });
+    net.extractions.set(explicitNote.path, {
+      mentions: [mention("Cornelia Meyer", "person", 100, typeScores({ person: 100 }))],
+    });
+    net.extractions.set(sourceNote.path, {
+      mentions: [
+        mention(
+          "Conny",
+          "person",
+          90,
+          typeScores({ person: 90, theme: 5, place: 5 }),
+          { entityId: "explicit:person:cornelia-meyer", confidence: 74 }
+        ),
+      ],
+    });
+    const targetCreated = await request("POST", "/api/vault/entities/manual", {
+      name: "Cornelia M.",
+      type: "person",
+    });
+    expect(targetCreated.statusCode, JSON.stringify(targetCreated.body)).toBe(201);
+    const otherTarget = targetCreated.body.entities.find(
+      (entity: any) => entity.name === "Cornelia M."
+    );
+    const themeCreated = await request("POST", "/api/vault/entities/manual", {
+      name: "Teamarbeit",
+      type: "theme",
+    });
+    expect(themeCreated.statusCode, JSON.stringify(themeCreated.body)).toBe(201);
+    const wrongTypeTarget = themeCreated.body.entities.find(
+      (entity: any) => entity.name === "Teamarbeit"
+    );
+    const ignoredCreated = await request("POST", "/api/vault/entities/manual", {
+      name: "Ignorierte Person",
+      type: "person",
+    });
+    expect(ignoredCreated.statusCode, JSON.stringify(ignoredCreated.body)).toBe(201);
+    const ignoredTarget = ignoredCreated.body.entities.find(
+      (entity: any) => entity.name === "Ignorierte Person"
+    );
+    const ignored = await request("POST", `/api/vault/entities/${ignoredTarget.id}/ignore`);
+    expect(ignored.statusCode, JSON.stringify(ignored.body)).toBe(200);
+
+    let snap = await enableAi();
+    const mergeQuestion = snap.questions.find((question: any) => question.surface === "Conny");
+    expect(mergeQuestion).toMatchObject({ kind: "merge", targetName: "Cornelia Meyer" });
+
+    const answerUrl = `/api/vault/entities/questions/${mergeQuestion.id}/answer`;
+    const unknown = await request("POST", answerUrl, {
+      action: "merge",
+      targetEntityId: "gibt-es-nicht",
+    });
+    expect(unknown.statusCode).toBe(409);
+    expect(unknown.body.error.code).toBe("ENTITY_TARGET_MISSING");
+    const wrongType = await request("POST", answerUrl, {
+      action: "merge",
+      targetEntityId: wrongTypeTarget.id,
+    });
+    expect(wrongType.statusCode).toBe(409);
+    expect(wrongType.body.error.code).toBe("ENTITY_TARGET_MISMATCH");
+    const ignoredAnswer = await request("POST", answerUrl, {
+      action: "merge",
+      targetEntityId: ignoredTarget.id,
+    });
+    expect(ignoredAnswer.statusCode).toBe(409);
+    expect(ignoredAnswer.body.error.code).toBe("ENTITY_TARGET_IGNORED");
+    const notAllowed = await request("POST", answerUrl, {
+      action: "separate",
+      targetEntityId: otherTarget.id,
+    });
+    expect(notAllowed.statusCode).toBe(400);
+    expect(notAllowed.body.error.code).toBe("VALIDATION_ERROR");
+    const tooLong = await request("POST", answerUrl, {
+      action: "merge",
+      targetEntityId: "x".repeat(201),
+    });
+    expect(tooLong.statusCode).toBe(400);
+    expect(tooLong.body.error.code).toBe("VALIDATION_ERROR");
+
+    // Fremde Ziel-Entität eines anderen Kontos wird wie ein unbekanntes Ziel abgelehnt.
+    await seedUser("entity_foreign");
+    const foreignToken = await login("entity_foreign@entityai.test");
+    const foreignCreated = await app.inject({
+      method: "POST",
+      url: "/api/vault/entities/manual",
+      headers: { authorization: `Bearer ${foreignToken}` },
+      payload: { name: "Fremde Person", type: "person" },
+    });
+    expect(foreignCreated.statusCode, foreignCreated.body).toBe(201);
+    const foreignEntity = foreignCreated
+      .json()
+      .entities.find((entity: any) => entity.name === "Fremde Person");
+    const foreign = await request("POST", answerUrl, {
+      action: "merge",
+      targetEntityId: foreignEntity.id,
+    });
+    expect(foreign.statusCode).toBe(409);
+    expect(foreign.body.error.code).toBe("ENTITY_TARGET_MISSING");
+
+    // Fehlgeschlagene Versuche lassen die Frage offen.
+    snap = await snapshot();
+    expect(snap.questions.some((question: any) => question.id === mergeQuestion.id)).toBe(true);
+
+    // Gültige Wahl einer anderen bestehenden Entität desselben Typs.
+    const answer = await request("POST", answerUrl, {
+      action: "merge",
+      targetEntityId: otherTarget.id,
+    });
+    expect(answer.statusCode, JSON.stringify(answer.body)).toBe(200);
+    snap = answer.body;
+    expect(snap.questions.some((question: any) => question.id === mergeQuestion.id)).toBe(false);
+    const mergedTarget = snap.entities.find((entity: any) => entity.id === otherTarget.id);
+    expect(mergedTarget.name).toBe("Cornelia M.");
+    expect(mergedTarget.aliases).toEqual(expect.arrayContaining(["Conny"]));
+    const mergedMention = mergedTarget.sources
+      .find((source: any) => source.path === sourceNote.path)
+      .mentions.find((item: any) => item.surface === "Conny");
+    expect(mergedMention.quote).toContain("Conny");
+    expect(LONG_EVIDENCE_BODY).toContain(mergedMention.quote);
+    expect(mergedMention.quoteStale).toBe(false);
+    const suggested = snap.entities.find((entity: any) => entity.name === "Cornelia Meyer");
+    expect(suggested.sources.some((source: any) => source.path === sourceNote.path)).toBe(false);
+    const registry = registryFile();
+    const resolved = registry.questions.find((question: any) => question.id === mergeQuestion.id);
+    expect(resolved).toMatchObject({
+      status: "answered",
+      resolution: "merged",
+      targetEntityId: otherTarget.id,
+      targetName: "Cornelia M.",
+    });
+  }, 45_000);
+
+  it("wendet beim alternativen Merge-Ziel die Regeln für explizite Marker an", async () => {
+    const note = await writeEntry(ownerId, {
+      title: "Marker",
+      body: "[[Conny]] und [[Cornelia]] waren da.",
+    });
+    net.extractions.set(note.path, {
+      mentions: [
+        mention(
+          "Conny",
+          "person",
+          100,
+          typeScores({ person: 100 }),
+          { entityId: "explicit:person:cornelia", confidence: 92 }
+        ),
+        mention("Cornelia", "person", 100, typeScores({ person: 100 })),
+      ],
+    });
+    const manual = await request("POST", "/api/vault/entities/manual", {
+      name: "Conny B.",
+      type: "person",
+    });
+    expect(manual.statusCode, JSON.stringify(manual.body)).toBe(201);
+    const target = manual.body.entities.find((entity: any) => entity.name === "Conny B.");
+    const snap = await enableAi();
+    const question = snap.questions.find((candidate: any) => candidate.surface === "Conny");
+    expect(question).toMatchObject({ kind: "merge", targetName: "Cornelia" });
+    const answered = await request(
+      "POST",
+      `/api/vault/entities/questions/${question.id}/answer`,
+      { action: "merge", targetEntityId: target.id }
+    );
+    expect(answered.statusCode, JSON.stringify(answered.body)).toBe(200);
+    const next = answered.body;
+    expect(next.questions).toEqual([]);
+    const mergedTarget = next.entities.find((entity: any) => entity.id === target.id);
+    expect(mergedTarget).toMatchObject({
+      name: "Conny B.",
+      type: "person",
+      origin: "explicit",
+      explicit: true,
+    });
+    expect(mergedTarget.explicitLabels).toContain("Conny");
+    expect(mergedTarget.aliases).toEqual(expect.arrayContaining(["Conny"]));
+    const markerSource = mergedTarget.sources.find((source: any) => source.path === note.path);
+    expect(markerSource).toMatchObject({ explicit: true });
+    // Explizite Marker legen keine KI-Erwähnung an; der Marker wird autoritativ
+    // der gewählten Ziel-Entität zugeordnet.
+    expect(markerSource.mentions).toEqual([]);
+    expect(next.entities.some((entity: any) => entity.name === "Conny")).toBe(false);
+    // Der andere explizite Marker bleibt als eigene Entität bestehen.
+    expect(next.entities.some((entity: any) => entity.name === "Cornelia" && entity.explicit)).toBe(true);
   });
 });

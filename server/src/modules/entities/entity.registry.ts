@@ -10,6 +10,7 @@ import {
   type EntityRegistry,
   type EntityType,
   type IgnoredEntry,
+  type QuestionOccurrence,
   type Separation,
   type StoredAlias,
   type StoredEntity,
@@ -99,18 +100,40 @@ function normalizeStoredEntity(raw: unknown): StoredEntity | null {
     manual: Boolean(value.manual),
     ignored: Boolean(value.ignored),
     mentions: Array.isArray(value.mentions)
-      ? value.mentions.filter(
-          (mention): mention is StoredEntity["mentions"][number] =>
-            Boolean(mention) &&
-            typeof mention === "object" &&
-            typeof (mention as { rawPath?: unknown }).rawPath === "string" &&
-            typeof (mention as { surface?: unknown }).surface === "string" &&
-            typeof (mention as { id?: unknown }).id === "string"
-        )
+      ? value.mentions
+          .filter(
+            (mention): mention is StoredEntity["mentions"][number] =>
+              Boolean(mention) &&
+              typeof mention === "object" &&
+              typeof (mention as { rawPath?: unknown }).rawPath === "string" &&
+              typeof (mention as { surface?: unknown }).surface === "string" &&
+              typeof (mention as { id?: unknown }).id === "string"
+          )
+          // Tolerante Normalisierung: alte Einträge ohne `quote` bleiben gültig
+          // und werden beim Snapshot aus der aktuellen Quelle nachgetragen.
+          .map((mention) => ({
+            ...mention,
+            quote: typeof mention.quote === "string" ? mention.quote : null,
+          }))
       : [],
     createdAt: typeof value.createdAt === "string" ? value.createdAt : now,
     updatedAt: typeof value.updatedAt === "string" ? value.updatedAt : now,
   };
+}
+
+function normalizeOccurrences(raw: unknown): QuestionOccurrence[] {
+  if (!Array.isArray(raw)) return [];
+  const result: QuestionOccurrence[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const occurrence = item as Partial<QuestionOccurrence>;
+    if (typeof occurrence.rawPath !== "string" || typeof occurrence.surface !== "string") continue;
+    result.push({
+      ...(occurrence as QuestionOccurrence),
+      quote: typeof occurrence.quote === "string" ? occurrence.quote : null,
+    });
+  }
+  return result;
 }
 
 function normalizeQuestions(raw: unknown): StoredQuestion[] {
@@ -143,7 +166,7 @@ function normalizeQuestions(raw: unknown): StoredQuestion[] {
       userNote: typeof value.userNote === "string" ? value.userNote : null,
       userNoteUpdatedAt:
         typeof value.userNoteUpdatedAt === "string" ? value.userNoteUpdatedAt : null,
-      occurrences: Array.isArray(value.occurrences) ? value.occurrences : [],
+      occurrences: normalizeOccurrences(value.occurrences),
       createdAt: typeof value.createdAt === "string" ? value.createdAt : new Date(0).toISOString(),
       updatedAt: typeof value.updatedAt === "string" ? value.updatedAt : new Date(0).toISOString(),
     });

@@ -232,21 +232,6 @@ function readRawFallback(userId: string, recordingRows: Array<typeof recordings.
   return { segments, rawText: textParts.length > 0 ? textParts.join("\n\n") : null };
 }
 
-export function getNotePrivacy(
-  userId: string,
-  noteId: string
-): { privacy: "cloud" | "local_only" | "mixed" | null; localOnly: boolean } {
-  const rows = getDb()
-    .select({ privacy: recordings.privacy })
-    .from(recordings)
-    .where(and(eq(recordings.ownerType, "note"), eq(recordings.ownerId, noteId), eq(recordings.userId, userId)))
-    .all();
-  if (rows.length === 0) return { privacy: null, localOnly: false };
-  const local = rows.filter((row) => row.privacy === "local_only").length;
-  const privacy = local === rows.length ? "local_only" : local === 0 ? "cloud" : "mixed";
-  return { privacy, localOnly: local > 0 };
-}
-
 function emptyCanonical(): CanonicalTranscript {
   return {
     version: null,

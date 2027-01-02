@@ -27,11 +27,12 @@ import { StatsPage } from "./pages/StatsPage";
 import { MigrationPage } from "./pages/MigrationPage";
 import { TaskSuggestionsPage } from "./pages/TaskSuggestionsPage";
 import { SourcePage } from "./pages/SourcePage";
+import { BootScreen } from "./components/common/BootScreen";
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const location = useLocation();
   const { isAuthenticated, isLoading } = useAuth();
-  if (isLoading) return null;
+  if (isLoading) return <BootScreen label="Anmeldung wird geprüft …" />;
   if (!isAuthenticated)
     return <Navigate to="/login" replace state={{ from: location.pathname + location.search }} />;
   return <>{children}</>;
@@ -39,7 +40,7 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
 
 function AdminRoute({ children }: { children: React.ReactNode }) {
   const { user, isLoading } = useAuth();
-  if (isLoading) return null;
+  if (isLoading) return <BootScreen label="Berechtigung wird geprüft …" />;
   if (!user?.isAdmin) return <Navigate to="/" replace />;
   return <>{children}</>;
 }
@@ -56,7 +57,7 @@ function MigrationGate({ children }: { children: React.ReactNode }) {
       .finally(() => setChecking(false));
   }, []);
 
-  if (checking) return null;
+  if (checking) return <BootScreen label="App wird geladen …" />;
   if (migrationRequired) return <MigrationPage />;
   return <>{children}</>;
 }

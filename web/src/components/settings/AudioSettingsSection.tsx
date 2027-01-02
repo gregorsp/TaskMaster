@@ -303,8 +303,7 @@ export function AudioSettingsSection() {
       <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
         Die Backend-Wahl gilt für neue Aufnahmen. Jeder Nutzer nutzt eigene Schlüssel und Endpunkte.
         GWDG SAIA Whisper überträgt die Audiodaten an die GWDG Academic Cloud; der lokale Sidecar
-        bleibt im eigenen Netz. „Nur lokal“ ist pro Aufnahme ein harter Deckel, den der Server
-        durchsetzt. Pro Aufnahme kann das Backend später gewechselt werden; bestehende
+        bleibt im eigenen Netz. Pro Aufnahme kann das Backend später gewechselt werden; bestehende
         Parakeet-Aufnahmen bleiben lesbar.
       </Typography>
       <Alert severity="info" variant="outlined" sx={{ mb: 2 }}>

@@ -349,8 +349,6 @@ export const recordings = sqliteTable(
     sha256: text("sha256"),
     /** Aktives Transkriptions-Backend (`saia` | `local` | `parakeet`). */
     backend: text("backend").notNull().default("parakeet"),
-    /** Datenschutzgrenze der Aufnahme: `cloud` (SAIA erlaubt) oder `local_only` (harter Deckel). */
-    privacy: text("privacy").notNull().default("local_only"),
     backendModel: text("backend_model"),
     providerRequestId: text("provider_request_id"),
     /** Vault-Pfad des unveränderlichen Rohtranskripts (Markdown, write-once). */
@@ -790,7 +788,6 @@ export const userEntityAiSettings = sqliteTable("user_entity_ai_settings", {
   analysisProvider: text("analysis_provider").notNull().default("gwdg"),
   autoThreshold: integer("auto_threshold").notNull().default(80),
   questionThreshold: integer("question_threshold").notNull().default(40),
-  includeLocalOnly: integer("include_local_only").notNull().default(0),
   externalProvidersJson: text("external_providers_json").notNull().default("[]"),
   updatedAt: integer("updated_at").notNull(),
 });

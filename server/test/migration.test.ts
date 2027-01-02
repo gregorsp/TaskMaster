@@ -6,7 +6,15 @@ import { getDbState, SCHEMA_VERSION } from "../src/db/version.js";
 import { createBackup, runMigration, ensureSchemaVersion } from "../src/db/migrations.js";
 import { scrypt, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { users, tasks, categories, taskCategories, notes, recordings } from "../src/db/schema.js";
+import {
+  users,
+  tasks,
+  categories,
+  taskCategories,
+  notes,
+  recordings,
+  userEntityAiSettings,
+} from "../src/db/schema.js";
 import { v7 as uuid } from "uuid";
 import type { FastifyInstance } from "fastify";
 
@@ -18,8 +26,31 @@ function hashPassword(password: string, salt: string): Promise<string> {
   });
 }
 
+/** Baut Migration 0032 (Entfernen von privacy/include_local_only) zurück. */
+function rollbackLocalOnlyV30(): void {
+  const columnsOf = (table: string): string[] =>
+    getRawDb().exec(`PRAGMA table_info(${table})`)[0]?.values.map((row) => row[1] as string) ?? [];
+  const tableExists = (table: string): boolean =>
+    (getRawDb().exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", [table])[0]?.values.length ?? 0) > 0;
+  // Die von 0032 entfernten Spalten müssen für einen erneuten Lauf von 0026/0029
+  // wieder vorhanden sein, sofern die Tabellen im zurückgebauten Zustand existieren.
+  if (tableExists("recordings") && !columnsOf("recordings").includes("privacy")) {
+    getRawDb().run("ALTER TABLE recordings ADD COLUMN privacy text DEFAULT 'local_only' NOT NULL");
+  }
+  if (
+    tableExists("user_entity_ai_settings") &&
+    !columnsOf("user_entity_ai_settings").includes("include_local_only")
+  ) {
+    getRawDb().run(
+      "ALTER TABLE user_entity_ai_settings ADD COLUMN include_local_only integer DEFAULT 0 NOT NULL"
+    );
+  }
+  getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1795300000000]);
+}
+
 /** Baut die Wissens-/Mitschnitt-Erweiterungen (0030) zurück. */
 function rollbackKnowledgeV28(): void {
+  rollbackLocalOnlyV30();
   getRawDb().run("DROP TABLE IF EXISTS knowledge_task_suggestions");
   getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1795200000000]);
   getRawDb().run("DROP TABLE IF EXISTS knowledge_jobs");
@@ -341,13 +372,13 @@ describe("Migration – runMigration", () => {
       "raw_path",
       "sha256",
       "backend",
-      "privacy",
       "backend_model",
       "provider_request_id",
       "transcript_raw_path",
     ]) {
       expect(recordingColumns).toContain(column);
     }
+    expect(recordingColumns).not.toContain("privacy");
     const tables = getRawDb()
       .exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'vault_audio_blobs'")[0]
       .values.map((row) => row[0] as string);
@@ -359,9 +390,9 @@ describe("Migration – runMigration", () => {
 
     // Bestandsaufnahme bleibt erhalten und bekommt sichere Defaults.
     const row = getRawDb()
-      .exec("SELECT backend, privacy, raw_path, sha256 FROM recordings WHERE id = ?", [recordingId])[0]
-      .values[0] as [string, string, string | null, string | null];
-    expect(row).toEqual(["parakeet", "local_only", null, null]);
+      .exec("SELECT backend, raw_path, sha256 FROM recordings WHERE id = ?", [recordingId])[0]
+      .values[0] as [string, string | null, string | null];
+    expect(row).toEqual(["parakeet", null, null]);
     closeDb();
   });
 
@@ -508,18 +539,22 @@ describe("Migration – runMigration", () => {
       .values[0];
     expect(modelRow).toEqual(["gwdg", "glm-5.3", "qwen3.6-35b-a3b"]);
 
-    // Entitäts-KI: opt-in aus, GWDG, Schwellen 80/40, local_only-Opt-in aus.
+    // Entitäts-KI: opt-in aus, GWDG, Schwellen 80/40.
     getRawDb().run(
       "INSERT INTO user_entity_ai_settings (user_id, updated_at) VALUES (?, ?)",
       [uid, now.getTime()]
     );
     const entityRow = getRawDb()
       .exec(
-        "SELECT enabled, analysis_provider, auto_threshold, question_threshold, include_local_only, external_providers_json FROM user_entity_ai_settings WHERE user_id = ?",
+        "SELECT enabled, analysis_provider, auto_threshold, question_threshold, external_providers_json FROM user_entity_ai_settings WHERE user_id = ?",
         [uid]
       )[0]
       .values[0];
-    expect(entityRow).toEqual([0, "gwdg", 80, 40, 0, "[]"]);
+    expect(entityRow).toEqual([0, "gwdg", 80, 40, "[]"]);
+    const entityColumns = getRawDb()
+      .exec("PRAGMA table_info(user_entity_ai_settings)")[0]
+      .values.map((row) => row[1] as string);
+    expect(entityColumns).not.toContain("include_local_only");
     expect(getDbState(db, getRawDb()).state).toBe("UP_TO_DATE");
     closeDb();
   });
@@ -594,10 +629,11 @@ describe("Migration – runMigration", () => {
       [uid, now]
     );
 
-    // Auf Stand 28 zurückbauen (0031 entfernen), dann echte Migration prüfen.
+    // Auf Stand 28 zurückbauen (0031/0032 entfernen), dann echte Migration prüfen.
     getRawDb().run("DROP TABLE IF EXISTS knowledge_task_suggestions");
     getRawDb().run("ALTER TABLE user_knowledge_settings DROP COLUMN auto_maintain_wiki");
     getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1795200000000]);
+    rollbackLocalOnlyV30();
     getRawDb().run("UPDATE app_meta SET value = '28' WHERE key = 'schema_version'");
     const before = getRawDb().exec("PRAGMA table_info(user_knowledge_settings)")[0].values.map((row) => row[1] as string);
     expect(before).not.toContain("auto_maintain_wiki");
@@ -633,6 +669,97 @@ describe("Migration – runMigration", () => {
         "payload_json",
       ])
     );
+    closeDb();
+  });
+
+  it("0032: entfernt recordings.privacy und user_entity_ai_settings.include_local_only und erhält Bestandsdaten", async () => {
+    await initDb();
+    const db = getDb();
+    migrate(db, { migrationsFolder: "./src/db/migrations" });
+    ensureSchemaVersion();
+
+    const uid = uuid();
+    const noteId = uuid();
+    const recordingId = uuid();
+    const now = new Date();
+    db.insert(users).values({
+      id: uid,
+      username: "local_only_legacy",
+      email: "local-only-legacy@test.com",
+      passwordHash: "salt:hash",
+      displayName: "Local Only Legacy",
+      createdAt: now,
+    }).run();
+    db.insert(notes).values({
+      id: noteId,
+      userId: uid,
+      kind: "audio",
+      title: "Ehemals lokal markierte Aufnahme",
+      createdAt: now,
+      updatedAt: now,
+    }).run();
+    db.insert(recordings).values({
+      id: recordingId,
+      userId: uid,
+      ownerType: "note",
+      ownerId: noteId,
+      ordinal: 0,
+      filename: `${recordingId}.ogg`,
+      mimeType: "audio/ogg;codecs=opus",
+      status: "ready",
+      backend: "parakeet",
+      startedAt: now,
+      createdAt: now,
+    }).run();
+    db.insert(userEntityAiSettings).values({
+      userId: uid,
+      enabled: 1,
+      analysisProvider: "gwdg",
+      autoThreshold: 85,
+      questionThreshold: 45,
+      externalProvidersJson: "[]",
+      updatedAt: now.getTime(),
+    }).run();
+
+    // Alt-Schema 29 wiederherstellen: Spalten ergänzen, 0032 als ausstehend markieren.
+    getRawDb().run("ALTER TABLE recordings ADD COLUMN privacy text DEFAULT 'local_only' NOT NULL");
+    getRawDb().run("ALTER TABLE user_entity_ai_settings ADD COLUMN include_local_only integer DEFAULT 0 NOT NULL");
+    getRawDb().run("UPDATE user_entity_ai_settings SET include_local_only = 1 WHERE user_id = ?", [uid]);
+    getRawDb().run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [1795300000000]);
+    getRawDb().run("UPDATE app_meta SET value = '29' WHERE key = 'schema_version'");
+    expect(getDbState(db, getRawDb()).state).toBe("MIGRATION_NEEDED");
+    expect(
+      getRawDb().exec("SELECT privacy FROM recordings WHERE id = ?", [recordingId])[0].values[0][0]
+    ).toBe("local_only");
+    expect(
+      getRawDb().exec("SELECT include_local_only FROM user_entity_ai_settings WHERE user_id = ?", [uid])[0]
+        .values[0][0]
+    ).toBe(1);
+
+    runMigration();
+
+    expect(getDbState(db, getRawDb()).state).toBe("UP_TO_DATE");
+    const recordingColumns = getRawDb()
+      .exec("PRAGMA table_info(recordings)")[0]
+      .values.map((row) => row[1] as string);
+    expect(recordingColumns).not.toContain("privacy");
+    const entityColumns = getRawDb()
+      .exec("PRAGMA table_info(user_entity_ai_settings)")[0]
+      .values.map((row) => row[1] as string);
+    expect(entityColumns).not.toContain("include_local_only");
+
+    // Bestandsdaten bleiben erhalten; die ehemals lokale Aufnahme ist cloud-fähig.
+    const recordingRow = getRawDb()
+      .exec("SELECT backend, status, mime_type FROM recordings WHERE id = ?", [recordingId])[0]
+      .values[0];
+    expect(recordingRow).toEqual(["parakeet", "ready", "audio/ogg;codecs=opus"]);
+    const entityRow = getRawDb()
+      .exec(
+        "SELECT enabled, analysis_provider, auto_threshold, question_threshold, external_providers_json FROM user_entity_ai_settings WHERE user_id = ?",
+        [uid]
+      )[0]
+      .values[0];
+    expect(entityRow).toEqual([1, "gwdg", 85, 45, "[]"]);
     closeDb();
   });
 

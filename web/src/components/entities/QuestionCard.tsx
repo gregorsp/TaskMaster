@@ -1,9 +1,17 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Alert,
   Box,
   Button,
   Chip,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogContentText,
+  DialogTitle,
+  List,
+  ListItemButton,
+  ListItemText,
   LinearProgress,
   Paper,
   Stack,
@@ -21,11 +29,13 @@ import {
 } from "../../api/entitiesApi";
 import { AI_PROVIDER_LABELS } from "../../api/aiModelsApi";
 import { formatDateTime, formatDay } from "../../utils/format";
+import { EntityEvidenceQuote } from "./EntityEvidence";
 import {
   QUESTION_KIND_LABELS,
   formatConfidence,
   formatSourceKind,
   normalizeEntityLabel,
+  sortEntitiesByConfidence,
 } from "./entitiesShared";
 
 interface QuestionSourcesProps {
@@ -100,6 +110,12 @@ function QuestionSources({ question }: QuestionSourcesProps) {
               {AI_PROVIDER_LABELS[occurrence.provider] ?? occurrence.provider} ·{" "}
               {occurrence.model}
             </Typography>
+            <EntityEvidenceQuote
+              quote={occurrence.quote}
+              quoteStale={occurrence.quoteStale}
+              surface={occurrence.surface}
+              rawPath={occurrence.rawPath}
+            />
             <Typography
               variant="caption"
               color="text.secondary"
@@ -151,15 +167,32 @@ export function QuestionCard({
 }: QuestionCardProps) {
   const [showTypeChoices, setShowTypeChoices] = useState(false);
   const [noteDraft, setNoteDraft] = useState(question.userNote ?? "");
+  const [targetPickerOpen, setTargetPickerOpen] = useState(false);
 
   useEffect(() => {
     setNoteDraft(question.userNote ?? "");
   }, [question.id, question.userNote]);
 
+  useEffect(() => {
+    setTargetPickerOpen(false);
+  }, [question.id]);
+
   const target = question.targetEntityId
     ? entities.find((entity) => entity.id === question.targetEntityId)
     : undefined;
   const targetName = question.targetName ?? target?.name ?? "unbekannte Entität";
+  const alternativeTargets = useMemo(
+    () =>
+      sortEntitiesByConfidence(
+        entities.filter(
+          (entity) =>
+            entity.type === question.type &&
+            entity.id !== question.targetEntityId &&
+            (!target || entity.id !== target.id)
+        )
+      ),
+    [entities, question.type, question.targetEntityId, target]
+  );
 
   const explicitInvolved =
     question.kind === "merge" &&
@@ -393,6 +426,16 @@ export function QuestionCard({
           <Button
             size="small"
             variant="outlined"
+            onClick={() => setTargetPickerOpen(true)}
+            disabled={actionsDisabled}
+            aria-haspopup="dialog"
+            aria-expanded={targetPickerOpen}
+          >
+            Andere Entität wählen
+          </Button>
+          <Button
+            size="small"
+            variant="outlined"
             onClick={() => answer({ action: "separate" })}
             loading={busyAction === "separate"}
             disabled={actionsDisabled}
@@ -416,6 +459,70 @@ export function QuestionCard({
             Ignorieren
           </Button>
         </Stack>
+      )}
+
+      {question.kind === "merge" && (
+        <Dialog
+          open={targetPickerOpen}
+          onClose={() => {
+            if (busyAction === "merge") return;
+            setTargetPickerOpen(false);
+          }}
+          fullWidth
+          maxWidth="xs"
+          aria-labelledby={`merge-target-dialog-title-${question.id}`}
+        >
+          <DialogTitle id={`merge-target-dialog-title-${question.id}`}>
+            Andere Entität wählen
+          </DialogTitle>
+          <DialogContent>
+            <DialogContentText>
+              Wähle eine bestehende {ENTITY_TYPE_LABELS[question.type]}-Entität, mit der „
+              {question.surface}“ zusammengeführt werden soll. Die gewählte Entität wird zum Ziel;
+              der Vorschlag „{targetName}“ bleibt unverändert.
+            </DialogContentText>
+            {alternativeTargets.length === 0 ? (
+              <Alert severity="info" sx={{ mt: 1.5 }}>
+                Keine weitere Entität desselben Typs vorhanden.
+              </Alert>
+            ) : (
+              <List dense sx={{ mt: 1 }} aria-label="Mögliche Ziel-Entitäten">
+                {alternativeTargets.map((entity) => (
+                  <ListItemButton
+                    key={entity.id}
+                    disabled={actionsDisabled || busyAction === "merge"}
+                    onClick={() => {
+                      setTargetPickerOpen(false);
+                      answer({ action: "merge", targetEntityId: entity.id });
+                    }}
+                    aria-label={`Mit ${entity.name} zusammenführen`}
+                  >
+                    <ListItemText
+                      primary={entity.name}
+                      secondary={[
+                        entity.explicit ? "Explizit" : entity.manual ? "Manuell" : "KI-erkannt",
+                        `${entity.count} ${entity.count === 1 ? "Quelle" : "Quellen"}`,
+                        entity.aliases.length > 0
+                          ? `Aliase: ${entity.aliases.slice(0, 4).join(", ")}`
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    />
+                  </ListItemButton>
+                ))}
+              </List>
+            )}
+          </DialogContent>
+          <DialogActions>
+            <Button
+              onClick={() => setTargetPickerOpen(false)}
+              disabled={busyAction === "merge"}
+            >
+              Abbrechen
+            </Button>
+          </DialogActions>
+        </Dialog>
       )}
 
       {question.kind === "type" && (

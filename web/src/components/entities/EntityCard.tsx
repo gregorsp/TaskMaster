@@ -18,6 +18,7 @@ import {
 } from "../../api/entitiesApi";
 import { AI_PROVIDER_LABELS } from "../../api/aiModelsApi";
 import { formatDateTime, formatDay } from "../../utils/format";
+import { EntityEvidenceQuote } from "./EntityEvidence";
 import { formatConfidence, formatSourceKind } from "./entitiesShared";
 
 interface OriginBadge {
@@ -317,20 +318,27 @@ export function EntityCard({
                   {source.path}
                 </Typography>
                 {source.mentions.length > 0 && (
-                  <Stack spacing={0.35} sx={{ mt: 0.75 }}>
+                  <Stack spacing={1} sx={{ mt: 0.75 }}>
                     {source.mentions.map((mention) => (
-                      <Typography
-                        key={mention.id}
-                        variant="caption"
-                        color="text.secondary"
-                        component="div"
-                        sx={{ overflowWrap: "anywhere" }}
-                      >
-                        KI-Erwähnung „{mention.surface}“ ·{" "}
-                        {formatConfidence(mention.confidence)} ·{" "}
-                        {AI_PROVIDER_LABELS[mention.provider] ?? mention.provider} ·{" "}
-                        {mention.model} · {formatDateTime(mention.analyzedAt)}
-                      </Typography>
+                      <Box key={mention.id}>
+                        <Typography
+                          variant="caption"
+                          color="text.secondary"
+                          component="div"
+                          sx={{ overflowWrap: "anywhere" }}
+                        >
+                          KI-Erwähnung „{mention.surface}“ ·{" "}
+                          {formatConfidence(mention.confidence)} ·{" "}
+                          {AI_PROVIDER_LABELS[mention.provider] ?? mention.provider} ·{" "}
+                          {mention.model} · {formatDateTime(mention.analyzedAt)}
+                        </Typography>
+                        <EntityEvidenceQuote
+                          quote={mention.quote}
+                          quoteStale={mention.quoteStale}
+                          surface={mention.surface}
+                          rawPath={mention.rawPath}
+                        />
+                      </Box>
                     ))}
                   </Stack>
                 )}

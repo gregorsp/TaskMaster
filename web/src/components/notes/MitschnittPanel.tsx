@@ -45,8 +45,6 @@ const BLOCK_REASON_MESSAGES: Record<string, string> = {
   NOT_A_MITSCHNITT: "Nur als Mitschnitt markierte Audio-Notizen können ausgewertet werden.",
   TRANSCRIPT_NOT_READY:
     "Für diese Notiz liegt noch kein Transkript vor. Die Auswertung ist möglich, sobald die Transkription abgeschlossen ist.",
-  LOCAL_ONLY_EXCLUDED:
-    "Dieser Mitschnitt ist als „Nur lokal“ markiert. Aktiviere in den Einstellungen unter „Wissen & Mitschnitte“ die Option „Lokal-only Quellen in KI-Auswertung einbeziehen“, um ihn auszuwerten.",
   AI_PROVIDER_NOT_SET:
     "Es ist kein KI-Anbieter ausgewählt. Bitte KI-Anbieter und Schlüssel in den Einstellungen hinterlegen.",
   AI_KEY_MISSING:
@@ -532,9 +530,6 @@ export function MitschnittPanel({
                     : "Kein Transkript"
                 }
               />
-              {view.transcript.localOnly && (
-                <Chip size="small" variant="outlined" color="success" label="Nur lokal" />
-              )}
               {Array.isArray(view.transcript.speakerLabels) &&
                 view.transcript.speakerLabels.length > 0 && (
                   <Chip

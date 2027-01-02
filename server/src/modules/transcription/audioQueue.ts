@@ -357,8 +357,7 @@ function isClaimStillCurrent(
       currentJob.epoch === claimed.epoch &&
       currentJob.status === "running" &&
       currentRecording &&
-      currentRecording.backend === claimed.backend &&
-      currentRecording.privacy === claimed.recording.privacy
+      currentRecording.backend === claimed.backend
   );
 }
 
@@ -404,14 +403,6 @@ async function processClaimedJob(
         retryable: false,
       });
     }
-    if (recording.privacy === "local_only" && backend === "saia") {
-      throw new AudioFailure({
-        code: "AUDIO_LOCAL_ONLY",
-        message: "„Nur lokal“-Aufnahmen dürfen nicht an SAIA gesendet werden.",
-        retryable: false,
-      });
-    }
-
     const settings = getAudioSettings(claimed.userId);
     preprocessed = await runtime.preprocess(filePath);
     const language = parseLanguage(recording.language);
@@ -473,7 +464,7 @@ async function processClaimedJob(
     }
     const originalDurationMs = preprocessed.originalDurationMs || recording.durationMs || 0;
 
-    // Nach den awaits prüfen, ob der Job noch aktuell ist (Backend-/Privacy-Wechsel).
+    // Nach den awaits prüfen, ob der Job noch aktuell ist (Backend-Wechsel).
     const currentJob = db.select().from(transcriptionJobs).where(eq(transcriptionJobs.id, claimed.jobId)).get();
     const currentRecording = db.select().from(recordings).where(eq(recordings.id, claimed.recordingId)).get();
     if (
@@ -481,8 +472,7 @@ async function processClaimedJob(
       currentJob.epoch !== claimed.epoch ||
       currentJob.status !== "running" ||
       !currentRecording ||
-      currentRecording.backend !== backend ||
-      currentRecording.privacy !== recording.privacy
+      currentRecording.backend !== backend
     ) {
       return { outcome: "skipped", jobId: claimed.jobId, recordingId: claimed.recordingId };
     }

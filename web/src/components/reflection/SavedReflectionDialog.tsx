@@ -13,6 +13,14 @@ import {
 import type { SavedReflectionDetail, SavedReflectionSummary } from "../../api/wikiApi";
 import { formatDateTime, formatDay } from "../../utils/format";
 import { ReflectionMarkdown } from "./ReflectionMarkdown";
+import {
+  frontmatterText,
+  getSavedPresetChipLabel,
+  getSavedPresetKindLabel,
+  getSavedReflectionPhase,
+  getSavedReflectionPreset,
+  SAVED_REFLECTION_PHASE_LABELS,
+} from "./reflectionMeta";
 
 interface SavedReflectionDialogProps {
   open: boolean;
@@ -23,14 +31,6 @@ interface SavedReflectionDialogProps {
   error: string | null;
   onRetry: () => void;
   providerLabel: string | null;
-}
-
-function frontmatterText(
-  frontmatter: Record<string, unknown> | undefined,
-  key: string
-): string | null {
-  const value = frontmatter?.[key];
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
 function formatReflectionDate(
@@ -44,8 +44,9 @@ function formatReflectionDate(
 }
 
 /**
- * Dialog für eine gespeicherte Reflexion: zeigt Metadaten (Anbieter, Modell, Datum)
- * und den gespeicherten Markdown-Body (`## Frage`, `## Antwort`, `## Quellen`).
+ * Dialog für eine gespeicherte Reflexion: zeigt Metadaten (Phase, Gesprächsstil,
+ * Anbieter, Modell, Datum) und den gespeicherten Markdown-Body
+ * (`## Frage`, `## Analyse` bzw. `## Antwort`, `## Quellen`).
  */
 export function SavedReflectionDialog({
   open,
@@ -63,6 +64,15 @@ export function SavedReflectionDialog({
   const model = frontmatterText(detail?.frontmatter, "model");
   const dateLabel = formatReflectionDate(summary, detail);
   const body = detail?.body ?? "";
+  const frontmatter = detail?.frontmatter;
+  const phase = getSavedReflectionPhase(frontmatter);
+  const phaseLabel = SAVED_REFLECTION_PHASE_LABELS[phase];
+  const presetInfo = getSavedReflectionPreset(frontmatter, phase);
+  const presetChipLabel = getSavedPresetChipLabel(presetInfo);
+  const presetKindLabel = getSavedPresetKindLabel(presetInfo.kind);
+  const provenanceLine = [presetKindLabel, presetInfo.version ? `Version ${presetInfo.version}` : null]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
     <Dialog
@@ -114,8 +124,17 @@ export function SavedReflectionDialog({
               alignItems="center"
               flexWrap="wrap"
               useFlexGap
-              sx={{ mb: 2 }}
+              sx={{ mb: provenanceLine ? 0.75 : 2 }}
             >
+              <Chip
+                size="small"
+                color={phase === "analysis" ? "primary" : "default"}
+                variant={phase === "analysis" ? "filled" : "outlined"}
+                label={phaseLabel}
+              />
+              {presetChipLabel && (
+                <Chip size="small" variant="outlined" color="secondary" label={presetChipLabel} />
+              )}
               {providerText && <Chip size="small" variant="outlined" label={providerText} />}
               {model && <Chip size="small" variant="outlined" label={model} />}
               {dateLabel && (
@@ -124,6 +143,16 @@ export function SavedReflectionDialog({
                 </Typography>
               )}
             </Stack>
+            {provenanceLine && (
+              <Typography
+                variant="caption"
+                color="text.secondary"
+                display="block"
+                sx={{ mb: 2, overflowWrap: "anywhere" }}
+              >
+                {provenanceLine}
+              </Typography>
+            )}
             {body.trim() ? (
               <ReflectionMarkdown>{body}</ReflectionMarkdown>
             ) : (

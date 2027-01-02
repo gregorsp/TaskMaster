@@ -237,19 +237,21 @@ describe("Audio-Einstellungen pro Nutzer", () => {
     expect(promptTooLong.statusCode).toBe(400);
   });
 
-  it("leitet Backend/Privacy neuer Aufnahmen ab und setzt pro Aufnahme den Local-only-Deckel durch", async () => {
+  it("leitet das Backend neuer Aufnahmen ab und erlaubt den Wechsel auf SAIA unabhängig vom bisherigen Backend", async () => {
     // Ohne GWDG-Key: bestehender lokaler Parakeet-Weg.
     const noteNoKey = await createAudioNote(ownerToken);
     const noKey = await createRecording(ownerToken, noteNoKey);
     expect(noKey.statusCode).toBe(201);
-    expect(noKey.json()).toMatchObject({ backend: "parakeet", privacy: "local_only" });
+    expect(noKey.json()).toMatchObject({ backend: "parakeet" });
+    expect(noKey.json()).not.toHaveProperty("privacy");
 
-    // Mit GWDG-Key: SAIA als Default (Cloud).
+    // Mit GWDG-Key: SAIA als Default.
     await saveGwdgKey(ownerToken);
     const noteSaia = await createAudioNote(ownerToken);
     const saia = await createRecording(ownerToken, noteSaia);
     expect(saia.statusCode).toBe(201);
-    expect(saia.json()).toMatchObject({ backend: "saia", privacy: "cloud" });
+    expect(saia.json()).toMatchObject({ backend: "saia" });
+    expect(saia.json()).not.toHaveProperty("privacy");
     const saiaRecordingId = saia.json().id as string;
 
     const jobBefore = getRawDb().exec(
@@ -258,17 +260,18 @@ describe("Audio-Einstellungen pro Nutzer", () => {
     )[0].values[0] as [string, number, string];
     expect(jobBefore[2]).toBe("pending");
 
-    // „Nur lokal“ + SAIA wird abgelehnt.
-    const localOnlySaia = await createRecording(ownerToken, noteSaia, { privacy: "local_only" });
-    expect(localOnlySaia.statusCode).toBe(400);
-    expect(localOnlySaia.json().error.code).toBe("AUDIO_LOCAL_ONLY");
+    // Ein altes privacy-Feld im Request wird ignoriert: SAIA bleibt erlaubt.
+    const legacyPrivacy = await createRecording(ownerToken, noteSaia, { privacy: "local_only" });
+    expect(legacyPrivacy.statusCode).toBe(201);
+    expect(legacyPrivacy.json()).toMatchObject({ backend: "saia" });
+    expect(legacyPrivacy.json()).not.toHaveProperty("privacy");
 
     // Expliziter Parakeet-Wunsch ohne Aktivierung abgelehnt.
     const parakeetNotEnabled = await createRecording(ownerToken, noteSaia, { backend: "parakeet" });
     expect(parakeetNotEnabled.statusCode).toBe(400);
     expect(parakeetNotEnabled.json().error.code).toBe("AUDIO_PARAKEET_DISABLED");
 
-    // Lokaler Sidecar + M4A (Parakeet inkompatibel) → local_only.
+    // Lokaler Sidecar + M4A (Parakeet inkompatibel) → local.
     await app.inject({
       method: "PUT",
       url: "/api/transcription/audio-settings",
@@ -278,28 +281,22 @@ describe("Audio-Einstellungen pro Nutzer", () => {
     const noteLocal = await createAudioNote(ownerToken);
     const local = await createRecording(ownerToken, noteLocal, { mimeType: "audio/mp4;codecs=mp4a.40.2" });
     expect(local.statusCode).toBe(201);
-    expect(local.json()).toMatchObject({ backend: "local", privacy: "local_only" });
+    expect(local.json()).toMatchObject({ backend: "local" });
+    expect(local.json()).not.toHaveProperty("privacy");
     const localRecordingId = local.json().id as string;
 
-    // Auf einer local_only-Aufnahme ist SAIA verboten; Cloud öffnen ist gesperrt.
+    // Auch eine lokal angelegte Aufnahme darf an SAIA wechseln.
     const upgrade = await app.inject({
       method: "PUT",
       url: `/api/recordings/${localRecordingId}/transcription-settings`,
       headers: headers(ownerToken),
       payload: { backend: "saia" },
     });
-    expect(upgrade.statusCode).toBe(400);
-    expect(upgrade.json().error.code).toBe("AUDIO_LOCAL_ONLY");
-    const unlock = await app.inject({
-      method: "PUT",
-      url: `/api/recordings/${localRecordingId}/transcription-settings`,
-      headers: headers(ownerToken),
-      payload: { privacy: "cloud" },
-    });
-    expect(unlock.statusCode).toBe(409);
-    expect(unlock.json().error.code).toBe("AUDIO_PRIVACY_LOCKED");
+    expect(upgrade.statusCode, JSON.stringify(upgrade.json())).toBe(200);
+    expect(upgrade.json()).toMatchObject({ id: localRecordingId, backend: "saia", jobReset: true });
+    expect(upgrade.json()).not.toHaveProperty("privacy");
 
-    // Cloud-Aufnahme auf lokalen Sidecar umstellen → Job wird zurückgesetzt, Revision erhöht.
+    // SAIA-Aufnahme auf lokalen Sidecar umstellen → Job wird zurückgesetzt, Revision erhöht.
     const switchBackend = await app.inject({
       method: "PUT",
       url: `/api/recordings/${saiaRecordingId}/transcription-settings`,
@@ -307,7 +304,8 @@ describe("Audio-Einstellungen pro Nutzer", () => {
       payload: { backend: "local" },
     });
     expect(switchBackend.statusCode).toBe(200);
-    expect(switchBackend.json()).toMatchObject({ id: saiaRecordingId, backend: "local", privacy: "cloud", jobReset: true });
+    expect(switchBackend.json()).toMatchObject({ id: saiaRecordingId, backend: "local", jobReset: true });
+    expect(switchBackend.json()).not.toHaveProperty("privacy");
     const jobAfter = getRawDb().exec(
       "SELECT status, epoch, attempts FROM transcription_jobs WHERE recording_id = ?",
       [saiaRecordingId]
@@ -315,23 +313,6 @@ describe("Audio-Einstellungen pro Nutzer", () => {
     expect(jobAfter[0]).toBe("pending");
     expect(jobAfter[1]).toBe(jobBefore[1] + 1);
     expect(jobAfter[2]).toBe(0);
-
-    // Cloud → local_only ist erlaubt, danach nicht mehr zurück.
-    const lock = await app.inject({
-      method: "PUT",
-      url: `/api/recordings/${saiaRecordingId}/transcription-settings`,
-      headers: headers(ownerToken),
-      payload: { privacy: "local_only" },
-    });
-    expect(lock.statusCode).toBe(200);
-    expect(lock.json().privacy).toBe("local_only");
-    const unlockAfterLock = await app.inject({
-      method: "PUT",
-      url: `/api/recordings/${saiaRecordingId}/transcription-settings`,
-      headers: headers(ownerToken),
-      payload: { privacy: "cloud" },
-    });
-    expect(unlockAfterLock.statusCode).toBe(409);
 
     // Fremde Nutzer können die Aufnahme nicht umstellen.
     const foreign = await app.inject({
@@ -357,15 +338,17 @@ describe("Audio-Einstellungen pro Nutzer", () => {
     expect(parakeetM4a.json().error.code).toBe("AUDIO_BACKEND_INCOMPATIBLE");
     const parakeetWebm = await createRecording(ownerToken, noteSaia, { backend: "parakeet" });
     expect(parakeetWebm.statusCode).toBe(201);
-    expect(parakeetWebm.json()).toMatchObject({ backend: "parakeet", privacy: "local_only" });
+    expect(parakeetWebm.json()).toMatchObject({ backend: "parakeet" });
+    expect(parakeetWebm.json()).not.toHaveProperty("privacy");
   });
 
-  it("liefert Aufnahme-Backend/Privacy mit und gibt das Rohtranskript nur für den Eigentümer heraus", async () => {
+  it("liefert das Aufnahme-Backend mit und gibt das Rohtranskript nur für den Eigentümer heraus", async () => {
     await saveGwdgKey(ownerToken);
     const noteId = await createAudioNote(ownerToken);
     const created = await createRecording(ownerToken, noteId);
     expect(created.statusCode).toBe(201);
-    expect(created.json()).toMatchObject({ backend: "saia", privacy: "cloud" });
+    expect(created.json()).toMatchObject({ backend: "saia" });
+    expect(created.json()).not.toHaveProperty("privacy");
     const recordingId = created.json().id as string;
 
     // Direkt einen Upload abschließen (ohne Queue) und ein Rohtranskript anlegen.
@@ -383,15 +366,15 @@ describe("Audio-Einstellungen pro Nutzer", () => {
     writeRaw(ownerId, { path: rawPath, content, kind: "transcript", sourceId: direct.id, source: "vault" });
     getDb().update(recordings).set({ transcriptRawPath: rawPath }).where(eq(recordings.id, direct.id)).run();
 
-    // Aufnahme-Daten enthalten Backend/Privacy/Rohtranskript-Pfad.
+    // Aufnahme-Daten enthalten Backend/Rohtranskript-Pfad, aber keine Privacy-Markierung.
     const noteDetail = await app.inject({ method: "GET", url: `/api/notes/${noteId}`, headers: headers(ownerToken) });
     expect(noteDetail.statusCode).toBe(200);
     const listed = noteDetail.json().recordings.find((entry: { id: string }) => entry.id === direct.id);
     expect(listed).toMatchObject({
       backend: "saia",
-      privacy: "cloud",
       transcriptRawPath: rawPath,
     });
+    expect(listed).not.toHaveProperty("privacy");
 
     const raw = await app.inject({
       method: "GET",

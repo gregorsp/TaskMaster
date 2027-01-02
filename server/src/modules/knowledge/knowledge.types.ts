@@ -75,7 +75,6 @@ export interface KnowledgeSource {
   segments: KnowledgeSourceSegment[];
   isTranscript: boolean;
   noteId: string | null;
-  localOnly: boolean;
   canonicalHash: string;
   transcriptVersion: number | null;
 }
@@ -99,7 +98,6 @@ export interface KnowledgeDistillate {
   occasion: string | null;
   topics: string[];
   units: DistilledUnit[];
-  localOnly: boolean;
 }
 
 export interface KnowledgeCitation {
@@ -131,7 +129,6 @@ export interface KnowledgeWikiCoverage {
   sources: number;
   units: number;
   sourcesUsed: number;
-  localOnlyExcluded: number;
 }
 
 export interface KnowledgeWikiBlocks {
@@ -175,7 +172,6 @@ export interface StoredKnowledgeCorrection {
 export interface KnowledgeSettingsView {
   autoEvaluateMitschnitte: boolean;
   autoMaintainWiki: boolean;
-  includeLocalOnly: boolean;
   aiProvider: AiProvider | null;
   hasAiKey: boolean;
 }
@@ -183,7 +179,6 @@ export interface KnowledgeSettingsView {
 export interface KnowledgeStatusView {
   sourcesTotal: number;
   sourcesEligible: number;
-  localOnlyExcluded: number;
   distilled: number;
   pending: number;
   running: number;
@@ -198,7 +193,6 @@ export interface KnowledgeStatusView {
 export interface KnowledgeSyncResult {
   queued: number;
   alreadyDone: number;
-  skippedLocalOnly: number;
 }
 
 export type KnowledgeEvaluationStatus = "idle" | "queued" | "running" | "done" | "failed" | "stale";
@@ -243,8 +237,6 @@ export interface KnowledgeMitschnittView {
     createdAt: string | null;
     hasTranscript: boolean;
     speakerLabels: string[];
-    privacy: "cloud" | "local_only" | "mixed" | null;
-    localOnly: boolean;
   };
   evaluation: KnowledgeMitschnittEvaluation;
 }
